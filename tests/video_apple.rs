@@ -42,17 +42,41 @@ mod files {
 mod ios_bundle;
 
 #[cfg(target_vendor = "apple")]
+#[allow(dead_code)]
+#[path = "../examples/web_page.rs"]
+mod web_page;
+
+#[cfg(target_vendor = "apple")]
 mod checks {
     use super::files::*;
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
     use taut::testing::Trial;
-    use taut::{Role, Track, Video};
+    use taut::{Flow, Rect, Role, Track, Video};
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFRunLoopDefaultMode: *const c_void;
         fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, once: u8) -> i32;
+    }
+
+    unsafe extern "C" {
+        fn objc_setExceptionPreprocessor(preprocessor: extern "C" fn(*mut c_void) -> *mut c_void) -> *const c_void;
+        fn objc_msgSend();
+        fn sel_registerName(name: *const std::ffi::c_char) -> *const c_void;
+    }
+
+    /// Says what an Objective-C exception was, as it is thrown: past Rust's frames it can only
+    /// end the program.
+    extern "C" fn thrown(exception: *mut c_void) -> *mut c_void {
+        // SAFETY: each object answers these messages; the text is copied at once.
+        let said = |name: &std::ffi::CStr| unsafe {
+            let send: extern "C" fn(*mut c_void, *const c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let text = send(send(send(exception, sel_registerName(name.as_ptr())), sel_registerName(c"description".as_ptr())), sel_registerName(c"UTF8String".as_ptr()));
+            if text.is_null() { String::new() } else { std::ffi::CStr::from_ptr(text.cast()).to_string_lossy().into_owned() }
+        };
+        eprintln!("Objective-C exception: {}: {}\n{}", said(c"name"), said(c"reason"), said(c"callStackSymbols"));
+        exception
     }
 
     /// Lets the main run loop turn this long.
@@ -99,6 +123,8 @@ mod checks {
     }
 
     pub fn all() {
+        // SAFETY: a function of the type the runtime calls.
+        unsafe { objc_setExceptionPreprocessor(thrown) };
         let silent = written("silent.mp4", &mp4(30, 10, false));
         let with_sound = written("with-sound.mp4", &mp4(30, 10, true));
         frames_show_at_their_times(&with_sound);
@@ -121,7 +147,120 @@ mod checks {
         println!("captions in the video stream");
         other_cea608_channels();
         println!("CEA-608's other channels");
+        timed_text_and_webvtt_tracks_of_a_file();
+        println!("timed text and WebVTT tracks of a file");
+        captions_of_a_stream();
+        println!("captions of a stream");
         many_opens(&with_sound);
+    }
+
+    /// The video in a stack with its captions over it, in a box 320×240.
+    fn captioned(video: Video) -> Trial<Video> {
+        Trial::new(video, |video, ui| {
+            ui.el().flow(Flow::Stack).size(320.0, 240.0).open();
+            ui.video(video).grow().show();
+            ui.video_captions(video);
+            ui.close();
+        })
+    }
+
+    /// Waits for `done`, the interface run each turn: a stream's text comes from AVFoundation's
+    /// thread, which wakes a window, not a trial.
+    fn until_run(trial: &mut Trial<Video>, what: &str, done: impl Fn(&Video) -> bool) {
+        let start = Instant::now();
+        while !done(&trial.app) {
+            assert!(start.elapsed() < Duration::from_secs(30), "{what} did not happen: {:?}", trial.app);
+            pass(trial, Duration::from_millis(20));
+            trial.run();
+        }
+    }
+
+    /// Goes to `to`, and waits for the caption there.
+    fn caption_at(trial: &mut Trial<Video>, to: Duration, caption: Option<&str>) {
+        trial.app.seek(to);
+        until_run(trial, &format!("{caption:?} at {to:?}"), |video| video.position().abs_diff(to) < Duration::from_millis(50) && video.caption() == caption);
+    }
+
+    /// Where the caption `text` is drawn: the rectangle readers are told.
+    fn place_of(trial: &Trial<Video>, text: &str) -> Rect {
+        trial.find(Role::Text, text).rect
+    }
+
+    /// A caption placed by WebVTT's `align:start position:10% line:10%`: a tenth of the frame in
+    /// from the top left.
+    fn assert_top_left(trial: &Trial<Video>, text: &str) {
+        let place = place_of(trial, text);
+        assert!((place.x - 32.0).abs() <= 2.0 && (place.y - 24.0).abs() <= 2.0, "{text} at {place:?}, not 32, 24");
+    }
+
+    /// A file's 3GPP timed text and WebVTT tracks, read by taut: named, shown at their times,
+    /// WebVTT's placed as its settings say.
+    fn timed_text_and_webvtt_tracks_of_a_file() {
+        let file = written("plain-and-placed.mp4", &movie(30, 10, false, &[], &PLAIN_AND_PLACED));
+        let mut trial = captioned(Video::open_silent(file).unwrap());
+        until(&mut trial, "the caption tracks", |video| video.caption_tracks().len() >= 2);
+        assert_eq!(trial.app.caption_tracks(), [Track { language: "eng".into(), name: "English".into() }, Track { language: "fra".into(), name: String::new() }]);
+        trial.app.set_caption_track(Some(1));
+        for (at, caption) in [(500, Some("Français un")), (2200, None), (2700, Some("Français fin"))] {
+            caption_at(&mut trial, Duration::from_millis(at), caption);
+        }
+        assert_top_left(&trial, "Français fin");
+        trial.app.set_caption_track(Some(0));
+        caption_at(&mut trial, Duration::from_millis(1500), Some("English two"));
+    }
+
+    /// Serves the files of `folder` on a port of its own, each request on a thread of its own:
+    /// its address.
+    fn served(folder: std::path::PathBuf) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let folder = folder.clone();
+                std::thread::spawn(move || super::web_page::answer(stream, &folder, &mut |_, _| {}));
+            }
+        });
+        address
+    }
+
+    /// An HLS stream's caption tracks, as AVFoundation hands them over: its subtitle renditions
+    /// (WebVTT) and the closed captions in its video stream (CEA-608's `CC1` and `CC3`,
+    /// CEA-708's service 1), listed by their names and shown at their times, placed as the
+    /// stream says.
+    fn captions_of_a_stream() {
+        let in_stream = InStream { other_channels: &OTHER_CHANNELS.other_channels[1..2], ..IN_STREAM };
+        let files: Vec<std::path::PathBuf> = hls_stream(30, &in_stream, &RENDITIONS).iter().map(|(name, bytes)| written(name, bytes)).collect();
+        let address = served(files[0].parent().unwrap().to_path_buf());
+        let mut trial = captioned(Video::open_silent(format!("{address}master.m3u8").as_str()).unwrap());
+        until(&mut trial, "the caption tracks", |video| video.caption_tracks().len() >= 5);
+        let listed: Vec<(&str, &str)> = trial.app.caption_tracks().iter().map(|track| (track.language.as_str(), track.name.as_str())).collect();
+        assert_eq!(listed, [("en", "English"), ("fr", "Français"), ("en", "CC1"), ("en", "CC3"), ("en", "Service 1")]);
+        // (AVFoundation hands over a track's text as it plays, a little ahead. Looping, a slow
+        // runner meets each caption again.)
+        trial.app.set_looping(true);
+        trial.app.set_caption_track(Some(1));
+        shows_as_it_plays(&mut trial, "Français fin");
+        assert_top_left(&trial, "Français fin");
+        // (Seeks back show what was handed over.)
+        for (at, caption) in [(500, Some("Français un")), (2200, None), (1500, Some("Français deux"))] {
+            caption_at(&mut trial, Duration::from_millis(at), caption);
+        }
+        for (track, caption) in [(2, "Hello there"), (3, "Third channel"), (4, "Service one")] {
+            trial.app.set_caption_track(Some(track));
+            shows_as_it_plays(&mut trial, caption);
+            // (Row 15 of the caption grid, near the frame's bottom; CEA-608's text from column
+            // 1, left of the middle.)
+            let place = place_of(&trial, caption);
+            assert!(place.y > 190.0 && place.x + place.w / 2.0 < 155.0, "{caption} at {place:?}");
+        }
+    }
+
+    /// Plays from the start until `caption` shows, then pauses.
+    fn shows_as_it_plays(trial: &mut Trial<Video>, caption: &str) {
+        trial.app.seek(Duration::ZERO);
+        trial.app.play();
+        until_run(trial, caption, |video| video.caption() == Some(caption));
+        trial.app.pause();
     }
 
     /// CEA-608's other channels, in the SEI and in a QuickTime closed-caption track: a track
@@ -364,6 +503,10 @@ mod simulator {
         let line = said.lines().find(|line| line.contains("\"executable\":\"") && line.contains("\"name\":\"video_apple\""));
         let program = line.and_then(|line| line.split("\"executable\":\"").nth(1)?.split('"').next()).ok_or("no test program built")?;
         let app = ios_bundle::bundle(Path::new(program), "video_check", ID, false, &built().join("ios")).map_err(|error| error.to_string())?;
+        // (The checks play a stream from a server of their own, over http to 127.0.0.1: App
+        // Transport Security lets an app reach a local address so only with this.)
+        let local = ["-c", "Add :NSAppTransportSecurity dict", "-c", "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true"];
+        ios_bundle::ran(Command::new("/usr/libexec/PlistBuddy").args(local).arg(app.join("Info.plist")))?;
         ios_bundle::sign_for_simulator(&app)?;
         Ok(app)
     }

@@ -1,5 +1,5 @@
-//! The caption tracks of MP4 and QuickTime files, read by taut for players that read none of
-//! them (Media Foundation): 3GPP timed text (`tx3g`, which ffmpeg calls `mov_text`) and
+//! The caption tracks of MP4 and QuickTime files, read by taut on Windows (Media Foundation reads
+//! none) and on macOS and iOS: 3GPP timed text (`tx3g`, which ffmpeg calls `mov_text`) and
 //! QuickTime text, WebVTT (`wvtt`), and closed captions (`c608`: each CEA-608 service a track).
 //! Plain and fragmented files are read, a sample at a time in time order, as a reading thread
 //! paced by the video asks (`video_read_ahead`): a file at an address is not read ahead of the

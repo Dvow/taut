@@ -4,11 +4,13 @@
 //!   controls and caption, buttons that open, seek, loop, add captions and open many, and a line
 //!   saying the video's state.
 //! - Here (`checks`), it builds that page and runs it under Node (no page: `NoPlayer`) and in a
-//!   headless browser (Edge or Chrome; `TAUT_BROWSER` names one), muted, which presses its
-//!   parts through the readers' elements and keys and reads the frame numbers off the canvas:
-//!   frames at their times, pause, seeks to the frame asked, the end once, a loop, the controls,
-//!   the app's captions (shown and told), speed, a browser cue's settings, the browser's own tracks,
-//!   bytes, a play with sound refused before a press, a missing file, and many opens.
+//!   headless browser (Edge or Chrome; `TAUT_BROWSER` names one), or in Safari through
+//!   `safaridriver` (`TAUT_BROWSER=safari`), muted, which presses its parts through the readers'
+//!   elements and keys and reads the frame numbers off the canvas: frames at their times, pause,
+//!   seeks to the frame asked, the end once, a loop, the controls, the app's captions (shown and
+//!   told), speed, a browser cue's settings, the browser's own tracks (where it lists them: a
+//!   file's, a QuickTime closed-caption track's, an HLS stream's renditions and closed
+//!   captions), bytes, a play with sound refused before a press, a missing file, and many opens.
 //!
 //! Each half says why and passes where it lacks the wasm target, Node or a browser, unless
 //! `TAUT_VIDEO=required`.
@@ -89,15 +91,15 @@ mod page {
             }
             ui.close();
             ui.row().gap(4.0).open();
-            let asked = ["Silent", "With sound", "Bytes", "Missing", "Many 5", "Many 40", "Languages"].map(|name| ui.button(name).clicked);
+            let asked = ["Silent", "With sound", "Bytes", "Missing", "Many 5", "Many 40", "Languages", "Placed", "Closed", "Stream"].map(|name| ui.button(name).clicked);
             ui.close();
             ui.label(&self.state());
             ui.close();
             self.asked(asked, ui);
         }
 
-        fn asked(&mut self, [silent, sound, bytes, missing, five, forty, languages]: [bool; 7], ui: &mut Ui) {
-            if silent || sound || bytes || missing || five || forty || languages {
+        fn asked(&mut self, [silent, sound, bytes, missing, five, forty, languages, placed, closed, stream]: [bool; 10], ui: &mut Ui) {
+            if silent || sound || bytes || missing || five || forty || languages || placed || closed || stream {
                 self.close(ui);
             }
             match () {
@@ -106,6 +108,9 @@ mod page {
                 _ if bytes => self.open(Video::open_silent(super::files::mp4(30, 10, false))),
                 _ if missing => self.open(Video::open_silent("missing.mp4")),
                 _ if languages => self.open(Video::open_silent("languages.mp4")),
+                _ if placed => self.open(Video::open_silent("plain-and-placed.mp4")),
+                _ if closed => self.open(Video::open_silent("closed-captions.mov")),
+                _ if stream => self.open(Video::open_silent("master.m3u8")),
                 _ if five || forty => {
                     self.open(Video::open_silent("with-sound.mp4"));
                     self.many = Some((if five { 5 } else { 40 }, false));
@@ -136,8 +141,9 @@ mod page {
             ui.wake_after(Duration::from_millis(10));
         }
 
-        /// One line the checks read: `name=value` words. (While many open, only how many are
-        /// left and whether one has a frame: each new line drawn is kept a while.)
+        /// One line the checks read: `name=value` words, a caption's spaces as `_`. (While many
+        /// open, only how many are left and whether one has a frame: each new line drawn is kept
+        /// a while.)
         fn state(&self) -> String {
             let Some(video) = &self.video else { return format!("state opened={}", self.opened) };
             if let Some((left, _)) = self.many {
@@ -156,7 +162,7 @@ mod page {
                 video.speed(),
                 video.sound_tracks().len(),
                 video.caption_tracks().len(),
-                video.caption().unwrap_or("none"),
+                video.caption().map_or("none".into(), |caption| caption.replace([' ', '\n'], "_")),
                 self.many.map_or(0, |(left, _)| left),
                 video.error().unwrap_or("none"),
             )
@@ -171,7 +177,7 @@ mod web_page;
 
 #[cfg(not(target_family = "wasm"))]
 mod checks {
-    use super::files::{TWO_CAPTIONS, TWO_LANGUAGES, movie, mp4, written};
+    use super::files::{Carried, Coding, IN_STREAM, PLAIN_AND_PLACED, RENDITIONS, TWO_CAPTIONS, TWO_LANGUAGES, hls_stream, movie, movie_captioned_in_stream, mp4, written};
     use std::io::ErrorKind;
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
@@ -232,6 +238,11 @@ mod checks {
             std::fs::copy(written(name, &mp4(30, 10, sound)), folder.join(name)).unwrap();
         }
         std::fs::write(folder.join("languages.mp4"), movie(30, 10, false, &TWO_LANGUAGES, &TWO_CAPTIONS)).unwrap();
+        std::fs::write(folder.join("plain-and-placed.mp4"), movie(30, 10, false, &[], &PLAIN_AND_PLACED)).unwrap();
+        std::fs::write(folder.join("closed-captions.mov"), movie_captioned_in_stream(30, Coding::H264, &IN_STREAM, Carried::InCaptionTrack)).unwrap();
+        for (name, bytes) in hls_stream(30, &IN_STREAM, &RENDITIONS) {
+            std::fs::write(folder.join(name), bytes).unwrap();
+        }
         folder
     }
 
@@ -311,9 +322,18 @@ function state() {
     words.line = line;
     return words;
 }
-// The frame number the canvas shows at the top left (the cells' middles, bright or dark).
+// The frame number shown at the top left (the cells' middles, bright or dark): read off the
+// page's canvas, or where the browser can't read it back (Safari on GitHub's macOS runner:
+// `InvalidStateError`), off the video's last frame taut read.
 function shown() {
-    const seen = page.context.getImageData(0, 0, 64, 48).data;
+    let seen;
+    try {
+        seen = page.context.getImageData(0, 0, 64, 48).data;
+    } catch (error) {
+        if (error.name !== "InvalidStateError") throw error;
+        seen = [...page.videos.values()][0].context.getImageData(0, 0, 64, 48).data;
+        results.frames_read_from = "the video's frame";
+    }
     let number = 0;
     for (let cell = 0; cell < 8; cell++) {
         const at = ((Math.floor(cell / 4) * 24 + 12) * 64 + (cell % 4) * 16 + 8) * 4;
@@ -440,24 +460,30 @@ async function the_controls() {
 
 async function bytes_and_errors() {
     if (await opened("Bytes")) await seek("Seek 1.2", 12);
-    // Sound before any press: refused, said, and nothing hangs; muted, the same video plays.
+    // Sound before any press: refused, said, and nothing hangs; muted, the same video plays. (A
+    // browser that wants no press, as Safari driven by `safaridriver`, plays it.)
     if (await opened("With sound")) {
         await press("Play");
-        await until("a refused play", (now) => now.error !== "none");
+        await until("a refused play, or playing", (now) => now.error !== "none" || now.position > 0.3);
         results.refused = state().line;
-        if (state().playing || !state().error.includes("press")) fail(`a play with sound: ${state().line}`);
-        named("button", "Play").focus();
-        await key("Tab");
-        await key("Tab");
-        await key("Tab");
-        await key(" ", "Space");
-        await press("Play");
-        await until("a muted play", (now) => now.playing && now.position > 0.3);
-        if (state().error !== "none") fail(`a muted play: ${state().line}`);
+        if (state().error !== "none") await muted_after_a_refused_play();
     }
     await press("Missing");
     await until("the error of a missing file", (now) => now.error !== "none");
     results.missing = state().line;
+}
+
+// A play with sound was refused: said, not playing; muted (Mute in the controls), it plays.
+async function muted_after_a_refused_play() {
+    if (state().playing || !state().error.includes("press")) fail(`a play with sound: ${state().line}`);
+    named("button", "Play").focus();
+    await key("Tab");
+    await key("Tab");
+    await key("Tab");
+    await key(" ", "Space");
+    await press("Play");
+    await until("a muted play", (now) => now.playing && now.position > 0.3);
+    if (state().error !== "none") fail(`a muted play: ${state().line}`);
 }
 
 async function captions_and_speed() {
@@ -500,11 +526,74 @@ async function browser_cue_settings() {
 }
 
 // The browser's own tracks of a file with two sound and two caption tracks: what it lists.
+// Where it lists a file's caption tracks (Safari), the one chosen in the controls shows at its
+// times.
 async function the_files_tracks() {
     if (!(await opened("Languages"))) return;
     await pause(300);
     await settle();
     results.tracks = state().tracks;
+    if (!lists_its_own()) return;
+    if (results.tracks !== "2/2") fail(`the file's tracks: ${state().line}`);
+    await choose_captions("fr");
+    await shows_as_it_plays("Français_fin");
+}
+
+// Where the browser lists a file's own caption tracks (Safari): a WebVTT track's cues placed as
+// its settings say, and a QuickTime closed-caption track's CEA-608 shown as it plays.
+async function a_files_webvtt_and_closed_captions() {
+    if (!(await opened("Placed")) || !lists_its_own()) return;
+    await choose_captions("fr");
+    await shows_as_it_plays("Français_fin");
+    results.placed = cue_settings();
+    if (results.placed !== "line:10% position:10% align:start") fail(`the WebVTT cue's settings: ${JSON.stringify(results.placed)}`);
+    if (!(await opened("Closed"))) return;
+    await choose_captions("Closed captions");
+    await shows_as_it_plays("Hello_there");
+}
+
+// Where the browser plays HLS and lists its caption tracks (Safari; Chrome and Edge list none): a
+// stream's subtitle renditions, the French placed as its WebVTT settings say, and its closed
+// captions (CEA-608's CC1, CEA-708's service 1), each chosen in the controls.
+async function a_streams_captions() {
+    if (!document.createElement("video").canPlayType("application/vnd.apple.mpegurl")) return (results.stream = "no HLS");
+    if (!(await opened("Stream"))) return;
+    if (!lists_its_own()) return (results.stream = "no caption tracks listed");
+    await until("the stream's tracks", (now) => now.tracks === "1/4");
+    await choose_captions("Français");
+    await shows_as_it_plays("Français_fin");
+    results.rendition = cue_settings();
+    if (results.rendition !== "line:10% position:10% align:start") fail(`the rendition's settings: ${JSON.stringify(results.rendition)}`);
+    for (const [label, caption] of [["CC1", "Hello_there"], ["Service 1", "Service_one"]]) {
+        await choose_captions(label);
+        await shows_as_it_plays(caption);
+    }
+}
+
+// Whether the browser lists the video's own caption tracks: Safari does, Chrome, Edge and
+// Firefox none.
+function lists_its_own() {
+    return [...page.videos.values()][0].element.textTracks.length > 0;
+}
+
+async function choose_captions(label) {
+    await press("Captions");
+    await press(label, "menuitemradio");
+}
+
+// The settings of the chosen track's cue on show, as taut got them.
+function cue_settings() {
+    page.videoCaption([...page.videos.keys()][0]);
+    return new TextDecoder().decode(page.made).split("\n")[0];
+}
+
+// Plays, looping, until `caption` shows, then pauses: a browser hands a track's cues over as it
+// plays.
+async function shows_as_it_plays(caption) {
+    await press("Loop");
+    await press("Play");
+    await until(`${caption} as it plays`, (now) => now.caption === caption);
+    await press("Pause");
 }
 
 async function many_opens() {
@@ -528,13 +617,13 @@ async function many_opens() {
 try {
     page = await start("page.wasm", { element: document.getElementById("app") });
     await settle();
-    for (const check of [frames_at_their_times, pause_holds_and_seeks_land, the_end_once_and_a_loop, the_controls, bytes_and_errors, captions_and_speed, browser_cue_settings, the_files_tracks, many_opens]) {
+    for (const check of [frames_at_their_times, pause_holds_and_seeks_land, the_end_once_and_a_loop, the_controls, bytes_and_errors, captions_and_speed, browser_cue_settings, the_files_tracks, a_files_webvtt_and_closed_captions, a_streams_captions, many_opens]) {
         const failed = results.failed.length;
-        await check();
+        await check().catch((error) => fail(`${check.name}: ${error}\n${error.stack}`));
         results[check.name] = results.failed.length === failed ? "passed" : "FAILED";
     }
 } catch (error) {
-    fail(String(error.stack || error));
+    fail(`${error}\n${error.stack}`);
 }
 await post("/done", Object.entries(results).map(([name, value]) => `${name}=${JSON.stringify(value)}`).join("\n"));
 "##;
@@ -550,20 +639,93 @@ await post("/done", Object.entries(results).map(([name, value]) => `${name}=${JS
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
-        let mut started = Command::new(&browser);
+        let showing = match browser == Path::new("safari") {
+            true => Showing::Safari(Safari::open(&address)),
+            false => Showing::Started(started(&browser, &folder, &address)),
+        };
+        let done = served(&listener, &folder);
+        drop(showing);
+        let done = done.expect("the page reported within four minutes");
+        println!("in {}:\n{done}", browser.display());
+        assert!(done.lines().any(|line| line == "failed=[]"), "the checks in the browser failed:\n{done}");
+    }
+
+    /// A browser showing the page: Edge or Chrome started here, or Safari.
+    enum Showing {
+        Started(std::process::Child),
+        Safari(Safari),
+    }
+
+    impl Drop for Showing {
+        /// Only the browser started here is stopped, by its own handle.
+        fn drop(&mut self) {
+            match self {
+                Showing::Started(running) => {
+                    let _ = running.kill();
+                    let _ = running.wait();
+                }
+                Showing::Safari(safari) => safari.close(),
+            }
+        }
+    }
+
+    /// Edge or Chrome, headless, showing `address`, with a profile of its own in `folder`.
+    fn started(browser: &Path, folder: &Path, address: &str) -> std::process::Child {
+        let mut started = Command::new(browser);
         started.args(["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--mute-audio", "--hide-scrollbars"]);
         started.args(["--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--window-size=800,500", "--force-device-scale-factor=1"]);
         // (Sound only after a person's press, as for most visitors; `gc()` for the memory check.)
         started.args(["--autoplay-policy=document-user-activation-required", "--js-flags=--expose-gc", "--enable-precise-memory-info"]);
-        started.arg(format!("--user-data-dir={}", folder.join("profile").display())).arg(&address).stderr(std::process::Stdio::null());
-        let mut running = started.spawn().expect("the browser starts");
-        let done = served(&listener, &folder);
-        // Only the browser started here is stopped, by its own handle.
-        let _ = running.kill();
-        let _ = running.wait();
-        let done = done.expect("the page reported within four minutes");
-        println!("in {}:\n{done}", browser.display());
-        assert!(done.lines().any(|line| line == "failed=[]"), "the checks in the browser failed:\n{done}");
+        started.arg(format!("--user-data-dir={}", folder.join("profile").display())).arg(address).stderr(std::process::Stdio::null());
+        started.spawn().expect("the browser starts")
+    }
+
+    /// Safari, through `safaridriver` on a port of its own (`TAUT_BROWSER=safari`; on a Mac that
+    /// allows remote automation: `safaridriver --enable`). It has no headless mode: its window
+    /// shows on the Mac's screen.
+    struct Safari {
+        driver: std::process::Child,
+        port: u16,
+        session: String,
+    }
+
+    impl Safari {
+        /// A session of Safari's showing `address`, not waiting for it to load.
+        fn open(address: &str) -> Safari {
+            let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let driver = Command::new("safaridriver").args(["--port", &port.to_string()]).spawn().expect("safaridriver starts");
+            let since = Instant::now();
+            while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                assert!(since.elapsed() < Duration::from_secs(20), "safaridriver does not answer");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let said = webdriver(port, "POST", "/session", r#"{"capabilities":{"alwaysMatch":{"browserName":"safari","pageLoadStrategy":"none"}}}"#);
+            let session = said.split("\"sessionId\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_else(|| panic!("no Safari session: {said}")).to_string();
+            let safari = Safari { driver, port, session };
+            let went = webdriver(port, "POST", &format!("/session/{}/url", safari.session), &format!(r#"{{"url":"{address}"}}"#));
+            println!("Safari: session {}, {went}", safari.session);
+            safari
+        }
+    }
+
+    impl Safari {
+        /// Ends the session and the driver.
+        fn close(&mut self) {
+            webdriver(self.port, "DELETE", &format!("/session/{}", self.session), "");
+            let _ = self.driver.kill();
+            let _ = self.driver.wait();
+        }
+    }
+
+    /// Asks a WebDriver server on `port`: the body of its answer.
+    fn webdriver(port: u16, method: &str, path: &str, body: &str) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the driver answers");
+        let asked = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        stream.write_all(asked.as_bytes()).unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        answer.split_once("\r\n\r\n").map_or(answer.clone(), |(_, body)| body.to_string())
     }
 
     /// Serves the folder, each request on a thread of its own (a browser may open a connection

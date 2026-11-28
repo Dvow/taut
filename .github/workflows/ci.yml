@@ -502,8 +502,9 @@ jobs:
   # (TAUT_VIDEO=required): GStreamer's base, good and bad plugins and libav on Ubuntu (H.264 and
   # the captions in its stream); on the Mac also the checks
   # on the main thread, where AVFoundation's run loop turns, and the same in the iOS simulator
-  # (tests/video_apple.rs); on Ubuntu the web's player in headless Chrome and under Node
-  # (tests/video_web.rs). Android's run on the emulator of the `android` job.
+  # (tests/video_apple.rs), and the web's player in Safari through safaridriver; on Ubuntu the
+  # web's player in headless Chrome and under Node (tests/video_web.rs). Android's run on the
+  # emulator of the `android` job.
   video:
     strategy:
       fail-fast: false
@@ -540,3 +541,6 @@ jobs:
       - name: Video in a browser and under Node
         if: ${{ runner.os == 'Linux' && !cancelled() }}
         run: ~/ci test cargo test --features video --test video_web
+      - name: Video in Safari, through safaridriver (its window on the runner's screen, which is nobody's)
+        if: ${{ runner.os == 'macOS' && !cancelled() }}
+        run: sudo safaridriver --enable && TAUT_BROWSER=safari ~/ci test cargo test --features video --test video_web
