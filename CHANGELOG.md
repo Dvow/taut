@@ -439,6 +439,13 @@ code changes; a new patch version (0.1.0 → 0.1.1) never does.
   keeps its justification. On the web, tracks the browser adds after the video's metadata
   (Safari's own, of files and HLS streams) are listed. `examples/web_page.rs` serves HLS
   playlists (`.m3u8`), segments (`.m4s`) and WebVTT (`.vtt`) with their types.
+- **Video on Windows:** a seek in a fragmented MP4 reads its caption tracks from the fragment
+  it needs, found in the file's index (`mfra`, `sidx`) or among the fragments read before, not
+  from the first (for an address, no second download): in a file of 100 fragments, a seek read
+  336 bytes where it read 12,496. A movie box of size 0 (running to the file's end) is read.
+- **Video with `gpu-draw` on Windows, macOS and iOS:** a frame the texture was busy for is no
+  longer read back to the CPU a moment later, which held the UI thread up to 100 ms.
+- **Video on the web:** a browser cue with a blank line in its text shows whole; it was split.
 
 ## 0.3.0 (2026-11-24)
 
