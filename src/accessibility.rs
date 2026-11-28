@@ -240,7 +240,7 @@ pub(crate) struct Letters {
     /// Each line's first character; the first is 0.
     pub(crate) lines: Vec<u32>,
     /// Each character's place, from its box's corner. (A line break, or a space a wrap left
-    /// out, is empty at its line's end.) None for a document's.
+    /// out, is empty at its line's end.) For a document told whole: each line's.
     pub(crate) places: Vec<Rect>,
     /// The text, where it is not its node's own: a document's, told whole (see
     /// `markdown_view::WHOLE`). Else empty.
@@ -391,12 +391,13 @@ impl AccessNode {
         let (starts, count) = (self.line_starts(), self.text().chars().count() as u32);
         Some([*starts.get(line)?, starts.get(line + 1).copied().unwrap_or(count)])
     }
-    /// Where character `letter` lies in the window: as drawn, else its whole box. Past the end,
-    /// an empty place after the last.
+    /// Where character `letter` lies in the window: as drawn (in a document told whole, where
+    /// its line lies), else its whole box. Past the end, an empty place after the last.
     pub(crate) fn letter_rect(&self, letter: u32) -> Rect {
         let Some(letters) = &self.letters else { return self.rect };
         let corner = |place: Rect| place.moved(self.text_rect.x, self.text_rect.y);
-        match letters.places.get(letter as usize) {
+        let at = if letters.text.is_empty() { letter as usize } else { letters.lines.partition_point(|start| *start <= letter).saturating_sub(1) };
+        match letters.places.get(at) {
             Some(place) => corner(*place),
             None => letters.places.last().map_or(self.rect, |last| corner(rect(last.right(), last.y, 0.0, last.h))),
         }
@@ -425,17 +426,17 @@ impl AccessNode {
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn shown_letters(&self) -> [u32; 2] {
         let count = self.text().chars().count() as u32;
-        let Some(letters) = self.letters.as_ref().filter(|letters| !letters.places.is_empty()) else { return [0, count] };
+        let Some(letters) = self.letters.as_ref().filter(|letters| letters.text.is_empty()) else { return [0, count] };
         let shows = |place: &Rect| !place.moved(self.text_rect.x, self.text_rect.y).grow(0.5).intersect(self.seen).is_empty();
         let first = letters.places.iter().position(shows).unwrap_or(0);
         let last = letters.places.iter().rposition(shows).map_or(first, |last| last + 1);
         [first as u32, last as u32]
     }
     /// The character at a point in the window, or nearest it on the line there. None where
-    /// its letters are not known, or for a point outside it.
+    /// its letters are not known (a document's), or for a point outside it.
     #[cfg(any(not(target_os = "android"), test))]
     pub(crate) fn letter_at(&self, point: crate::geom::Point) -> Option<u32> {
-        let letters = self.letters.as_ref().filter(|_| self.rect.contains(point))?;
+        let letters = self.letters.as_ref().filter(|letters| letters.text.is_empty() && self.rect.contains(point))?;
         let near = |place: &Rect| {
             let place = place.moved(self.text_rect.x, self.text_rect.y);
             let (dx, dy) = ((place.x - point.x).max(point.x - place.right()).max(0.0), (place.y - point.y).max(point.y - place.bottom()).max(0.0));
@@ -1497,11 +1498,11 @@ impl Ui {
     }
 
     /// A hash of what the nodes are built from, but where boxes lie and the text: the boxes
-    /// (their layout and ids), focus, the cell keyed, columns, radio groups, long-list rows,
-    /// the layers walked, and misspellings.
+    /// (their layout and ids), the scale (letters lie on its pixels), focus, the cell keyed,
+    /// columns, radio groups, long-list rows, the layers walked, and misspellings.
     fn inputs_hash(&self) -> u64 {
-        let Ui { tree, visible_boxes: survey, focus, grids, tracks, rovers, access_rows: rows_told, notes, asks, layout_key, table_reading, .. } = self;
-        let mut key = fold(fold(*layout_key, *focus), grids.keyed_box().map_or(u64::MAX, u64::from));
+        let Ui { tree, visible_boxes: survey, focus, grids, tracks, rovers, access_rows: rows_told, notes, asks, layout_key, table_reading, scale, .. } = self;
+        let mut key = fold(fold(fold(*layout_key, scale.to_bits() as u64), *focus), grids.keyed_box().map_or(u64::MAX, u64::from));
         key = tree.specs.iter().fold(key, |key, spec| fold(key, spec.id));
         key = survey.roots.get(survey.reader_root..).unwrap_or_default().iter().fold(key, |key, root| fold(key, *root as u64));
         key = tracks.iter().fold(key, |key, track| fold(key, track.place as u64 | (track.shows as u64) << 32));

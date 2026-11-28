@@ -22,6 +22,7 @@ use crate::theme::Theme;
 use crate::ui::{Icon, Response, Stroke, Ui};
 use crate::widgets::{CROSS, DOWN, RIGHT};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Undo depth.
@@ -36,6 +37,9 @@ const IN_COMMENT: u8 = 1;
 const BRACKETS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
 /// The up arrow, for the find-previous button.
 const UP: Icon = Icon::line("M4 9.5 8 5.5 12 9.5");
+/// How many times code boxes have found their comments and strings: each finding's number tells
+/// it from every other, in any box.
+static FINDINGS: AtomicU64 = AtomicU64::new(0);
 
 /// A code token's kind, for its colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -582,8 +586,10 @@ pub struct CodeEditor {
     pieces: Vec<(usize, TokenKind)>,
     coloured: (u64, usize),
     /// The language its comments and strings are spell-checked in this run, where the app asked
-    /// (see `spell`).
+    /// (see `spell`); and its comments and strings (byte ranges) as found for a version, with that
+    /// finding's number (see `FINDINGS`).
     checked_in: Option<usize>,
+    comments_and_strings: (u64, u64, Vec<Range<usize>>),
 }
 
 impl std::fmt::Debug for CodeEditor {
@@ -646,6 +652,7 @@ impl CodeEditor {
             pieces: Vec::new(),
             coloured: (u64::MAX, 0),
             checked_in: None,
+            comments_and_strings: (u64::MAX, 0, Vec::new()),
         };
         code.index();
         code
@@ -776,6 +783,7 @@ impl CodeEditor {
         }
         if self.made_for.1 != *self.syntax {
             (self.made_for.1, self.sure, self.kept, self.coloured) = (*self.syntax, 1, 1, (u64::MAX, 0));
+            self.comments_and_strings.0 = u64::MAX;
         }
         let wrap = if self.wrap { width.max(8) } else { 0 };
         if wrap == self.wrapped_at {
@@ -943,6 +951,21 @@ impl CodeEditor {
         }
         self.kept = self.kept.max(self.sure);
         self.states[line]
+    }
+    /// Finds its comments and strings, as byte ranges, unless known as of this version.
+    fn find_comments_and_strings(&mut self) {
+        if self.comments_and_strings.0 == self.version {
+            return;
+        }
+        let mut found = Vec::new();
+        for line in 0..self.starts.len() {
+            self.colour(line);
+            let base = self.starts[line] as usize;
+            let starts = std::iter::once(0).chain(self.pieces.iter().map(|(end, _)| *end));
+            let checked = starts.zip(&self.pieces).filter(|(_, (_, sort))| matches!(sort, TokenKind::Comment | TokenKind::String));
+            found.extend(checked.map(|(start, (end, _))| base + start..base + end));
+        }
+        self.comments_and_strings = (self.version, FINDINGS.fetch_add(1, Ordering::Relaxed), found);
     }
     /// Highlights line `line` into `pieces`, unless it was the last highlighted.
     fn colour(&mut self, line: usize) {
@@ -1614,6 +1637,7 @@ impl Ui {
         self.column().grow().min(0.0, 3.0 * sizes.row).fill(t.panel).border(edge, 1.0).radius(t.radius).clip().open();
         let id = self.id("code");
         code.id = id;
+        self.tell_code_spelling(code);
         let mut state = self.interact(id);
         let version = code.version;
         if state.focused {
@@ -1982,6 +2006,16 @@ impl Ui {
                 self.check_piece(code, sort, at);
             }
         }
+    }
+
+    /// While a screen reader listens, a spell-checked code box of up to `TOLD_WHOLE` bytes has
+    /// the misspellings in all its comments and strings told, not only in those described.
+    fn tell_code_spelling(&mut self, code: &mut CodeEditor) {
+        let told_whole = self.listening && code.text.len() <= crate::spell::TOLD_WHOLE;
+        let (Some(language), Some(hooks), true) = (code.checked_in, self.asks.spelling.hooks(), told_whole) else { return };
+        code.find_comments_and_strings();
+        let (_, finding, parts) = &code.comments_and_strings;
+        (hooks.whole)(self, code.id, *finding, &code.text, parts, language);
     }
 
     /// Has the piece of text just described, from byte `at` of the code, checked for spelling

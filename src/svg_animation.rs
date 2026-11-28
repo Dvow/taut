@@ -42,7 +42,7 @@ use crate::event::{Key, Mods};
 use crate::geom::{Point, pt};
 use crate::path::{Path, Step};
 use crate::svg::{Drawing, File, ParsedDrawing, Track, color, number, numbers};
-use crate::ui::{Response, Ui};
+use crate::ui::{Response, Stroke, Ui};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::time::Duration;
@@ -1903,16 +1903,16 @@ impl AnimatedDrawing {
         events
     }
 
-    /// The stop Tab or Shift+Tab, kept by the box, goes to; none if neither was pressed.
+    /// The stop the Tabs and Shift+Tabs pressed go to, each taken in turn while there is a stop
+    /// that way (the window has the rest: they move focus on); none if none was taken.
     fn tabbed_to(&self, ui: &mut Ui) -> Option<usize> {
-        let back = if ui.key(Key::Tab, Mods::NONE) {
-            false
-        } else if ui.key(Key::Tab, Mods::SHIFT) {
-            true
-        } else {
-            return None;
-        };
-        self.listening.next_stop(self.focused.first().copied(), back)
+        let (mut at, mut went) = (self.focused.first().copied(), None);
+        while let Some(back) = first_tab(ui) {
+            let Some(next) = self.listening.next_stop(at, back) else { break };
+            ui.key(Key::Tab, if back { Mods::SHIFT } else { Mods::NONE });
+            (at, went) = (Some(next), Some(next));
+        }
+        went
     }
 
     /// Which of Tab and Shift+Tab the box keeps, to move focus within it: each with a stop that
@@ -1993,6 +1993,14 @@ fn crossed(from: &[usize], to: &[usize]) -> Vec<(&'static str, Vec<usize>)> {
     }
     events.extend(to.iter().filter(|element| !from.contains(element)).map(|element| ("mouseenter", vec![*element])));
     events
+}
+
+/// The first Tab or Shift+Tab pressed and not yet taken: whether with Shift.
+fn first_tab(ui: &Ui) -> Option<bool> {
+    ui.input.strokes.iter().find_map(|stroke| match stroke {
+        Stroke::Key(Key::Tab, mods) if !mods.ctrl && !mods.alt => Some(mods.shift),
+        _ => None,
+    })
 }
 
 /// SVG drawings that play their animation in a window.
@@ -2697,10 +2705,15 @@ mod window_tests {
         assert_eq!([false, true].map(|back| id(listening.next_stop(named("e"), back))), [None, Some("f")]);
     }
 
+    /// `STOPS` waiting for focus to move within it.
+    fn focus_stops() -> AnimatedDrawing {
+        let svg = STOPS.replace("</svg>", r##"<set href="#a" attributeName="fill" to="#0000ff" begin="a.focusin" end="a.focusout"/></svg>"##);
+        AnimatedDrawing::new(&svg).unwrap()
+    }
+
     /// `STOPS` waiting for focus to move within it, in a window with `buttons` before and after.
     fn stops_shown(buttons: bool) -> Trial<AnimatedDrawing> {
-        let svg = STOPS.replace("</svg>", r##"<set href="#a" attributeName="fill" to="#0000ff" begin="a.focusin" end="a.focusout"/></svg>"##);
-        Trial::new(AnimatedDrawing::new(&svg).unwrap(), move |drawing, ui| {
+        Trial::new(focus_stops(), move |drawing, ui| {
             if buttons {
                 ui.button("before");
             }
@@ -2738,6 +2751,32 @@ mod window_tests {
         assert_eq!(tabbed(&mut trial, &["Tab"]), ["a"]);
         trial.click(nothing);
         assert_eq!(tabbed(&mut trial, &["Shift+Tab"]), ["before"]);
+    }
+
+    #[test]
+    fn focus_the_app_moves_back_onto_a_drawing_described_before_comes_to_its_last_stop() {
+        let mut trial = Trial::new(focus_stops(), |drawing, ui| {
+            ui.animated_drawing(drawing, Color::BLACK).show();
+            if ui.button("back").clicked {
+                ui.move_focus(false);
+            }
+        });
+        trial.press(Role::Button, "back");
+        assert_eq!(focused_at(&trial), "e", "as Shift+Tab");
+    }
+
+    #[test]
+    fn tabs_pressed_before_the_window_runs_each_go_one_stop_on_in_a_drawing() {
+        let mut trial = stops_shown(true);
+        let tabs = |trial: &mut Trial<AnimatedDrawing>, count: usize, mods: Mods| {
+            (0..count).for_each(|_| _ = trial.ui.event(crate::Event::Key(Key::Tab, mods)));
+            trial.run();
+            focused_at(trial)
+        };
+        assert_eq!(tabbed(&mut trial, &["Tab", "Tab"]), ["before", "c"]);
+        assert_eq!(tabs(&mut trial, 2, Mods::NONE), "a");
+        assert_eq!(tabs(&mut trial, 2, Mods::NONE), "e");
+        assert_eq!(tabs(&mut trial, 3, Mods::SHIFT), "b");
     }
 
     #[test]

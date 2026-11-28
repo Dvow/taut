@@ -14,9 +14,9 @@ use crate::visible_boxes::{Fade, VisibleBox};
 use std::any::Any;
 use std::collections::HashMap;
 
-/// The smallest text drawn as letters, in units, once a pan-zoom view is described. Smaller text
-/// (a view zoomed far out) shows each line as a faint bar where its letters would be (see
-/// `stand_in`): letters that small can't be read, and the bar costs a rectangle.
+/// The smallest text drawn as letters, in units, in a pan-zoom view. Smaller text there (a view
+/// zoomed far out) shows each line as a faint bar where its letters would be (see `stand_in`):
+/// letters that small can't be read, and the bar costs a rectangle.
 const LEGIBLE: f32 = 4.0;
 
 /// An icon rasterized once at one size: each pixel's coverage.
@@ -25,11 +25,15 @@ pub(crate) struct Mask {
     pub(crate) cover: Vec<u8>,
 }
 
-/// Draws text box `at` (`inside`: the box less its padding), too small to read (see `LEGIBLE`):
-/// each line where `words` would put it, as a faint bar in its colour, as long as the line and
-/// as thick as its letters' middle (half their size), in the line's middle; cut to `inside`, on
-/// whole pixels.
-pub(crate) fn stand_in(tree: &Tree, at: u32, inside: Rect, canvas: &mut Canvas) {
+/// Draws text box `at` (`inside`: the box less its padding), too small to read (see `LEGIBLE`).
+/// In a pan-zoom view: each line where `words` would put it, as a faint bar in its colour, as
+/// long as the line and as thick as its letters' middle (half their size), in the line's
+/// middle; cut to `inside`, on whole pixels. Elsewhere, as `words` draws it.
+pub(crate) fn stand_in(painter: &mut Painter, at: u32, inside: Rect, canvas: &mut Canvas) {
+    let tree = painter.tree;
+    if !crate::pan_zoom::in_view_content(tree, at) {
+        return painter.words(at, inside, canvas);
+    }
     let (scale, spec, place) = (canvas.scale(), &tree.specs[at as usize], &tree.places[at as usize]);
     let Content::Text { start, end, font, color, wrap, side } = spec.content else { return };
     let pixel = |units: f32| (units * scale).round() / scale;
@@ -159,9 +163,9 @@ pub(crate) struct Shows {
     pub fade: Option<&'static Fades>,
     /// Fills every other line of a box's content, as `stripes` does.
     pub stripes: Option<ShowsStripes>,
-    /// Draws a text box too small to read as bars, as `stand_in` does: set by a pan-zoom view,
-    /// where text shrinks that far.
-    pub stand_in: Option<fn(&Tree, u32, Rect, &mut Canvas)>,
+    /// Draws a text box too small to read, as `stand_in` does (as bars in a pan-zoom view):
+    /// set by a pan-zoom view, where text shrinks that far.
+    pub stand_in: Option<fn(&mut Painter, u32, Rect, &mut Canvas)>,
 }
 /// Fills every other line of a box's content: the tree, the box, its place, the colour.
 type ShowsStripes = fn(&Tree, u32, Rect, Color, &mut Canvas);
@@ -501,7 +505,7 @@ impl Painter<'_> {
             Content::Stripes { color, .. } => self.shows.stripes.map_or((), |stripes| stripes(self.tree, at, r, color, canvas)),
             // (Text too small to read, where a pan-zoom view shrinks it, shows as bars.)
             Content::Text { font, .. } => match self.shows.stand_in {
-                Some(stand_in) if font.size < LEGIBLE => stand_in(self.tree, at, inside, canvas),
+                Some(stand_in) if font.size < LEGIBLE => stand_in(self, at, inside, canvas),
                 _ => self.words(at, inside, canvas),
             },
             // A picture the app let go draws nothing.

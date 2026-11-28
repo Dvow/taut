@@ -113,6 +113,8 @@ pub(crate) struct Shown {
     /// the characters before it), to count on from there.
     told: Option<Arc<Letters>>,
     counted: [[u32; 2]; 2],
+    /// What was laid out (see `Shown::laid_hash`) when the told text's lines were placed.
+    told_laid: u64,
     /// The link with keyboard focus and its box, and the link its context menu is for (0 for
     /// none).
     focused: u32,
@@ -312,7 +314,7 @@ impl Shown {
     /// Starts again for another parse, theme or scale: nothing measured or laid out.
     fn start(&mut self, doc: &Markdown, t: &Theme, scale: f32) {
         let writing = &doc.writing;
-        (self.theme, self.scale, self.width) = (Some(*t), scale, -1.0);
+        (self.theme, self.scale, self.width, self.told_laid) = (Some(*t), scale, -1.0, 0);
         if self.serial != doc.serial {
             (self.serial, self.picked, self.clicks) = (doc.serial, [0; 2], 0);
             (self.told, self.counted) = (None, [[0; 2]; 2]);
@@ -661,6 +663,47 @@ impl Shown {
     /// The row text byte `at` is on.
     fn row_at(&self, at: u32) -> usize {
         self.laid.rows.partition_point(|row| row.words[0] <= at).saturating_sub(1)
+    }
+
+    /// A hash of what is laid out and where: the blocks from and to, the rows, the top and
+    /// width, and how far each code block is scrolled sideways.
+    fn laid_hash(&self) -> u64 {
+        let scrolls = self.code_scrolls.iter().fold(0, |key, (at, across)| fold(fold(key, *at as u64), across.to_bits() as u64));
+        hash((self.first, self.next, self.laid.rows.len(), self.top.to_bits(), self.width.to_bits(), scrolls))
+    }
+
+    /// Where each line of the text lies (lines end at line breaks), from the document's top
+    /// left: around its rows laid out. A line with none laid out is empty, where laying out
+    /// reached before it.
+    fn line_places(&self, writing: &Writing) -> Vec<Rect> {
+        let rows = self.placed_rows(writing);
+        let (mut places, mut row, mut reached) = (Vec::new(), 0, rect(0.0, self.top, 0.0, 0.0));
+        for end in writing.words.match_indices('\n').map(|(at, _)| at as u32 + 1).chain([u32::MAX]) {
+            let first = row;
+            while rows.get(row).is_some_and(|(words, _)| words[0] < end) {
+                row += 1;
+            }
+            let place = rows[first..row].iter().map(|(_, place)| *place).reduce(|one, other| one.union(other));
+            reached = place.map_or(reached, |place| rect(place.x, place.bottom(), 0.0, 0.0));
+            places.push(place.unwrap_or(reached));
+        }
+        places
+    }
+
+    /// The rows laid out, in text order: each one's text bytes, and its place from the
+    /// document's top left (a code block's as scrolled sideways, cut to its box).
+    fn placed_rows(&self, writing: &Writing) -> Vec<([u32; 2], Rect)> {
+        let mut placed = Vec::with_capacity(self.laid.rows.len());
+        for (at, area) in self.areas.iter().enumerate().take(self.next).skip(self.first) {
+            let code = matches!(writing.blocks[at].kind, Kind::Code(_));
+            let across = self.code_scrolls.iter().find(|(code, _)| *code as usize == at).map_or(0.0, |(_, across)| *across);
+            for row in &self.laid.rows[area.rows[0] as usize..area.rows[1] as usize] {
+                let [left, right] = row_span(&self.laid, row);
+                let place = rect(row.left + left - across, row.top, right - left, row.high);
+                placed.push((row.words, if code { place.intersect(area.rect) } else { place }));
+            }
+        }
+        placed
     }
 
     /// Whether a link starts on a row below the focused link (`down`), or above it. A link not
@@ -1062,6 +1105,9 @@ impl Ui {
             self.lay_document_to(shown, doc, at);
             self.scroll_document(within, shown.areas[at].rect.y - view[0]);
         }
+        if WHOLE_TOLD && self.listening {
+            self.place_told_lines(shown, doc);
+        }
         self.keep_writings(kept);
         link.filter(|_| heading.is_none())
     }
@@ -1239,6 +1285,22 @@ impl Ui {
             let caret = [0, 1].map(|end| shown.letters_at(&doc.writing.words, end));
             self.tell_caret(caret);
         }
+    }
+
+    /// Tells readers that read a document whole where its lines lie (see `Letters::places`):
+    /// placed again where what is laid out changed. (That joins the layout's hash: the nodes are
+    /// built again with them.)
+    fn place_told_lines(&mut self, shown: &mut Shown, doc: &Markdown) {
+        let laid = shown.laid_hash();
+        self.layout_key = fold(self.layout_key, laid);
+        if shown.told_laid == laid {
+            return;
+        }
+        let places = shown.line_places(&doc.writing);
+        if let Some(told) = shown.told.as_mut() {
+            Arc::make_mut(told).places = places;
+        }
+        shown.told_laid = laid;
     }
 
     /// Copies the selected text, if any.
@@ -1650,6 +1712,35 @@ mod tests {
         let after = document(&trial);
         assert!(after.caret.is_some_and(|[_, moved]| moved < cursor && moved > cursor - 40), "{:?}", after.caret);
         assert!(after.letters.zip(told.letters).is_some_and(|(now, was)| Arc::ptr_eq(&now, &was)));
+    }
+
+    // (Where readers read a document whole: see `WHOLE_TOLD`.)
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+    #[test]
+    fn a_document_told_whole_says_where_each_line_lies() {
+        let text: String = (0..400).map(|n| format!("Paragraph {n} of many.\n\n")).collect();
+        let mut trial = scrolled_document(&text);
+        let words = trial.app.writing.words.clone();
+        let letter = |n: usize| words[..words.find(&format!("Paragraph {n} of")).unwrap()].chars().count() as u32;
+        let document = |trial: &Trial<Markdown>| trial.access_nodes().iter().find(|node| node.role == Role::Document).cloned().unwrap();
+        let within = |line: Rect, block: Rect| !line.is_empty() && line.x >= block.x && line.y >= block.y && line.right() <= block.right() && line.bottom() <= block.bottom();
+        // Each paragraph's letters lie on its own line, in its block, one below the other.
+        let told = document(&trial);
+        let lines: Vec<Rect> = (0..3).map(|n| told.letter_rect(letter(n) + 4)).collect();
+        for (n, line) in lines.iter().enumerate() {
+            assert!(within(*line, trial.find(Role::Paragraph, &format!("Paragraph {n} of many.")).rect), "{n}: {line:?}");
+        }
+        assert!(lines[0].bottom() <= lines[1].y && lines[1].bottom() <= lines[2].y && lines[0].h < told.rect.h / 10.0, "{lines:?} {:?}", told.rect);
+        // A range over three paragraphs shows on three lines: those lines.
+        #[cfg(windows)]
+        assert_eq!(told.range_rects([letter(0), letter(2) + 3]), lines);
+        // Far below is not laid out: none of it shows. There, once scrolled to it, it shows.
+        assert!(told.letter_rect(letter(399)).is_empty());
+        trial.click(crate::geom::pt(40.0, 8.0));
+        trial.key("Ctrl+Shift+End");
+        let told = document(&trial);
+        assert!(within(told.letter_rect(letter(399)), trial.find(Role::Paragraph, "Paragraph 399 of many.").rect));
+        assert!(told.letter_rect(letter(0)).is_empty());
     }
 
     /// Four thousand lines, each with code `high` lines high below it, then `Last words.`: code

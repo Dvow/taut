@@ -422,6 +422,16 @@ code changes; a new patch version (0.1.0 → 0.1.1) never does.
   The player now seeks elsewhere and back for it, its position held. A caption track Media
   Foundation tells of after the first frame (at times a file's second) now shows in
   `caption_tracks()`: the window wakes, and a paused video asks until every track told is listed.
+- **Pan-zoom text too small to read** shows as bars only in a view. Elsewhere in the window, text
+  under 4 units draws as letters (once a view had opened, all of it showed as bars).
+- **Documents told whole** (UI Automation, AT-SPI, macOS): each line has its own place. A range's
+  rectangles are its lines', and a letter lies in its line's (each was the whole document's).
+- **Spelling in the code box:** while a screen reader listens, it is told the misspellings in all
+  the comments and strings, up to 64 KB of code, not only in the lines in view.
+- **Tab:** focus that `ui.move_focus` moves onto a drawing described earlier in the pass comes in
+  as Tab would (by Shift+Tab, at its last element). Tabs pressed on a drawing before the window
+  runs go one element each (one was taken, the rest lost).
+- **Fixed (readers):** after a change of scale, letters kept the old scale's places.
 
 ## 0.3.0 (2026-11-24)
 

@@ -193,3 +193,41 @@ fn text_too_small_to_read_shows_as_a_bar_on_each_of_its_lines() {
     trial.run();
     assert!(inked(&trial, first, text).is_empty());
 }
+
+/// Small print beside a view (when `.0`), and the same small print on the view.
+fn small_print(view: &mut (bool, PanZoom), ui: &mut Ui) {
+    let t = ui.theme;
+    let small = taut::Font { size: 3.5, ..t.font };
+    ui.el().text("Small print", small, t.text).show();
+    if view.0 {
+        ui.pan_zoom(&mut view.1, "Plan", 0.05..=8.0);
+        ui.el().offset(20.0, 20.0).text("On the plan", small, t.text).show();
+        ui.close();
+    }
+}
+
+#[test]
+fn text_too_small_to_read_shows_as_bars_only_in_a_view() {
+    // At three pixels a unit, 3.5-unit letters show (one dot each).
+    let mut trial = Trial::new((false, PanZoom::default()), small_print);
+    trial.resize(320.0, 240.0, 3.0);
+    let label = trial.find(taut::Role::Text, "Small print").rect;
+    let area = |trial: &Trial<(bool, PanZoom)>| {
+        let (width, [x, y, w, h]) = (trial.screen.width, [label.x, label.y, label.w, label.h].map(|units| (units * 3.0) as usize));
+        (y..y + h).flat_map(|row| trial.screen.pixels[row * width + x..row * width + x + w].to_vec()).collect::<Vec<u32>>()
+    };
+    let alone = area(&trial);
+    let text = trial.ui.theme.text.0 | 0xff00_0000;
+    assert!(alone.contains(&text), "letters");
+    // With a view in the window, the small print beside it still shows letters, pixel for
+    // pixel; the same print on the view shows as a bar.
+    trial.app.0 = true;
+    trial.run();
+    assert_eq!(trial.find(taut::Role::Text, "Small print").rect, label);
+    assert!(area(&trial) == alone, "the same letters");
+    let on_plan = trial.find(taut::Role::Text, "On the plan").rect;
+    let width = trial.screen.width;
+    let (xs, ys) = ((on_plan.x * 3.0) as usize..(on_plan.right() * 3.0) as usize, (on_plan.y * 3.0) as usize..(on_plan.bottom() * 3.0) as usize);
+    let inked: Vec<u32> = ys.flat_map(|y| xs.clone().map(move |x| y * width + x)).map(|at| trial.screen.pixels[at]).filter(|pixel| *pixel != trial.ui.theme.bg.0 | 0xff00_0000).collect();
+    assert!(!inked.is_empty() && !inked.contains(&text), "a faint bar, no letters");
+}

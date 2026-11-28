@@ -79,8 +79,8 @@ Popovers anchored to their button.
 - **Docks:** split, stacked and tabbed; drag tabs to drop markers; float and re-dock; reorder,
   close, maximise; Ctrl+Tab, Ctrl+F6, Ctrl+F4. The layout is a plain value.
 - **Pan and zoom:** own coordinate space; pan by drag, wheel and bars; zoom by Ctrl+wheel, pinch and
-  keys. Only visible content is described, drawn at its zoomed size; text under 4 units shows
-  as a faint bar per line.
+  keys. Only visible content is described, drawn at its zoomed size; text in it under 4 units
+  shows as a faint bar per line.
 - **Node graphs:** typed ports, inputs for one wire or several, app parts in nodes, wiring with
   type checks, rubber-band selection, copy and delete, grid snap, frames that carry their nodes,
   bends on wires, undo and redo, raise on pick, panning while dragging at an edge, minimap.
@@ -92,7 +92,7 @@ Popovers anchored to their button.
 - **Code box:** syntax colouring from data (`Syntax`: Rust, C, Python, JavaScript, custom),
   multiple cursors, undo, folding; the system's keyboard on Android (no suggestions or capitals;
   its deletes keep each selection); comments and strings spell-checked when asked
-  (`ui.check_spelling`); cost is the visible lines.
+  (`ui.check_spelling`), all told to readers; cost is the visible lines.
 - **Inspector:** an app value as name/editor rows; folding sections, editable lists, filter,
   changed marks, reset, undo, several values at once.
 - **Rich text:** styled pieces with links, icons and pictures in one wrapping paragraph.

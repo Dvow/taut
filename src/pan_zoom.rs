@@ -24,7 +24,7 @@ use crate::color::Color;
 use crate::event::{Cursor, Key, Mods};
 use crate::geom::{Insets, Point, Rect, Size, pt, rect};
 use crate::id::{ById, Id, fold, hash};
-use crate::layout::{Align, BAR, Content, Flow, Length, NONE, Spec};
+use crate::layout::{Align, BAR, Content, Flow, Length, NONE, Spec, Tree};
 use crate::pen::Inked;
 use crate::ui::{Measure, Response, Ui};
 use std::ops::RangeInclusive;
@@ -164,6 +164,23 @@ pub(crate) fn part_id(of: Id, key: u64) -> Id {
     hash((of, hash(key)))
 }
 
+/// Whether box `at` lies in a view's content: it, or a box it lies in, is a view's inner box. (A
+/// menu opened from the content starts a layer of its own: not in it.)
+pub(crate) fn in_view_content(tree: &Tree, at: u32) -> bool {
+    let specs = &tree.specs;
+    let mut inside = at;
+    loop {
+        let up = specs[inside as usize].frame.parent;
+        if up == NONE {
+            return false;
+        }
+        if specs[inside as usize].id == part_id(specs[up as usize].id, INNER) {
+            return true;
+        }
+        inside = up;
+    }
+}
+
 /// Pan-and-zoom views: the app's own content that the user pans and zooms.
 impl Ui {
     /// Opens a pan-and-zoom view: a box filling its room, with its own space. Pans by dragging
@@ -211,7 +228,7 @@ impl Ui {
     #[cfg_attr(debug_assertions, track_caller)]
     pub(crate) fn open_pan_zoom(&mut self, view: &mut PanZoom, name: &str, zoom: RangeInclusive<f32>, drag_pans: bool, close_together: bool) -> Response {
         self.pan_zoom_views.settle = Some(settle);
-        // (Zoomed far out, text too small to read shows as bars: see `paint::stand_in`.)
+        // (Zoomed far out, text too small to read in it shows as bars: see `paint::stand_in`.)
         self.shows.stand_in = Some(crate::paint::stand_in);
         let zoom = zoom.start().max(1e-6)..=zoom.end().max(zoom.start().max(1e-6));
         view.repair(&zoom);

@@ -13,7 +13,8 @@
 //!
 //! A code box ([`Ui::code_editor`]) that asks has its comments and strings checked, as code
 //! editors do: the pieces its language's rules ([`Syntax`](crate::Syntax)) colour as such, each
-//! a box of its own, checked as part of the code.
+//! a box of its own, checked as part of the code. While a screen reader listens, all of them are
+//! checked, as all of a text box's text is (up to 64 KB).
 //!
 //! The checker is Windows' own (`ISpellChecker` through COM, Windows 8 on), or on Linux Enchant
 //! (`libenchant-2`, opened by name on first use, as FreeType is), which asks Hunspell, Nuspell
@@ -55,7 +56,7 @@ const OFFER_WAIT: Duration = Duration::from_millis(150);
 const LONG_LINE: usize = 2000;
 /// While a screen reader listens, a box's text up to this many bytes is checked whole; a longer
 /// one, as far as it shows.
-const TOLD_WHOLE: usize = 65_536;
+pub(crate) const TOLD_WHOLE: usize = 65_536;
 /// The wavelength and height of the wavy underline, in units.
 const WAVE: f32 = 4.0;
 const RISE: f32 = 1.0;
@@ -93,14 +94,19 @@ pub(crate) struct Hooks {
     /// Draws one box's wavy lines, in a colour.
     pub wavy: Wavy,
     /// The misspellings in the box of an id, as byte ranges of its text, in order: for screen
-    /// readers. All of them while one listens; else those visible. (A code box's: in the
-    /// comments and strings described.)
+    /// readers. All of them while one listens; else those visible. (A code box's: in its
+    /// comments and strings.)
     pub wrong: fn(&Spelling, Id) -> Vec<Range<usize>>,
     /// A code box takes the language it was asked to be checked in, if any.
     pub asked: fn(&mut Spelling) -> Option<usize>,
     /// A comment or string of a code box was described: the box's id, the piece's tree index,
     /// where its text starts in the code, and the language. It is checked.
     pub part: fn(&mut Spelling, Id, u32, usize, usize),
+    /// While a screen reader listens, a code box of up to `TOLD_WHOLE` bytes: its id; the number
+    /// of its finding of its comments and strings (one for each code and language rules), its
+    /// code, those comments and strings (byte ranges of the code), and its language. The
+    /// misspellings in all of them are found, to be told.
+    pub whole: fn(&mut Ui, Id, u64, &str, &[Range<usize>], usize),
     /// The correction chosen from a code box's menu, for the box to make: the byte range of
     /// its code it replaces, the old text, and the new.
     pub correction: fn(&mut Spelling, Id) -> Option<Correction>,
@@ -112,11 +118,11 @@ pub(crate) type Correction = (Range<usize>, String, String);
 /// Draws the wavy lines under misspellings in tree box `at`.
 pub(crate) type Wavy = fn(&mut Canvas, &Spelling, u32);
 
-static HOOKS: Hooks = Hooks { noted, rows, typed, settle, wavy, wrong, asked, part, correction };
+static HOOKS: Hooks = Hooks { noted, rows, typed, settle, wavy, wrong, asked, part, whole, correction };
 
 /// The misspellings found in box `id` when it was last processed (see `Hooks::wrong`): all,
-/// while a screen reader listens; else the visible ones. (A code box's from each of its pieces
-/// checked.)
+/// while a screen reader listens; else the visible ones. (A code box's in all its comments and
+/// strings, or from each of its pieces checked.)
 fn wrong(spelling: &Spelling, id: Id) -> Vec<Range<usize>> {
     let Some(kept) = spelling.kept.as_ref().and_then(|kept| kept.downcast_ref::<Kept>()) else { return Vec::new() };
     let mut words: Vec<Range<usize>> = kept.told.iter().filter(|told| told.0 == id).flat_map(|(.., all)| all.iter().cloned()).collect();
@@ -137,6 +143,11 @@ fn part(spelling: &mut Spelling, id: Id, at: u32, offset: usize, language: usize
     if let Some(kept) = kept(spelling) {
         kept.boxes.push(Checked { at, id, language, offset });
     }
+}
+
+/// A code box told whole (see `Hooks::whole`).
+fn whole(ui: &mut Ui, id: Id, finding: u64, code: &str, parts: &[Range<usize>], language: usize) {
+    with_kept(ui, |ui, kept| kept.told_code(ui, id, finding, code, parts, language));
 }
 
 /// The correction a code box's menu chose (see `Hooks::correction`).
@@ -235,14 +246,20 @@ struct Kept {
     /// The words to send to a checker from this pass, not yet sent: each with its language.
     asking: Vec<(usize, String)>,
     /// While a screen reader listens: each checked box's misspellings in all its text (see
-    /// `told_in`), with a hash of what they were found from.
-    told: Vec<(Id, u64, Vec<Range<usize>>)>,
+    /// `told_in`); and each code box's found this pass, in all its comments and strings (see
+    /// `told_code`).
+    told: Vec<Told>,
+    whole: Vec<Told>,
     /// This run's wavy lines in window coordinates, each with the box whose text it underlines,
     /// in description order; and their colour, the theme's red.
     wrong: Vec<(u32, Rect)>,
     red: Color,
     checking: Checking,
 }
+
+/// A box's misspellings in all its text, for screen readers: its id, a hash of what they were
+/// found from, and their byte ranges.
+type Told = (Id, u64, Vec<Range<usize>>);
 
 /// State shared by the interface and the checking thread: work and results, and the condition
 /// signalling a change on either side.
@@ -299,6 +316,7 @@ impl Kept {
             ignores: 0,
             asking: Vec::new(),
             told: Vec::new(),
+            whole: Vec::new(),
             wrong: Vec::new(),
             red: Color::NONE,
             checking,
@@ -681,10 +699,12 @@ impl Kept {
         }
         self.red = ui.theme.red;
         self.wrong.clear();
-        let (boxes, mut was_told) = (std::mem::take(&mut self.boxes), std::mem::take(&mut self.told));
+        let (boxes, mut was_told, whole) = (std::mem::take(&mut self.boxes), std::mem::take(&mut self.told), std::mem::take(&mut self.whole));
         let mut found = Vec::with_capacity(boxes.len());
         for checked in &boxes {
-            if ui.listening && Self::checked_whole(ui, checked) {
+            // (A code box told whole has all its comments and strings told: see `told_code`.)
+            let told_whole = whole.iter().any(|(id, ..)| *id == checked.id);
+            if ui.listening && !told_whole && Self::checked_whole(ui, checked) {
                 let told = self.told_in(ui, checked, &mut was_told);
                 self.told.push(told);
             }
@@ -698,6 +718,7 @@ impl Kept {
         }
         (self.found, self.boxes, self.next) = (found, boxes, None);
         self.boxes.clear();
+        self.told.extend(whole);
         self.send_and_take();
     }
 
@@ -708,7 +729,7 @@ impl Kept {
     /// While a screen reader listens: the misspellings in all of a checked box's text, seen or
     /// not, as byte ranges of the text it stands for (as far as known, unknown words sent). Not
     /// the word being written. Taken from `was` where its text and what is known are unchanged.
-    fn told_in(&mut self, ui: &mut Ui, checked: &Checked, was: &mut Vec<(Id, u64, Vec<Range<usize>>)>) -> (Id, u64, Vec<Range<usize>>) {
+    fn told_in(&mut self, ui: &mut Ui, checked: &Checked, was: &mut Vec<Told>) -> Told {
         let Content::Text { start, end, .. } = ui.tree.specs[checked.at as usize].content else { return (checked.id, 0, Vec::new()) };
         let (start, end) = (start as usize, end as usize);
         let typing = ui.focus == checked.id && ui.edit.id == checked.id && ui.edit.writing && ui.edit.cursor == ui.edit.anchor;
@@ -717,18 +738,42 @@ impl Kept {
         if let Some(at) = was.iter().position(|(id, made, _)| *id == checked.id && *made == key) {
             return was.swap_remove(at);
         }
-        let (mut found, mut wrong) = (Vec::new(), Vec::new());
-        words(&ui.tree.strings[start..end], &mut found);
-        for word in found.into_iter().map(|word| start + word.start..start + word.end) {
+        let mut wrong = Vec::new();
+        self.wrong_words(&ui.tree.strings, start..end, writing, checked.language, &mut wrong);
+        wrong.iter_mut().for_each(|word| *word = word.start - start + checked.offset..word.end - start + checked.offset);
+        (checked.id, key, wrong)
+    }
+    /// While a screen reader listens: the misspellings in all of a code box's comments and
+    /// strings (`parts` of `code`, found as `finding`), seen or not, as `told_in` finds a box's;
+    /// for this pass. Taken from the last pass's where the finding and what is known are
+    /// unchanged.
+    fn told_code(&mut self, ui: &Ui, id: Id, finding: u64, code: &str, parts: &[Range<usize>], language: usize) {
+        let typing = ui.focus == id && ui.edit.id == id && ui.edit.writing && ui.edit.cursor == ui.edit.anchor;
+        let writing = typing.then_some(ui.edit.cursor);
+        let key = hash((finding, self.languages[language].version, self.ignores, writing));
+        let mut wrong = Vec::new();
+        match self.told.iter().find(|(was, made, _)| *was == id && *made == key) {
+            Some((.., known)) => wrong.clone_from(known),
+            None => parts.iter().for_each(|part| self.wrong_words(code, part.clone(), writing, language, &mut wrong)),
+        }
+        self.whole.retain(|(was, ..)| *was != id);
+        self.whole.push((id, key, wrong));
+    }
+    /// The misspellings in bytes `part` of `text`, onto `wrong` as byte ranges of `text`:
+    /// words misspelled (as far as known, unknown words sent) or written twice. Not the word at
+    /// byte `writing`, being written.
+    fn wrong_words(&mut self, text: &str, part: Range<usize>, writing: Option<usize>, language: usize, wrong: &mut Vec<Range<usize>>) {
+        let mut found = Vec::new();
+        words(&text[part.clone()], &mut found);
+        for word in found.into_iter().map(|word| part.start + word.start..part.start + word.end) {
             if writing.is_some_and(|at| word.start <= at && at <= word.end) {
                 continue;
             }
-            let twice = !self.languages[checked.language].none && self.twice(&ui.tree.strings, start, word.clone()).is_some();
-            if twice || self.verdict(checked.language, &ui.tree.strings[word.clone()]) == Verdict::Wrong {
-                wrong.push(word.start - start + checked.offset..word.end - start + checked.offset);
+            let twice = !self.languages[language].none && self.twice(text, part.start, word.clone()).is_some();
+            if twice || self.verdict(language, &text[word.clone()]) == Verdict::Wrong {
+                wrong.push(word);
             }
         }
-        (checked.id, key, wrong)
     }
 
     /// A checked box's visible content and the window area it covers, its misspellings as byte
@@ -1885,6 +1930,25 @@ pub(crate) mod tests {
         trial.app.checked = None;
         trial.run();
         assert_eq!((told_wrong(&trial).len(), wrong(&trial.ui).len()), (0, 0));
+    }
+
+    #[test]
+    fn a_screen_reader_is_told_a_code_boxs_misspellings_out_of_view_too() {
+        // A comment at the top and one far below, out of view: both are told, one is drawn.
+        let middle: String = (0..200).map(|n| format!("let x{n} = {n};\n")).collect();
+        let mut trial = code_trial(&format!("// the quikc fox\n{middle}/* jumps ovr */ let s = \"dgo\";\n"), &crate::Syntax::RUST);
+        assert_eq!(told_wrong(&trial), ["quikc", "ovr", "dgo"]);
+        assert_eq!(wrong(&trial.ui).len(), 1, "one wavy line, in view");
+        // Mended far below, it is no longer told.
+        let mended = trial.app.code.text().replace("ovr", "over");
+        trial.app.code.set_text(mended);
+        trial.run();
+        assert_eq!(told_wrong(&trial), ["quikc", "dgo"]);
+        // Past 64 KB of code, those in view are told, as in a text box.
+        let long: String = (0..5000).map(|n| format!("let x{n} = {n};\n")).collect();
+        trial.app.code.set_text(format!("// the quikc fox\n{long}// jumps ovr\n"));
+        trial.run();
+        assert_eq!(told_wrong(&trial), ["quikc"]);
     }
 
     #[test]

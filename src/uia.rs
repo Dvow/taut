@@ -3086,6 +3086,121 @@ pub(crate) mod tests {
         tree.hwnd.set(0);
     }
 
+    /// The nodes of an interface described by `describe` in a window 420 by 300, read by a
+    /// screen reader, once settled.
+    fn nodes_of(mut describe: impl FnMut(&mut crate::Ui)) -> Vec<AccessNode> {
+        let mut ui = crate::Ui::new(Box::new(crate::text::BuiltInFont), Box::new(crate::LocalClipboard::default()));
+        ui.resize(crate::Size { w: 420.0, h: 300.0 }, 1.0);
+        ui.set_screen_reader(true);
+        (0..3).for_each(|_| _ = ui.run(&mut describe));
+        ui.access_nodes().to_vec()
+    }
+
+    #[test]
+    fn windows_itself_reads_where_each_line_of_a_document_lies() {
+        // Windows' own UI Automation client, only reading, a document told whole: the
+        // rectangles of all its text are its lines in view, each its own. (No window.)
+        type Handle = *mut c_void;
+        let core = library("uiautomationcore.dll").unwrap();
+        let (node_of, pattern_of): (unsafe extern "system" fn(*mut Face, *mut Handle) -> i32, unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32) =
+            unsafe { (found(core, c"UiaNodeFromProvider").unwrap(), found(core, c"UiaGetPatternProvider").unwrap()) };
+        let all_of: unsafe extern "system" fn(Handle, *mut Handle) -> i32 = unsafe { found(core, c"TextPattern_get_DocumentRange").unwrap() };
+        let rects_of: unsafe extern "system" fn(Handle, *mut *mut c_void) -> i32 = unsafe { found(core, c"TextRange_GetBoundingRectangles").unwrap() };
+        let let_go: [unsafe extern "system" fn(Handle) -> i32; 3] = unsafe { [c"UiaTextRangeRelease", c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
+        let text: String = (0..300).map(|n| format!("Paragraph {n} of many.\n\n")).collect();
+        let doc = crate::Markdown::parse(&text);
+        let nodes = nodes_of(|ui| {
+            ui.column().grow().scroll().open();
+            ui.markdown(&doc);
+            ui.close();
+        });
+        let document = nodes.iter().find(|node| node.role == Role::Document).unwrap().clone();
+        let lines = document.range_rects([0, document.text().chars().count() as u32]);
+        assert!(lines.len() > 3 && lines.windows(2).all(|pair| pair[0].bottom() <= pair[1].y), "{lines:?}");
+        let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
+        assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+        let tree = made_tree(nodes);
+        let (scale, corner, automation) = (tree.scale.get(), tree.corner(), automation().unwrap());
+        let (face, mut node, mut pattern, mut all, mut row) = (Provider::of(&tree, document.id, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        let mut last = 0;
+        unsafe {
+            assert_eq!((node_of(face, &mut node), pattern_of(node, 10014, &mut pattern), all_of(pattern, &mut all)), (0, 0, 0));
+            assert_eq!((rects_of(all, &mut row), (automation.last)(row, 1, &mut last)), (0, 0));
+        }
+        let number = |at: i32| {
+            let mut number = 0.0f64;
+            assert_eq!(unsafe { (automation.get)(row, &at, (&raw mut number).cast()) }, 0);
+            number as f32
+        };
+        let told: Vec<Rect> = (0..(last + 1) / 4)
+            .map(|at| rect((number(4 * at) - corner.x as f32) / scale, (number(4 * at + 1) - corner.y as f32) / scale, number(4 * at + 2) / scale, number(4 * at + 3) / scale))
+            .collect();
+        assert_eq!(told, lines);
+        unsafe {
+            SafeArrayDestroy(row);
+            let_go[0](all);
+            [pattern, node].into_iter().zip(&let_go[1..]).for_each(|(held, let_go)| _ = let_go(held));
+            Provider::release(face);
+            CoUninitialize();
+        }
+        tree.hwnd.set(0);
+    }
+
+    #[test]
+    fn windows_itself_reads_a_code_boxs_words_spelt_wrong_out_of_view() {
+        // Windows' own UI Automation client, only reading: annotations on a spell-checked code
+        // box's text, at a comment in view and one far below it. (No window.)
+        type Handle = *mut c_void;
+        let core = library("uiautomationcore.dll").unwrap();
+        let (node_of, pattern_of): (unsafe extern "system" fn(*mut Face, *mut Handle) -> i32, unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32) =
+            unsafe { (found(core, c"UiaNodeFromProvider").unwrap(), found(core, c"UiaGetPatternProvider").unwrap()) };
+        let all_of: unsafe extern "system" fn(Handle, *mut Handle) -> i32 = unsafe { found(core, c"TextPattern_get_DocumentRange").unwrap() };
+        let widen: unsafe extern "system" fn(Handle, i32) -> i32 = unsafe { found(core, c"TextRange_ExpandToEnclosingUnit").unwrap() };
+        let go: unsafe extern "system" fn(Handle, i32, i32, *mut i32) -> i32 = unsafe { found(core, c"TextRange_Move").unwrap() };
+        let look: unsafe extern "system" fn(Handle, i32, *mut Variant) -> i32 = unsafe { found(core, c"TextRange_GetAttributeValue").unwrap() };
+        let text_of: unsafe extern "system" fn(Handle, i32, *mut Text) -> i32 = unsafe { found(core, c"TextRange_GetText").unwrap() };
+        let let_go: [unsafe extern "system" fn(Handle) -> i32; 3] = unsafe { [c"UiaTextRangeRelease", c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
+        let middle: String = (0..200).map(|n| format!("let x{n} = {n};\n")).collect();
+        let mut code = crate::CodeEditor::new(format!("// the quikc fox\n{middle}// jumps ovr\n"), &crate::Syntax::RUST);
+        let nodes = nodes_of(|ui| {
+            ui.spell_with(None, crate::spell::tests::stand_in, true);
+            ui.code_editor(&mut code, "Source");
+        });
+        let source = nodes.iter().find(|node| node.role == Role::TextBox).unwrap().id;
+        let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
+        assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+        let tree = made_tree(nodes);
+        let (face, mut node, mut pattern, mut stretch, mut went, mut text) =
+            (Provider::of(&tree, source, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 1, std::ptr::null_mut());
+        let spelt_wrong = |stretch: Handle| {
+            let mut value = std::mem::MaybeUninit::<Variant>::zeroed();
+            assert_eq!(unsafe { look(stretch, MARKS, value.as_mut_ptr()) }, 0);
+            let (value, mut first) = (unsafe { value.assume_init() }, 0i32);
+            let marked = value.kind == 0x2003 && unsafe { SafeArrayGetElement(value.held.object, &0, (&raw mut first).cast()) } == 0;
+            (value.kind == 0x2003).then(|| unsafe { SafeArrayDestroy(value.held.object) });
+            marked && first == SPELT_WRONG
+        };
+        // Format unit by format unit, the text of those annotated as spelt wrong.
+        let mut wrong = Vec::new();
+        unsafe {
+            assert_eq!((node_of(face, &mut node), pattern_of(node, 10014, &mut pattern), all_of(pattern, &mut stretch), widen(stretch, 1)), (0, 0, 0, 0));
+            while went == 1 {
+                if spelt_wrong(stretch) {
+                    assert_eq!(text_of(stretch, -1, &mut text), 0);
+                    wrong.push(read_text(text));
+                }
+                assert_eq!(go(stretch, 1, 1, &mut went), 0);
+            }
+        }
+        assert_eq!(wrong, ["quikc", "ovr"]);
+        unsafe {
+            [stretch, pattern, node].into_iter().zip(let_go).for_each(|(held, let_go)| _ = let_go(held));
+            Provider::release(face);
+            CoUninitialize();
+        }
+        tree.hwnd.set(0);
+    }
+
     #[test]
     fn windows_is_told_what_changed_and_no_more() {
         let was = everything();

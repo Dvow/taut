@@ -90,8 +90,9 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
 - Node graphs: frames don't nest or hold other frames; only the first 64 inputs of a node can
   take several wires; a wire's bends are reached by keys only while its output's node is in
   view; undo keeps a copy of the graph per step (100 steps or 100,000 nodes in all).
-- Spelling: readers get a code box's errors among the lines in view only; UI Automation's
-  `FindAttribute` unanswered.
+- Spelling: UI Automation's `FindAttribute` unanswered.
+- Tab: several pressed before the window runs are judged by the box focused before them: one
+  that moves focus onto an animated drawing, then the next, passes over the drawing's elements.
 
 ## Renderers
 
@@ -158,6 +159,8 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
 
 - iOS, Android and the web tell each block in view its part of the selection: their readers read
   no document whole.
+- Told whole, a document's letters lie where their line does, not each in its own place; a line
+  not laid out (past a screen around the view) has none.
 - Past 100 deep, nesting becomes text where blank lines times depth would pass 4 million.
 
 ## File dialog
@@ -346,7 +349,8 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
   virtualized items). Windows lists the selected rows in view.
 - Letter places only for text that shows and is one box's (not `ui.words` pieces or a row read
   as one); elsewhere lines are as typed.
-- Misspellings told for all of a box's text up to 64 KB; past that, the visible words.
+- Misspellings told for all of a box's text (a code box's comments and strings) up to 64 KB;
+  past that, the visible words.
 - While a reader listens, a scroll walks every box: 10,000 rows take 1.6 times as long per
   scroll (9.7 ms instead of 6.2, measured on a busy PC). No cost without a reader. Long lists
   still cost only visible rows.

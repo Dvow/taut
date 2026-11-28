@@ -231,7 +231,8 @@ pub(crate) struct Input {
     /// the wheel consumes it, and nothing scrolls by it then.)
     pub wheel: [f32; 2],
     pub strokes: Vec<Stroke>,
-    /// Tab moved focus since the last run: `Some(true)` with Shift, backward.
+    /// Tab, or `Ui::move_focus`, moved focus since the last run: `Some(true)` with Shift, backward.
+    /// (Kept through the passes of a run.)
     pub tabbed: Option<bool>,
     /// The keys down now; and whether that was asked during the last run (only then does a key
     /// release run the interface).
@@ -1204,7 +1205,9 @@ impl Ui {
         // A select-all no text box took in a settled run is dropped; so is an animation nothing
         // asked for.
         self.select_all &= !settled;
-        (self.stretched_to, self.arrowed) = (0, 0);
+        // (Which way Tab moved focus holds through all the run's passes: focus the app moved in
+        // one reaches a box described before the move, in the next.)
+        (self.stretched_to, self.arrowed, self.input.tabbed) = (0, 0, None);
         self.tweens.retain(|_, tween| std::mem::take(&mut tween.asked));
         // Requests for a box never described in the run are dropped.
         self.asks.settled();
@@ -1410,7 +1413,7 @@ impl Ui {
     /// pass.
     fn forget_handled_input(&mut self) {
         let input = &mut self.input;
-        (input.pressed, input.released, input.wheel, input.moved, input.tabbed) = ([false; 3], [false; 3], [0.0; 2], false, None);
+        (input.pressed, input.released, input.wheel, input.moved) = ([false; 3], [false; 3], [0.0; 2], false);
         input.strokes.clear();
         input.strokes.extend(self.again_key.take().map(|(key, mods)| Stroke::Key(key, mods)));
         self.files.clear();

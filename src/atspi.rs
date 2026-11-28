@@ -3490,6 +3490,58 @@ pub(crate) mod tests {
         assert_eq!(last, "Paragraph 299 of many.", "the selected text out of view is read");
     }
 
+    /// An interface described by `describe` in a window 420 by 300, read by a screen reader, once
+    /// settled.
+    fn settled(mut describe: impl FnMut(&mut Ui)) -> Ui {
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 420.0, h: 300.0 }, 1.0);
+        ui.set_screen_reader(true);
+        (0..3).for_each(|_| _ = ui.run(&mut describe));
+        ui
+    }
+
+    #[test]
+    fn a_documents_letters_are_told_where_their_lines_lie() {
+        let text: String = (0..300).map(|n| format!("Paragraph {n} of many.\n\n")).collect();
+        let doc = crate::Markdown::parse(&text);
+        let mut ui = settled(|ui| {
+            ui.column().grow().scroll().open();
+            ui.markdown(&doc);
+            ui.close();
+        });
+        let (mut readers, mut peer) = told_of(&mut ui);
+        let document = readers.path(Which::Thing(0, readers.frames[0].nodes.iter().position(|node| node.role == Role::Document).unwrap()));
+        let words = &doc.writing.words;
+        let letter = |n: usize| words[..words.find(&format!("Paragraph {n} of")).unwrap()].chars().count() as i32;
+        let r = &mut readers;
+        // Each paragraph's letters lie in its paragraph, (window coordinates, 1) one line below
+        // the other; a range in one paragraph is its line.
+        let blocks: Vec<Vec<i32>> = (0..2).map(|n| numbers_in(&peer.get(r, &path_of(r, &format!("Paragraph {n} of many.")), COMPONENT, "GetExtents", &[1]).1, 4)).collect();
+        let lines: Vec<Vec<i32>> = (0..2).map(|n| numbers_in(&peer.get(r, &document, TEXT, "GetCharacterExtents", &[letter(n) + 4, 1]).1, 4)).collect();
+        for (line, block) in lines.iter().zip(&blocks) {
+            assert!(line[2] > 0 && line[0] >= block[0] && line[1] >= block[1] && line[0] + line[2] <= block[0] + block[2] && line[1] + line[3] <= block[1] + block[3], "{line:?} in {block:?}");
+        }
+        assert!(lines[0][1] + lines[0][3] <= lines[1][1], "{lines:?}");
+        assert_eq!(numbers_in(&peer.get(r, &document, TEXT, "GetRangeExtents", &[letter(1), letter(1) + 9, 1]).1, 4), lines[1]);
+    }
+
+    #[test]
+    fn a_code_boxs_words_spelt_wrong_out_of_view_are_told() {
+        let middle: String = (0..200).map(|n| format!("let x{n} = {n};\n")).collect();
+        let source = format!("// the quikc fox\n{middle}// jumps ovr\n");
+        let mut code = crate::CodeEditor::new(&source, &crate::Syntax::RUST);
+        let mut ui = settled(|ui| {
+            ui.spell_with(None, crate::spell::tests::stand_in, true);
+            ui.code_editor(&mut code, "Source");
+        });
+        let (mut readers, mut peer) = told_of(&mut ui);
+        let path = path_of(&readers, "Source");
+        let [near, far] = ["quikc", "ovr"].map(|word| source[..source.find(word).unwrap()].chars().count() as i32);
+        let r = &mut readers;
+        let value = |peer: &mut Peer, r: &mut Readers, at: i32| body(&peer.ask(r, &path, TEXT, "GetAttributeValue", "is", Pack::default().i32(at).text("invalid")).3).text().unwrap().to_string();
+        assert_eq!([near, far, far - 2].map(|at| value(&mut peer, r, at)), ["spelling", "spelling", ""]);
+    }
+
     #[test]
     fn what_is_out_of_view_and_the_words_spelt_wrong_are_told() {
         let mut app = App { name: "the quikc fox".into(), checked: true, lines: 40, ..Default::default() };
