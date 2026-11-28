@@ -1074,29 +1074,64 @@ fn own_language() -> String {
 #[cfg(windows)]
 struct Speller(*mut Com);
 
+/// What making the spell checker factory gives while the spelling server another program just
+/// let go of is still stopping (`CO_E_SERVER_STOPPING`): made again a moment later, it works.
+#[cfg(windows)]
+const SERVER_STOPPING: i32 = 0x8008_0008_u32 as i32;
+/// How many times a checker is made while that server stops, 20 ms apart: 5 s.
+#[cfg(windows)]
+const STOPPING_TRIES: u32 = 250;
+
 #[cfg(windows)]
 impl Speller {
     /// Windows' checker for the language of this name, from the spell checker factory, if it
     /// has one. (COM is initialized multithreaded on this thread: it is the checking thread,
     /// which has no window.)
     fn open(language: &str) -> Option<Speller> {
+        let name = wide(&language.replace('_', "-"));
+        // SAFETY: COM for this thread, which is not a window's.
+        unsafe { crate::windows::sys::CoInitializeEx(std::ptr::null_mut(), 0) };
+        until_not_stopping(|| Speller::made(&name))
+    }
+
+    /// One try: the checker for the language of this NUL-terminated name, none where the
+    /// factory has none, or the error that stopped it.
+    fn made(name: &[u16]) -> Result<Option<Speller>, i32> {
         const FACTORY: [u32; 4] = named(0x7AB3_6653, 0x1796, 0x484B, [0xBD, 0xFA, 0xE7, 0x4F, 0x1D, 0xB7, 0xC1, 0xDC]);
         const A_FACTORY: [u32; 4] = named(0x8E01_8A9D, 0x2415, 0x4677, [0xBF, 0x08, 0x79, 0x4E, 0xA6, 0x1F, 0x94, 0xBB]);
-        let (name, mut factory, mut checker, mut known) = (wide(&language.replace('_', "-")), std::ptr::null_mut(), std::ptr::null_mut(), 0i32);
+        let (mut factory, mut checker, mut known) = (std::ptr::null_mut(), std::ptr::null_mut(), 0i32);
         // SAFETY: the factory is created, asked whether it supports the language (4) and for
-        // its checker (5), and released. The name is NUL-terminated and outlives the calls.
+        // its checker (5), and released. The name outlives the calls.
         unsafe {
-            crate::windows::sys::CoInitializeEx(std::ptr::null_mut(), 0);
-            if crate::windows::sys::CoCreateInstance(&FACTORY, std::ptr::null_mut(), 1, &A_FACTORY, &mut factory) < 0 || factory.is_null() {
-                return None;
+            let made = crate::windows::sys::CoCreateInstance(&FACTORY, std::ptr::null_mut(), 1, &A_FACTORY, &mut factory);
+            if made < 0 || factory.is_null() {
+                return Err(made);
             }
-            Com::function::<unsafe extern "system" fn(*mut Com, *const u16, *mut i32) -> i32>(factory, 4)(factory, name.as_ptr(), &mut known);
-            if known != 0 {
-                Com::function::<unsafe extern "system" fn(*mut Com, *const u16, *mut *mut Com) -> i32>(factory, 5)(factory, name.as_ptr(), &mut checker);
+            let mut asked = Com::function::<unsafe extern "system" fn(*mut Com, *const u16, *mut i32) -> i32>(factory, 4)(factory, name.as_ptr(), &mut known);
+            if asked >= 0 && known != 0 {
+                asked = Com::function::<unsafe extern "system" fn(*mut Com, *const u16, *mut *mut Com) -> i32>(factory, 5)(factory, name.as_ptr(), &mut checker);
             }
             Com::release(factory);
+            if asked < 0 {
+                return Err(asked);
+            }
         }
-        (!checker.is_null()).then(|| Speller(checker))
+        Ok((!checker.is_null()).then(|| Speller(checker)))
+    }
+}
+
+/// What `attempt` makes, tried again 20 ms later while it says the spelling server is stopping,
+/// `STOPPING_TRIES` times at most; none after any other error. (Taken for "no checker", the
+/// language would go unchecked for as long as the window is open.)
+#[cfg(windows)]
+fn until_not_stopping<T>(mut attempt: impl FnMut() -> Result<Option<T>, i32>) -> Option<T> {
+    let mut tries = 1;
+    loop {
+        match attempt() {
+            Err(SERVER_STOPPING) if tries < STOPPING_TRIES => std::thread::sleep(Duration::from_millis(20)),
+            made => return made.ok().flatten(),
+        }
+        tries += 1;
     }
 }
 
@@ -2000,6 +2035,26 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         told(&ui)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_checker_is_made_again_while_the_spelling_server_stops() {
+        // (On a runner, the spelling server the last test program let go of was still stopping
+        // as the next one opened its first checker, in 129 of 320 runs.)
+        let mut tries = 0;
+        let made = until_not_stopping(|| {
+            tries += 1;
+            if tries < 3 { Err(SERVER_STOPPING) } else { Ok(Some(tries)) }
+        });
+        assert_eq!(made, Some(3));
+        let mut tries = 0;
+        let failed = until_not_stopping(|| {
+            tries += 1;
+            Err::<Option<u8>, _>(0x8000_4005_u32 as i32)
+        });
+        assert_eq!((failed, tries), (None, 1), "another error is not tried again");
+        assert_eq!(until_not_stopping(|| Ok::<Option<u8>, i32>(None)), None);
     }
 
     #[cfg(windows)]

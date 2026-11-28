@@ -93,6 +93,9 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
 - Spelling: UI Automation's `FindAttribute` unanswered.
 - Tab: several pressed before the window runs are judged by the box focused before them: one
   that moves focus onto an animated drawing, then the next, passes over the drawing's elements.
+- Spelling on macOS: when the spell server times out while the main thread is busy,
+  `NSSpellChecker` throws `NSXPCSpellServerTimeoutException`, which Rust can't catch: the program
+  ends.
 
 ## Renderers
 
@@ -296,6 +299,8 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
   CEA-608's rows), not its colours or fonts; forced-only subtitles not listed; named by the
   playlist's `NAME`, a file's by its language only. After a paused seek, CEA-608 and CEA-708 show
   from their next caption on. Checked only on GitHub's runner and in the iOS simulator.
+- iOS simulator: the `AVAssetReader` reading the captions in a file's video stream at times takes
+  seconds a sample (up to 26 s on GitHub's runner): those captions can show late there.
 - Android: what the system's decoders read, through the NDK (no `MediaPlayer`); frames come
   through an image reader in YUV and are made RGB on the CPU (with `gpu-draw`, where the CPU
   draws them). Volume scales the samples (AAudio

@@ -446,6 +446,13 @@ code changes; a new patch version (0.1.0 → 0.1.1) never does.
 - **Video with `gpu-draw` on Windows, macOS and iOS:** a frame the texture was busy for is no
   longer read back to the CPU a moment later, which held the UI thread up to 100 ms.
 - **Video on the web:** a browser cue with a blank line in its text shows whole; it was split.
+- **Fixed (video on Linux):** a paused video whose first frame came before GStreamer said it
+  was ready never listed its sound and caption tracks until something else ran the window. The
+  player now wakes the window when it is ready, ends or fails.
+- **Fixed (spelling on Windows):** a window that opened its first checker while the system's
+  spelling server was still stopping (another program had just let go of its last checker)
+  marked nothing for as long as it was open. The checker is made again 20 ms later, for up to
+  5 s.
 
 ## 0.3.0 (2026-11-24)
 
