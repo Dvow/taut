@@ -93,9 +93,8 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
 - Spelling: UI Automation's `FindAttribute` unanswered.
 - Tab: several pressed before the window runs are judged by the box focused before them: one
   that moves focus onto an animated drawing, then the next, passes over the drawing's elements.
-- Spelling on macOS: when the spell server times out while the main thread is busy,
-  `NSSpellChecker` throws `NSXPCSpellServerTimeoutException`, which Rust can't catch: the program
-  ends.
+- Spelling on macOS: a word checked while the system's spell server is not answering counts as
+  right (`NSSpellChecker` gives up on it after about half a second and finds nothing).
 
 ## Renderers
 

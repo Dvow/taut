@@ -2580,7 +2580,7 @@ pub(crate) mod tests {
         // "three" spelt wrong.
         let line_of = |letter: usize| [0, 4, 8].iter().rposition(|start| *start <= letter).unwrap();
         let places = (0..13).map(|letter| rect(((letter - [0, 4, 8][line_of(letter)]) * 10) as f32, line_of(letter) as f32 * 20.0, 10.0, 20.0)).collect();
-        let letters = Some(Arc::new(Letters { key: 0, lines: vec![0, 4, 8], places, text: String::new() }));
+        let letters = Some(Arc::new(Letters { key: 0, lines: vec![0, 4, 8], places, first_placed: 0, text: String::new() }));
         let (area, wrong) = (rect(0.0, 0.0, 200.0, 60.0), vec![[8, 13]]);
         let node = AccessNode { letters, text_rect: area, rect: area, seen: area, misspelled: wrong, ..notes() };
         let tree = made_tree(vec![node]);
@@ -3000,7 +3000,7 @@ pub(crate) mod tests {
         let let_go: [unsafe extern "system" fn(Handle) -> i32; 3] = unsafe { [c"UiaTextRangeRelease", c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
         let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
         assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
-        let whole = Letters { key: 0, lines: vec![0, 6, 22, 50], places: Vec::new(), text: "Notes\nThe first part.\nA second part, out of view.\nThe end.".into() };
+        let whole = Letters { key: 0, lines: vec![0, 6, 22, 50], places: Vec::new(), first_placed: 0, text: "Notes\nThe first part.\nA second part, out of view.\nThe end.".into() };
         let document = AccessNode { letters: Some(Arc::new(whole)), caret: Some([10, 48]), ..thing(1, Role::Document, "Notes", None) };
         let tree = made_tree(vec![document, AccessNode { caret: Some([4, 16]), ..thing(2, Role::Paragraph, "The first part.", Some(0)) }]);
         let (face, mut node, mut pattern, mut picked, mut all, mut text) =

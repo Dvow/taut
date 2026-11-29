@@ -51,12 +51,15 @@ fn tell_whole(writings: &Writings, nodes: &mut [AccessNode]) {
 }
 
 /// A document's text as its node tells it whole: all of it, and where its lines start (after
-/// each line break), in characters.
-fn whole_letters(doc: &Markdown) -> Letters {
-    let text = doc.writing.words.clone();
-    let breaks = text.chars().enumerate().filter(|(_, letter)| *letter == '\n').map(|(at, _)| at as u32 + 1);
-    let lines = std::iter::once(0).chain(breaks).collect();
-    Letters { key: doc.serial, lines, places: Vec::new(), text }
+/// each line break), in characters; and where they start in bytes.
+fn whole_letters(doc: &Markdown) -> (Letters, Vec<u32>) {
+    let text = &doc.writing.words;
+    let (mut lines, mut line_bytes) = (vec![0], vec![0]);
+    for (letter, (at, _)) in text.char_indices().enumerate().filter(|(_, (_, letter))| *letter == '\n') {
+        lines.push(letter as u32 + 1);
+        line_bytes.push(at as u32 + 1);
+    }
+    (Letters { key: doc.serial, lines, places: Vec::new(), first_placed: 0, text: text.clone() }, line_bytes)
 }
 
 /// How often the view scrolls while a selection is dragged past its edge.
@@ -109,9 +112,10 @@ pub(crate) struct Shown {
     clicks: u8,
     grabbed: [u32; 2],
     /// Its text as told to readers that read a document whole (see `WHOLE_TOLD`), once one
-    /// listens; and where each end of the selection was last counted in characters (a byte and
-    /// the characters before it), to count on from there.
+    /// listens, and where its lines start in bytes; and where each end of the selection was last
+    /// counted in characters (a byte and the characters before it), to count on from there.
     told: Option<Arc<Letters>>,
+    told_lines: Vec<u32>,
     counted: [[u32; 2]; 2],
     /// What was laid out (see `Shown::laid_hash`) when the told text's lines were placed.
     told_laid: u64,
@@ -317,7 +321,7 @@ impl Shown {
         (self.theme, self.scale, self.width, self.told_laid) = (Some(*t), scale, -1.0, 0);
         if self.serial != doc.serial {
             (self.serial, self.picked, self.clicks) = (doc.serial, [0; 2], 0);
-            (self.told, self.counted) = (None, [[0; 2]; 2]);
+            (self.told, self.told_lines, self.counted) = (None, Vec::new(), [[0; 2]; 2]);
         }
         (self.laid, self.areas, self.links) = (Laid::default(), vec![Area::default(); writing.blocks.len()], link_words(writing, doc.links.len()));
         self.kids = children(writing, &mut self.areas);
@@ -672,14 +676,18 @@ impl Shown {
         hash((self.first, self.next, self.laid.rows.len(), self.top.to_bits(), self.width.to_bits(), scrolls))
     }
 
-    /// Where each line of the text lies (lines end at line breaks), from the document's top
-    /// left: around its rows laid out. A line with none laid out is empty, where laying out
-    /// reached before it.
-    fn line_places(&self, writing: &Writing) -> Vec<Rect> {
+    /// Where the lines laid out lie (lines end at line breaks: see `told_lines`), from the
+    /// document's top left: the first one's number, and each one's place around its rows, then
+    /// an empty place below them (see `Letters::places`). A line between them with no row is
+    /// empty, below the line before.
+    fn line_places(&self, writing: &Writing) -> (u32, Vec<Rect>) {
         let rows = self.placed_rows(writing);
-        let (mut places, mut row, mut reached) = (Vec::new(), 0, rect(0.0, self.top, 0.0, 0.0));
-        for end in writing.words.match_indices('\n').map(|(at, _)| at as u32 + 1).chain([u32::MAX]) {
-            let first = row;
+        let (Some((first_row, _)), Some((last_row, _))) = (rows.first(), rows.last()) else { return (0, vec![rect(0.0, self.top, 0.0, 0.0)]) };
+        let starts = &self.told_lines;
+        let line_of = |at: u32| starts.partition_point(|start| *start <= at).saturating_sub(1);
+        let (first_line, mut places, mut row, mut reached) = (line_of(first_row[0]), Vec::new(), 0, Rect::EMPTY);
+        for line in first_line..=line_of(last_row[0]) {
+            let (first, end) = (row, starts.get(line + 1).copied().unwrap_or(u32::MAX));
             while rows.get(row).is_some_and(|(words, _)| words[0] < end) {
                 row += 1;
             }
@@ -687,7 +695,8 @@ impl Shown {
             reached = place.map_or(reached, |place| rect(place.x, place.bottom(), 0.0, 0.0));
             places.push(place.unwrap_or(reached));
         }
-        places
+        places.push(reached);
+        (first_line as u32, places)
     }
 
     /// The rows laid out, in text order: each one's text bytes, and its place from the
@@ -1279,7 +1288,10 @@ impl Ui {
     /// built (see `WHOLE`). A new parse is a new text: the nodes are built anew for it.
     fn tell_whole_document(&mut self, shown: &mut Shown, doc: &Markdown) {
         WHOLE.get_or_init(|| tell_whole);
-        shown.told.get_or_insert_with(|| Arc::new(whole_letters(doc)));
+        if shown.told.is_none() {
+            let (letters, line_bytes) = whole_letters(doc);
+            (shown.told, shown.told_lines) = (Some(Arc::new(letters)), line_bytes);
+        }
         self.layout_key = fold(self.layout_key, doc.serial);
         if shown.picked[0] != shown.picked[1] {
             let caret = [0, 1].map(|end| shown.letters_at(&doc.writing.words, end));
@@ -1296,9 +1308,10 @@ impl Ui {
         if shown.told_laid == laid {
             return;
         }
-        let places = shown.line_places(&doc.writing);
+        let (first_placed, places) = shown.line_places(&doc.writing);
         if let Some(told) = shown.told.as_mut() {
-            Arc::make_mut(told).places = places;
+            let told = Arc::make_mut(told);
+            (told.first_placed, told.places) = (first_placed, places);
         }
         shown.told_laid = laid;
     }
@@ -1731,9 +1744,9 @@ mod tests {
             assert!(within(*line, trial.find(Role::Paragraph, &format!("Paragraph {n} of many.")).rect), "{n}: {line:?}");
         }
         assert!(lines[0].bottom() <= lines[1].y && lines[1].bottom() <= lines[2].y && lines[0].h < told.rect.h / 10.0, "{lines:?} {:?}", told.rect);
-        // A range over three paragraphs shows on three lines: those lines.
+        // A range over three paragraphs shows on three lines: those lines; from the second, two.
         #[cfg(windows)]
-        assert_eq!(told.range_rects([letter(0), letter(2) + 3]), lines);
+        assert_eq!([letter(0), letter(1) + 4].map(|from| told.range_rects([from, letter(2) + 3])), [&lines[..], &lines[1..]]);
         // Far below is not laid out: none of it shows. There, once scrolled to it, it shows.
         assert!(told.letter_rect(letter(399)).is_empty());
         trial.click(crate::geom::pt(40.0, 8.0));

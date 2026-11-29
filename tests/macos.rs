@@ -934,6 +934,49 @@ mod mac {
         })
     }
 
+    /// The spell server stops as a new word goes to the checking thread, the main thread busy
+    /// meanwhile: the checker times out (AppKit catches its own exception), the program goes on,
+    /// and a word typed once the server is back is checked. (`pkill` pauses and resumes the
+    /// system's spell server.)
+    fn a_spell_server_stopped_awhile_leaves_the_program_running_and_checking() -> Vec<String> {
+        let mut text = "Hello wrold".to_string();
+        let window = Window { title: "Spelling", width: 300.0, height: 120.0, ..Default::default() };
+        let signal = |how: &str| _ = std::process::Command::new("pkill").args([how, "-x", "AppleSpell"]).status();
+        check(window, move |steps, ui| {
+            ui.set_screen_reader(true);
+            ui.check_spelling(Some("en-US"));
+            ui.text_box(&mut text, "Words");
+            let marked = misspelled(ui);
+            match steps.step {
+                0 if marked == ["wrold"] => {
+                    signal("-STOP");
+                    text.push_str(" zqxv");
+                    steps.next();
+                }
+                // (Words found in a run go to the checking thread as it ends.)
+                1 => steps.next(),
+                2 => {
+                    std::thread::sleep(Duration::from_secs(5));
+                    signal("-CONT");
+                    steps.next();
+                }
+                3 if steps.waited(500) => {
+                    text.push_str(" qzxwv");
+                    steps.next();
+                }
+                4 if marked.iter().any(|word| word == "qzxwv") => steps.done = true,
+                _ => {}
+            }
+        })
+    }
+
+    /// The words of the window's text box told to readers as spelt wrong.
+    fn misspelled(ui: &Ui) -> Vec<String> {
+        let Some(node) = ui.access_nodes().iter().find(|node| node.role == taut::Role::TextBox) else { return Vec::new() };
+        let letters: Vec<char> = node.value.chars().collect();
+        node.misspelled.iter().map(|[from, to]| letters[*from as usize..*to as usize].iter().collect()).collect()
+    }
+
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn AXIsProcessTrusted() -> u8;
@@ -1749,22 +1792,30 @@ mod mac {
         })
     }
 
-    /// Says what an Objective-C exception was, as it is thrown: past Rust's frames it can only
-    /// end the program.
+    /// What sees an Objective-C exception as it is thrown.
+    type Preprocessor = extern "C" fn(Obj) -> Obj;
+
+    /// The preprocessor before ours: CoreFoundation's, which gives each exception its call stack.
+    /// (AppKit reads that where it catches its own: without it, it ends the program.)
+    static EARLIER: std::sync::OnceLock<Option<Preprocessor>> = std::sync::OnceLock::new();
+
+    /// Says what an Objective-C exception was, as it is thrown (one past Rust's frames ends the
+    /// program; AppKit catches some of its own), after the preprocessor before ours.
     extern "C" fn thrown(exception: Obj) -> Obj {
+        let exception = EARLIER.get().copied().flatten().map_or(exception, |earlier| earlier(exception));
         let said = |name: &CStr| text_of(send(send::<Obj>(exception, name, ()), c"description", ())).unwrap_or_default();
         eprintln!("Objective-C exception: {}: {}\n{}", said(c"name"), said(c"reason"), said(c"callStackSymbols"));
         exception
     }
 
     unsafe extern "C" {
-        fn objc_setExceptionPreprocessor(preprocessor: extern "C" fn(Obj) -> Obj) -> *const c_void;
+        fn objc_setExceptionPreprocessor(preprocessor: Preprocessor) -> Option<Preprocessor>;
     }
 
     pub fn main() {
-        unsafe { objc_setExceptionPreprocessor(thrown) };
+        EARLIER.get_or_init(|| unsafe { objc_setExceptionPreprocessor(thrown) });
         type Check = fn() -> Vec<String>;
-        let checks: [(&str, Check); 21] = [
+        let checks: [(&str, Check); 22] = [
             ("a window shows what the library draws, and a click redraws it", a_window_shows_what_the_library_draws_and_a_click_redraws_it),
             ("metal shows on the screen what the CPU shows", metal_shows_on_the_screen_what_the_cpu_shows),
             ("keys and an input method's text reach the focused box", keys_and_an_input_methods_text_reach_the_focused_box),
@@ -1777,6 +1828,7 @@ mod mac {
             ("a see-through window is clear where nothing is drawn", a_see_through_window_is_clear_where_nothing_is_drawn),
             ("a window without a frame has no buttons", a_window_without_a_frame_has_no_buttons),
             ("a waker on another thread wakes the window", a_waker_on_another_thread_wakes_the_window),
+            ("a spell server stopped awhile leaves the program running and checking", a_spell_server_stopped_awhile_leaves_the_program_running_and_checking),
             ("a reader reads the window and presses its button", a_reader_reads_the_window_and_presses_its_button),
             ("a reader reads text by ranges, and tables and trees by rows", a_reader_reads_text_by_ranges_and_tables_and_trees_by_rows),
             ("a reader reads the part of a document's selection in a cell", a_reader_reads_the_part_of_a_documents_selection_in_a_cell),

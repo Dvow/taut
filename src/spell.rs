@@ -103,8 +103,8 @@ pub(crate) struct Hooks {
     /// where its text starts in the code, and the language. It is checked.
     pub part: fn(&mut Spelling, Id, u32, usize, usize),
     /// While a screen reader listens, a code box of up to `TOLD_WHOLE` bytes: its id; the number
-    /// of its finding of its comments and strings (one for each code and language rules), its
-    /// code, those comments and strings (byte ranges of the code), and its language. The
+    /// of the finding of its comments and strings (new for each version of its code and rules),
+    /// its code, those comments and strings (byte ranges of the code), and its language. The
     /// misspellings in all of them are found, to be told.
     pub whole: fn(&mut Ui, Id, u64, &str, &[Range<usize>], usize),
     /// The correction chosen from a code box's menu, for the box to make: the byte range of
@@ -734,7 +734,7 @@ impl Kept {
         let (start, end) = (start as usize, end as usize);
         let typing = ui.focus == checked.id && ui.edit.id == checked.id && ui.edit.writing && ui.edit.cursor == ui.edit.anchor;
         let writing = typing.then(|| (start + ui.edit.cursor).checked_sub(checked.offset)).flatten();
-        let key = hash((&ui.tree.strings[start..end], self.languages[checked.language].version, self.ignores, writing, checked.offset));
+        let key = hash((&ui.tree.strings[start..end], checked.language, self.languages[checked.language].version, self.ignores, writing, checked.offset));
         if let Some(at) = was.iter().position(|(id, made, _)| *id == checked.id && *made == key) {
             return was.swap_remove(at);
         }
@@ -750,7 +750,7 @@ impl Kept {
     fn told_code(&mut self, ui: &Ui, id: Id, finding: u64, code: &str, parts: &[Range<usize>], language: usize) {
         let typing = ui.focus == id && ui.edit.id == id && ui.edit.writing && ui.edit.cursor == ui.edit.anchor;
         let writing = typing.then_some(ui.edit.cursor);
-        let key = hash((finding, self.languages[language].version, self.ignores, writing));
+        let key = hash((finding, language, self.languages[language].version, self.ignores, writing));
         let mut wrong = Vec::new();
         match self.told.iter().find(|(was, made, _)| *was == id && *made == key) {
             Some((.., known)) => wrong.clone_from(known),
@@ -786,10 +786,9 @@ impl Kept {
         // The word being written, if in this box: unchecked until ended.
         let typing = ui.focus == checked.id && ui.edit.id == checked.id && ui.edit.writing && ui.edit.cursor == ui.edit.anchor;
         let writing = typing.then(|| (view.start + ui.edit.cursor).checked_sub(checked.offset)).flatten();
-        let language = &self.languages[checked.language];
+        let known = (checked.language, self.languages[checked.language].version, self.ignores, writing, checked.offset);
         let shown = &ui.tree.strings[view.lines.first()?.start..view.lines.last()?.end];
-        let key =
-            hash((r.x.to_bits(), r.y.to_bits(), area.y.to_bits(), area.h.to_bits(), view.font.size.to_bits(), ui.scale.to_bits(), shown, (language.version, self.ignores, writing, checked.offset)));
+        let key = hash((r.x.to_bits(), r.y.to_bits(), area.y.to_bits(), area.h.to_bits(), view.font.size.to_bits(), ui.scale.to_bits(), shown, known));
         if let Some(at) = self.found.iter().position(|found| found.id == checked.id && found.key == key) {
             return Some((area, self.found.swap_remove(at)));
         }
@@ -1848,6 +1847,21 @@ pub(crate) mod tests {
             "de" => Some(Box::new(German)),
             _ => stand_in(language),
         }
+    }
+
+    #[test]
+    fn a_box_switched_back_to_a_language_is_told_that_languages_misspellings() {
+        // "Hund" is German, "fox" English. Back in English, each language knows as many words.
+        let mut trial = Trial::new(("Hund fox".to_string(), false), |(text, german), ui| {
+            ui.spell_with(Some(if *german { "de" } else { "en" }), by_language, true);
+            ui.text_area(text, "Notes", (4, 8));
+        });
+        let told = |trial: &mut Trial<(String, bool)>, german: bool| {
+            trial.app.1 = german;
+            trial.run();
+            trial.find(Role::TextBox, "Notes").misspelled.clone()
+        };
+        assert_eq!([false, true, false].map(|german| told(&mut trial, german)), [[[0, 4]], [[5, 8]], [[0, 4]]]);
     }
 
     #[test]

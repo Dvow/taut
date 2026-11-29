@@ -459,6 +459,7 @@ code changes; a new patch version (0.1.0 → 0.1.1) never does.
   quarter too dark at the edges (and overlapping dashes laid over each other). For SVG strokes
   and app shapes with a pen or a gradient; round one-colour strokes already counted overlaps
   once.
+- **Fixed (spelling):** a box switched back to a language could show the other language's marks.
 
 ## 0.3.0 (2026-11-24)
 

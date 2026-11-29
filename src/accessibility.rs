@@ -240,8 +240,10 @@ pub(crate) struct Letters {
     /// Each line's first character; the first is 0.
     pub(crate) lines: Vec<u32>,
     /// Each character's place, from its box's corner. (A line break, or a space a wrap left
-    /// out, is empty at its line's end.) For a document told whole: each line's.
+    /// out, is empty at its line's end.) For a document told whole: the place of each line laid
+    /// out, from line `first_placed`, then an empty one below them.
     pub(crate) places: Vec<Rect>,
+    pub(crate) first_placed: u32,
     /// The text, where it is not its node's own: a document's, told whole (see
     /// `markdown_view::WHOLE`). Else empty.
     pub(crate) text: String,
@@ -251,7 +253,7 @@ pub(crate) struct Letters {
 /// was made.
 impl PartialEq for Letters {
     fn eq(&self, other: &Letters) -> bool {
-        (&self.lines, &self.places, &self.text) == (&other.lines, &other.places, &other.text)
+        (&self.lines, &self.places, self.first_placed, &self.text) == (&other.lines, &other.places, other.first_placed, &other.text)
     }
 }
 
@@ -396,7 +398,8 @@ impl AccessNode {
     pub(crate) fn letter_rect(&self, letter: u32) -> Rect {
         let Some(letters) = &self.letters else { return self.rect };
         let corner = |place: Rect| place.moved(self.text_rect.x, self.text_rect.y);
-        let at = if letters.text.is_empty() { letter as usize } else { letters.lines.partition_point(|start| *start <= letter).saturating_sub(1) };
+        // (A document's line not laid out, above or below, falls past the last place: empty.)
+        let at = if letters.text.is_empty() { letter as usize } else { letters.lines.partition_point(|start| *start <= letter).saturating_sub(1).wrapping_sub(letters.first_placed as usize) };
         match letters.places.get(at) {
             Some(place) => corner(*place),
             None => letters.places.last().map_or(self.rect, |last| corner(rect(last.right(), last.y, 0.0, last.h))),
@@ -412,17 +415,19 @@ impl AccessNode {
             return if caret.is_empty() { Vec::new() } else { vec![caret] };
         }
         let starts = self.line_starts();
+        // (A document told whole has one place a line: one letter of the line says it.)
+        let by_line = self.letters.as_ref().is_some_and(|letters| !letters.text.is_empty());
         let mut lines = Vec::new();
         for (line, start) in starts.iter().enumerate() {
             let end = starts.get(line + 1).copied().unwrap_or(u32::MAX);
             let (first, last) = ((*start).max(from), end.min(to));
-            let spans = (first..last).map(|letter| self.letter_rect(letter)).reduce(|one, other| one.union(other));
+            let spans = (first..last).take(if by_line { 1 } else { usize::MAX }).map(|letter| self.letter_rect(letter)).reduce(|one, other| one.union(other));
             lines.extend(spans.map(|span| span.intersect(self.seen)).filter(|span| !span.is_empty()));
         }
         lines
     }
-    /// The characters that show: from the first to one past the last. (All, where its letters'
-    /// places are not known: a document's.)
+    /// The characters that show: from the first to one past the last. (A document's told
+    /// whole: all.)
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn shown_letters(&self) -> [u32; 2] {
         let count = self.text().chars().count() as u32;
@@ -433,7 +438,7 @@ impl AccessNode {
         [first as u32, last as u32]
     }
     /// The character at a point in the window, or nearest it on the line there. None where
-    /// its letters are not known (a document's), or for a point outside it.
+    /// its letters are not known (a document's: only its lines are), or for a point outside it.
     #[cfg(any(not(target_os = "android"), test))]
     pub(crate) fn letter_at(&self, point: crate::geom::Point) -> Option<u32> {
         let letters = self.letters.as_ref().filter(|letters| letters.text.is_empty() && self.rect.contains(point))?;
@@ -1071,7 +1076,7 @@ fn lay_letters(tree: &Tree, text: &mut dyn TextSystem, scale: f32, (at, r): (u32
     }
     let (high, before) = (place.line_height.max(1.0), [0.0, 0.5, 1.0, 0.0][side as usize]);
     let top = inside.y + if wrap { 0.0 } else { ((inside.h - place.line_height) / 2.0).max(0.0) };
-    let (mut letters, mut edges) = (Letters { key, lines: Vec::new(), places: Vec::new(), text: String::new() }, Vec::new());
+    let (mut letters, mut edges) = (Letters { key, lines: Vec::new(), places: Vec::new(), first_placed: 0, text: String::new() }, Vec::new());
     // (What a wrap leaves out, a line break or a space, lies at the end of the line before.)
     let (mut done, mut after) = (start, rect(inside.x, top, 0.0, high));
     for (row, line) in lines.iter().enumerate() {
