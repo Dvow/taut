@@ -453,6 +453,12 @@ code changes; a new patch version (0.1.0 → 0.1.1) never does.
   spelling server was still stopping (another program had just let go of its last checker)
   marked nothing for as long as it was open. The checker is made again 20 ms later, for up to
   5 s.
+- **Strokes that overlap themselves** are drawn as one shape, each pixel covered once, as
+  browsers and librsvg draw them: the inside of a tight bend, a reversal, a path crossing
+  itself, dashes and caps that meet. Before, those pixels' covered parts were added, up to a
+  quarter too dark at the edges (and overlapping dashes laid over each other). For SVG strokes
+  and app shapes with a pen or a gradient; round one-colour strokes already counted overlaps
+  once.
 
 ## 0.3.0 (2026-11-24)
 

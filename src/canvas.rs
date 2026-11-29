@@ -8,6 +8,7 @@
 use crate::color::Color;
 use crate::geom::{Point, Rect, pt, rect};
 use crate::path::Path;
+use crate::union_fill::UnionFill;
 
 /// A shape's edges: calls the given function once per straight edge, with its two ends in
 /// window pixels.
@@ -511,6 +512,29 @@ impl<'a> Canvas<'a> {
         self.lay_summed(&area, even_odd, ink);
     }
 
+    /// Fills the union of a shape's outlines, as a stroke is drawn: `edges` in window pixels,
+    /// each outline's ending among them in `ends`. Each pixel is covered once by what they
+    /// enclose, however often they wind round it (see `union_fill.rs`). `scratch` is reused.
+    pub(crate) fn fill_union(&mut self, edges: &[[Point; 2]], ends: &[usize], scratch: &mut UnionFill, ink: impl FnMut(i32, i32) -> Color) {
+        #[cfg(feature = "gpu-draw")]
+        if let Some(list) = self.list.as_deref_mut() {
+            let all = edges.iter().flatten().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |all, p| [all[0].min(p.x), all[1].min(p.y), all[2].max(p.x), all[3].max(p.y)]);
+            let far = |at: f32| at.clamp(-16_777_216.0, 16_777_216.0) as i32;
+            let area = [far(all[0].floor()) - 1, far(all[1].floor()) - 1, far(all[2].ceil()) + 2, far(all[3].ceil()) + 2];
+            return list.patch(area, self.clip, self.scale, |canvas| canvas.lay_union(edges, ends, scratch, ink));
+        }
+        self.lay_union(edges, ends, scratch, ink);
+    }
+
+    /// Fills the union of a shape's outlines on the CPU (see `fill_union`).
+    fn lay_union(&mut self, edges: &[[Point; 2]], ends: &[usize], scratch: &mut UnionFill, ink: impl FnMut(i32, i32) -> Color) {
+        let Some(area) = self.cleared(&mut |each| edges.iter().for_each(|[a, b]| each(*a, *b))) else { return };
+        let mut cover = std::mem::take(&mut self.cover);
+        scratch.sum_into(edges, ends, &area, &mut cover);
+        self.cover = cover;
+        self.lay_summed(&area, false, ink);
+    }
+
     /// Sets the coverage of each pixel `exact` gives (by its cell, in order) in the coverage
     /// summed over `area`: its cell makes the sum there that share, and the next cell gives the
     /// difference back, so the sums past it stay.
@@ -533,6 +557,17 @@ impl<'a> Canvas<'a> {
     /// of each pixel it crosses, and "all to the right is inside" after it, so a prefix sum
     /// along a row gives each pixel's coverage. Says where: nothing if nowhere drawn.
     fn summed(&mut self, edges: Edges) -> Option<Summed> {
+        let area = self.cleared(edges)?;
+        let (stride, h) = area.size();
+        let mut cover = std::mem::take(&mut self.cover);
+        edges(&mut |a, b| edge(&mut cover, stride, h, area.near(a), area.near(b)));
+        self.cover = cover;
+        Some(area)
+    }
+
+    /// Where whatever `edges` encloses has its coverage summed, with `cover` cleared to sum it:
+    /// nothing if nowhere drawn.
+    fn cleared(&mut self, edges: Edges) -> Option<Summed> {
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         edges(&mut |a, b| {
             (x0, y0) = (x0.min(a.x).min(b.x), y0.min(a.y).min(b.y));
@@ -550,11 +585,8 @@ impl<'a> Canvas<'a> {
         }
         let area = Summed { left, right, top, bottom, from, to };
         let (stride, h) = area.size();
-        let mut cover = std::mem::take(&mut self.cover);
-        cover.clear();
-        cover.resize(stride * h, 0.0);
-        edges(&mut |a, b| edge(&mut cover, stride, h, area.near(a), area.near(b)));
-        self.cover = cover;
+        self.cover.clear();
+        self.cover.resize(stride * h, 0.0);
         Some(area)
     }
 
@@ -1009,7 +1041,7 @@ fn in_row([a, b]: [Point; 2], slope: f32, wide: f32, y: usize) -> (f32, f32, f32
 
 /// Adds one edge of a shape to the coverage of the pixels it crosses, in rows of `stride`
 /// cells. (After font-rs, by Raph Levien: each pixel gets the area of it right of the edge.)
-fn edge(cover: &mut [f32], stride: usize, h: usize, a: Point, b: Point) {
+pub(crate) fn edge(cover: &mut [f32], stride: usize, h: usize, a: Point, b: Point) {
     if a.y == b.y {
         return;
     }

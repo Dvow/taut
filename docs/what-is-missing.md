@@ -220,14 +220,16 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
   browsers), text as its whole element; a seek back keeps 12 bytes per time an event gave an
   animation, without end. A kernel unit finer than an eighth of a pixel counts as an eighth.
   Small blurs use a true Gaussian (as browsers; librsvg differs). SVG text is unshaped without
-  `shaping`. A stroke overlapping itself (the inside of tight bends, reversals) darkens those
-  edge pixels by up to a quarter. Crisp edges paint pixels more than half covered (librsvg:
-  pixels whose sample point is). Of 2,986 Linux desktop icons, 373 differ visibly from librsvg
-  at 1×, 159 at 3×. At 1×: 213 where librsvg's edges are further from the true coverage than
-  taut's; 95 with strokes (where one overlaps itself, taut's is darker); 42 where shapes laid
-  one over another meet (both as far from the true coverage); 13 where librsvg leaves out what
-  a missing clip path clips (Edge and taut draw it unclipped); 7 small blurs; 3 whose size is no
+  `shaping`. Crisp edges paint pixels more than half covered (librsvg: pixels whose sample point
+  is). Of 2,986 Linux desktop icons, 343 differ visibly from librsvg at 1×, 101 at 3×. At 1×:
+  213 where librsvg's edges are further from the true coverage than taut's; 64 with strokes
+  (taut as near the true coverage or nearer in each of 7 checked); 42 where shapes laid one
+  over another meet (both as far from the true coverage); 13 where librsvg leaves out what a
+  missing clip path clips (Edge and taut draw it unclipped); 7 small blurs; 3 whose size is no
   whole number of pixels (librsvg draws them unscaled).
+- A stroke crossing itself very often within a pixel row (a scribble; a stroke much wider than
+  its tightest bends) is worked out there along 16 lines: where its outline turns or ends
+  between two, off by up to half a 16th of that pixel.
 - SVG cost beyond the file's budget is skipped; a small file can still take seconds at
   4096×4096. With a filter's kernel unit finer than a pixel, a picture under 512 pixels across
   may cost as much as one 512 across (a 389-byte file: 68 ms at 100 pixels).

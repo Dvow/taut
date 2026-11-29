@@ -339,6 +339,7 @@ mod ui_accessibility_text;
 mod uia;
 #[cfg(feature = "hdr")]
 mod ultra_hdr;
+mod union_fill;
 mod variable_fonts;
 mod vertical_layout;
 mod vertical_paragraph;

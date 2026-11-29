@@ -170,6 +170,8 @@ Popovers anchored to their button.
   mixing, OKLCH, contrast ratios, colour-blind-safe chart colours.
 - Curves within 1/64 px with exact edge coverage: circles of 2–1,500 px, filled and stroked, are
   never more than 9/255 off per pixel, under 1/255 on average.
+- A stroke is one shape, as in browsers: where it overlaps itself (the inside of a tight bend,
+  a reversal, a crossing, dashes or caps that meet) each pixel is covered once, exactly.
 - Read PNG, JPEG (with `rare-jpeg`, every process of the standard: hierarchical and arithmetic
   lossless too), GIF, WebP, BMP, ICO (each image, shown at the size it was made for); EXIF
   orientation; colour profiles (`color-profiles`).

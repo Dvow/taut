@@ -4,13 +4,16 @@
 //! A stroke is drawn as the shape it covers. Its curves are flattened, the segments split into
 //! dashes if the pen has any, and each dash is outlined: along each segment, the segment offset
 //! half the width to each side; between segments and at the ends, as the pen's joins and caps
-//! say. That outline is then filled as any shape is ([`Canvas::fill_with`]). Strokes from SVG
+//! say. All its outlines are then filled as one shape, each pixel covered once however often
+//! they overlap: at the inside of a tight bend, a reversal, a crossing, dashes that meet (see
+//! `Canvas::fill_union`). Where the stroker can tell they never overlap, their coverage is
+//! summed ([`Canvas::fill_with`]), which is the same there and quicker. Strokes from SVG
 //! drawings go the same way.
 //!
 //! One kind of stroke is drawn differently: round caps and joins, no dashes, one colour (what
 //! `.outline(&path, 2.0, color)` draws). Such a stroke is everything within half its width of
-//! the path, which [`Canvas::stroke`] renders exactly, even where it overlaps itself; filled as
-//! a shape, overlapping parts would come out up to a quarter too dark at their edges.
+//! the path, which [`Canvas::stroke`] renders without an outline: each of four subcells a pixel
+//! as covered as by the nearest segment, so overlaps count once.
 //! Single-colour fills and such strokes are drawn by the canvas alone: the code for any other
 //! pen or ink is only handed over by a call asking for one (see `fully`), so a program that
 //! never does is built without it.
@@ -19,6 +22,7 @@ use crate::color::Color;
 use crate::geom::{Point, Transform, pt};
 use crate::id::hash;
 use crate::path::Path;
+use crate::union_fill::UnionFill;
 use std::f32::consts::PI;
 
 /// Subpixel units per pixel strokes are computed in. (Round caps and joins are flattened by
@@ -282,8 +286,8 @@ fn inking(color: Color, way: Way, stops: &[(f32, Color)], [x0, y0, x1, y1]: [f32
 }
 
 /// Scratch space for filling and stroking, reused: one outline's points, the same as stroke
-/// input, one stroke's outline, all edges to fill, where each stroke's edges end among them,
-/// and stroke coverage.
+/// input, one stroke's outline, all edges to fill, where each outline's edges end among them,
+/// each dash's box, and what filling a stroke's union takes.
 #[derive(Default)]
 pub(crate) struct Work {
     pub(crate) points: Vec<Point>,
@@ -291,7 +295,8 @@ pub(crate) struct Work {
     pub(crate) ring: Vec<Point>,
     pub(crate) edges: Vec<[Point; 2]>,
     pub(crate) ends: Vec<usize>,
-    pub(crate) covers: Vec<u32>,
+    pub(crate) boxes: Vec<[f32; 4]>,
+    pub(crate) union: UnionFill,
 }
 
 impl Work {
@@ -335,17 +340,20 @@ impl Work {
     /// position. Curves are flattened for `fine` subpixel units per shape unit; points go
     /// through `there`, where a pen length unit is `grain` subpixel units, and the stroke is
     /// never thinner than `least` of them each side; and the outline goes through `back` to the
-    /// window.
+    /// window. All of it is filled as one shape, each pixel covered once however often the
+    /// stroke overlaps itself (see `Canvas::fill_union`).
     pub(crate) fn line(&mut self, canvas: &mut Canvas, path: &Path, pen: &Pen, [fine, grain, least]: [f32; 3], [there, back]: [Transform; 2], ink: impl FnMut(i32, i32) -> Color) {
-        let Work { points, moved, ring, edges, ends, covers } = self;
-        // Each outline's stroke, and each dash, is a separate stroke: where each one's edges
-        // end is recorded.
+        let Work { points, moved, ring, edges, ends, boxes, union } = self;
+        // Each outline's stroke, and each dash, is outlined on its own, in one ring or two: where
+        // each ring's edges end is recorded, and whether each never overlaps itself.
         edges.clear();
         ends.clear();
-        let half = (pen.width * grain / 2.0).max(least);
+        boxes.clear();
+        let (half, mut apart) = ((pen.width * grain / 2.0).max(least), true);
         let mut line = |dash: &[Point]| {
-            widen(dash, half, pen, ring, edges);
-            ends.push(edges.len());
+            let from = edges.len();
+            apart &= widen(dash, half, pen, ring, (edges, ends));
+            boxes.push(bounds(&edges[from..]));
         };
         // A wide stroke's curves are flattened finer the wider it is, in pixels: at joints its
         // offset edge turns as much as the segments do, and its ends are square to the last
@@ -357,10 +365,14 @@ impl Work {
             moved.extend(points.iter().map(|point| there.apply(*point)));
             dashed(moved, pen.dashes, [grain, pen.offset * grain], &mut line)
         });
-        match ends.len() {
-            0 | 1 => canvas.fill_with(&mut placed(edges, back), false, ink),
-            _ => lines(canvas, (edges, ends), back, ink, covers),
+        // Where no dash overlaps itself or comes near another, summed coverage is the union's,
+        // and quicker.
+        if apart && boxes_apart(boxes) {
+            return canvas.fill_with(&mut placed(edges, back), false, ink);
         }
+        let place = to_window(back);
+        edges.iter_mut().for_each(|edge| *edge = edge.map(&place));
+        canvas.fill_union(edges, ends, union, ink);
     }
 }
 
@@ -375,30 +387,6 @@ pub(crate) fn placed(edges: &[[Point; 2]], to_pixels: Transform) -> impl FnMut(&
 fn to_window(to_pixels: Transform) -> impl Fn(Point) -> Point {
     let near = |at: f32| if at.is_nan() { 0.0 } else { at.clamp(-FAR_OUT, FAR_OUT) };
     move |p: Point| pt(near(to_pixels.apply(p).x), near(to_pixels.apply(p).y))
-}
-
-/// Renders several possibly overlapping strokes in one ink: `ends` says where each stroke's
-/// edges end in `edges`. Each stroke fills a coverage-only mask on its own, so a pixel two
-/// strokes cover counts once; then the mask is composited in the ink. (Filled as one shape,
-/// such a pixel would count twice, leaving a dark spot at each crossing.) The mask covers the
-/// part of the canvas the strokes reach.
-fn lines(canvas: &mut Canvas, (edges, ends): (&[[Point; 2]], &[usize]), to_pixels: Transform, ink: impl FnMut(i32, i32) -> Color, covers: &mut Vec<u32>) {
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    placed(edges, to_pixels)(&mut |a, b| {
-        (x0, y0) = (x0.min(a.x).min(b.x), y0.min(a.y).min(b.y));
-        (x1, y1) = (x1.max(a.x).max(b.x), y1.max(a.y).max(b.y));
-    });
-    let [cx0, cy0, right, bottom] = canvas.clip_pixels();
-    let (left, first) = ((x0.floor() as i32).clamp(cx0, right.max(cx0)), (y0.floor() as i32).clamp(cy0, bottom.max(cy0)));
-    let (across, down) = ((x1.ceil() as i32 + 1).clamp(left, right.max(left)) - left, (y1.ceil() as i32).clamp(first, bottom.max(first)) - first);
-    covers.clear();
-    covers.resize((across * down) as usize, 0);
-    let (mut cover, mut from) = (Canvas::new(covers, across as usize, down as usize, (left, first), 1.0), 0);
-    for end in ends {
-        cover.fill_with(&mut placed(&edges[from..*end], to_pixels), false, |_, _| Color::WHITE);
-        from = *end;
-    }
-    canvas.fill_mask(covers, across as usize, [left, first], ink);
 }
 
 /// The fewest `to_pixels` input units per pixel: by its largest stretch. (So a curve flattened
@@ -483,14 +471,16 @@ fn dashed(points: &[Point], dashes: &[f32], [fine, offset]: [f32; 2], mut each: 
     [dash, held].iter().filter(|dash| dash.len() > 1).for_each(|dash| each(dash));
 }
 
-/// Adds to `edges` the outline of a stroke along `points`, `2 * half` wide: filling it draws
-/// the stroke. `ring` is scratch space.
+/// Adds to `edges` the outline of a stroke along `points`, `2 * half` wide, and to `ends` where
+/// each of its rings ends among them: filling it draws the stroke. `ring` is scratch space.
+/// Says whether the outline surely never overlaps itself: open, it turns less than half round
+/// in all; closed, the same way all round, once; and every turn has room inside.
 ///
 /// The outline runs along one side and back along the other. Along each segment it is the
 /// segment offset by `half`; between segments it goes round their joint (see `corner`). A
-/// closed stroke has two outlines, one inside the other.
-fn widen(points: &[Point], half: f32, pen: &Pen, ring: &mut Vec<Point>, edges: &mut Vec<[Point; 2]>) {
-    let Some(first) = points.first().copied() else { return };
+/// closed stroke has two rings, one inside the other.
+fn widen(points: &[Point], half: f32, pen: &Pen, ring: &mut Vec<Point>, (edges, ends): (&mut Vec<[Point; 2]>, &mut Vec<usize>)) -> bool {
+    let Some(first) = points.first().copied() else { return true };
     // The segments with length: start, end and direction. (One too short to see has none: its
     // direction could not be told from its ends. A stroke of no length at all is a dot: one
     // zero-length segment, pointing right.)
@@ -509,8 +499,16 @@ fn widen(points: &[Point], half: f32, pen: &Pen, ring: &mut Vec<Point>, edges: &
     if pieces.is_empty() {
         pieces.push([first, first, pt(1.0, 0.0)]);
     }
-    // And the same segments reversed, last to first: the way back.
+    // How far it turns at each joint, all told and each way.
     let count = pieces.len();
+    let turning = |at: usize| {
+        let (a, b) = (pieces[at][2], pieces[(at + 1) % count][2]);
+        (a.x * b.y - a.y * b.x).atan2(a.x * b.x + a.y * b.y)
+    };
+    let (all, either, most) = (0..count - 1 + closed as usize).map(turning).fold((0.0f32, 0.0f32, 0.0f32), |(all, either, most), turn| (all + turn, either + turn.abs(), most.max(turn.abs())));
+    // (A turn of half round goes either way: no closed outline with one is taken as simple.)
+    let mut simple = if closed { either - all.abs() < 1e-3 && all.abs() < 3.0 * PI && most < PI - 1e-3 } else { either < PI };
+    // And the same segments reversed, last to first: the way back.
     pieces.extend_from_within(..);
     pieces[count..].reverse();
     pieces[count..].iter_mut().for_each(|[from, to, way]| (*from, *to, *way) = (*to, *from, pt(-way.x, -way.y)));
@@ -529,10 +527,25 @@ fn widen(points: &[Point], half: f32, pen: &Pen, ring: &mut Vec<Point>, edges: &
             let (from, to, end) = meeting(turn);
             let long = |piece: [Point; 3]| (piece[1].x - piece[0].x).hypot(piece[1].y - piece[0].y);
             let room = (long(from) - taken(turn + turns - 1)).min(long(to) - taken(turn + 1));
+            simple &= end || reach(from[2], to[2], half) <= room.max(0.0);
             corner(ring, [from, to], half, pen, (end, room));
         }
         edges.extend((0..ring.len()).map(|at| [ring[at], ring[(at + 1) % ring.len()]]));
+        ends.extend((!ring.is_empty()).then_some(edges.len()));
     }
+    simple
+}
+
+/// The box `edges` lie in: left, top, right, bottom.
+fn bounds(edges: &[[Point; 2]]) -> [f32; 4] {
+    edges.iter().flatten().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |all, p| [all[0].min(p.x), all[1].min(p.y), all[2].max(p.x), all[3].max(p.y)])
+}
+
+/// Whether no two of `boxes` (left, top, right, bottom) overlap or touch. (Only for a few:
+/// more are taken to.)
+fn boxes_apart(boxes: &[[f32; 4]]) -> bool {
+    let apart = |a: &[f32; 4], b: &[f32; 4]| a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1];
+    boxes.len() <= 64 && boxes.iter().enumerate().all(|(at, one)| boxes[at + 1..].iter().all(|other| apart(one, other)))
 }
 
 /// How far the inside of a turn reaches along its two segments, from the vertex to where their
@@ -610,6 +623,189 @@ mod tests {
     }
     fn whole(covers: &[u32]) -> usize {
         covers.iter().filter(|cover| **cover == 255).count()
+    }
+
+    /// Each pixel's share of what `inside` holds, in a `side`×`side` block: counted at `n` by
+    /// `n` points across it, the middles of as many equal squares (exact for a shape whose edges
+    /// lie on their sides).
+    fn counted(side: usize, n: usize, inside: impl Fn(f32, f32) -> bool) -> Vec<f32> {
+        let point = |at: usize, k: usize| ((at % side) as f32 + ((k % n) as f32 + 0.5) / n as f32, (at / side) as f32 + ((k / n) as f32 + 0.5) / n as f32);
+        (0..side * side).map(|at| (0..n * n).filter(|k| inside(point(at, *k).0, point(at, *k).1)).count() as f32 / (n * n) as f32).collect()
+    }
+
+    /// How far coverage drawn (0 to 255 a pixel) is from the truth: the worst pixel, and the
+    /// whole drawing as a share of the truth's area. (Laying a colour down divides by 256 for
+    /// 255: drawn coverage comes out about half a percent short.)
+    fn off(drawn: &[u32], truth: &[f32]) -> (f32, f32) {
+        let off = drawn.iter().zip(truth).map(|(have, want)| *have as f32 / 255.0 - want);
+        let (worst, all) = off.fold((0.0f32, 0.0f32), |(worst, all), off| (worst.max(off.abs()), all + off));
+        (worst, all.abs() / truth.iter().sum::<f32>())
+    }
+
+    /// How far a point is from a segment.
+    fn away((x, y): (f32, f32), [(x0, y0), (x1, y1)]: [(f32, f32); 2]) -> f32 {
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let along = (((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
+        (x - x0 - along * dx).hypot(y - y0 - along * dy)
+    }
+
+    #[test]
+    fn a_stroke_overlapping_itself_covers_each_pixel_once() {
+        // Strokes whose union is a few bars, their edges on sixteenths of a pixel: counted at 16
+        // by 16 points a pixel, the truth exactly. (Summed, as strokes were, each pixel where
+        // the stroke lies over itself and its edge counted that part twice.)
+        let bars = |all: &'static [[f32; 4]]| move |x: f32, y: f32| all.iter().any(|[x0, y0, x1, y1]| (*x0..*x1).contains(&x) && (*y0..*y1).contains(&y));
+        let flat = Pen::new(4.0).cap(Cap::Flat).join(Join::Mitre(4.0));
+        let strokes = [
+            // There, and half way back over itself.
+            ("M4.25 10.375h12h-8", flat, bars(&[[4.25, 8.375, 16.25, 12.375]])),
+            // Two subpaths crossing.
+            ("M2.5 10.375h20M12.625 1v18", flat, bars(&[[2.5, 8.375, 22.5, 12.375], [10.625, 1.0, 14.625, 19.0]])),
+            // One path crossing itself: right, down, left, and up through where it began.
+            ("M3.5 6.375h12v10h-6v-14", flat, bars(&[[3.5, 4.375, 17.5, 8.375], [13.5, 4.375, 17.5, 18.375], [7.5, 14.375, 17.5, 18.375], [7.5, 2.375, 11.5, 18.375]])),
+            // Square caps meeting.
+            ("M2.5 10.375h8M13.25 10.375h8", flat.cap(Cap::Square), bars(&[[0.5, 8.375, 23.25, 12.375]])),
+        ];
+        for (d, pen, inside) in strokes {
+            let (worst, all) = off(&drawn(24, d, pen, RED.into()), &counted(24, 16, inside));
+            assert!(worst <= 2.0 / 255.0 && all < 0.005, "{d}: the worst pixel is off by {worst:.4}, all by {all:.4} of the area");
+        }
+    }
+
+    #[test]
+    fn a_round_stroke_overlapping_itself_covers_what_lies_within_half_its_width() {
+        // A half circle of radius 2 drawn 8 wide (all round its middle the stroke lies over
+        // itself), dashes whose round caps overlap, and round caps meeting: each pixel covered
+        // by its share of what lies within half the width of the path, counted at 32 by 32
+        // points. (A gradient's two ends one colour: drawn as any pen and ink are.)
+        let red = Paint::Linear(90.0, &[(0.0, RED), (1.0, RED)]);
+        let bend = |x: f32, y: f32| (y <= 12.0 && (x - 8.0).hypot(y - 12.0) <= 6.0) || (x - 6.0).hypot(y - 12.0) <= 4.0 || (x - 10.0).hypot(y - 12.0) <= 4.0;
+        let near = |segments: Vec<[(f32, f32); 2]>, half: f32| move |x: f32, y: f32| segments.iter().any(|segment| away((x, y), *segment) <= half);
+        let dashes = near((0..9).map(|n| [(2.0 + 4.0 * n as f32, 10.5), ((5.0 + 4.0 * n as f32).min(36.5), 10.5)]).collect(), 1.5);
+        let caps = near(vec![[(3.0, 10.5), (10.0, 10.5)], [(12.0, 10.5), (19.0, 10.5)]], 2.0);
+        type Inside<'a> = &'a dyn Fn(f32, f32) -> bool;
+        let strokes: [(&str, Pen, Inside); 3] =
+            [("M6 12a2 2 0 0 1 4 0", Pen::new(8.0), &bend), ("M2 10.5h34.5", Pen::new(3.0).dashes(&[3.0, 1.0], 0.0), &dashes), ("M3 10.5h7M12 10.5h7", Pen::new(4.0), &caps)];
+        for (d, pen, inside) in strokes {
+            let (worst, all) = off(&drawn(40, d, pen, red), &counted(40, 32, inside));
+            assert!(worst < 0.04 && all < 0.008, "{d}: the worst pixel is off by {worst:.4}, all by {all:.4} of the area");
+        }
+    }
+
+    #[test]
+    fn a_stroke_said_never_to_overlap_itself_sums_as_its_union() {
+        // Strokes `Work::line` sums without working out their union (each dash turning less than
+        // half round, or closed the same way round, with room in every turn, and no two dashes
+        // near): summed, each pixel comes out as its union's. Three thousand made up at random,
+        // over half of them so summed: lines and curves going anywhere, gently bending ones, and
+        // closed shapes bulging out all round.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let (caps, joins) = ([Cap::Flat, Cap::Round, Cap::Square], [Join::Mitre(4.0), Join::Round, Join::Bevel]);
+        let mut summed = 0;
+        for n in 0..3000 {
+            let (way, mut at, mut heading) = (if random() < 0.5 { "L" } else { "Q" }, [2.0 + random() * 20.0, 2.0 + random() * 20.0], random() * 6.3);
+            let mut d = format!("M{} {}", at[0], at[1]);
+            // (Each point turning up to `bend` from the last way, `far` on; in pairs, as curves
+            // take them.)
+            let (bend, far, points) = if n % 3 == 0 { (6.3, 8.0, 2 + 2 * (n % 5)) } else { (0.6, 4.0, 2 + 2 * (n % 3)) };
+            for k in 0..points {
+                heading += (random() - 0.5) * bend;
+                at = [at[0] + far * heading.cos(), at[1] + far * heading.sin()];
+                d += &format!("{}{} {}", if k % 2 == 0 { way } else { " " }, at[0], at[1]);
+            }
+            if n % 3 == 2 {
+                let (centre, size, corners) = ([8.0 + random() * 8.0, 8.0 + random() * 8.0], [2.0 + random() * 6.0, 2.0 + random() * 6.0], 3 + n % 9);
+                let around = (0..corners).map(|k| (k as f32 + random() * 0.8) * std::f32::consts::TAU / corners as f32);
+                d = format!("M{}z", around.map(|turn| format!("{} {} ", centre[0] + size[0] * turn.cos(), centre[1] + size[1] * turn.sin())).collect::<String>());
+            }
+            let gaps = [2.0 + random() * 6.0, 1.0 + random() * 6.0];
+            let pen = Pen::new(0.5 + random() * 5.0).cap(caps[(random() * 3.0) as usize]).join(joins[(random() * 3.0) as usize]).dashes(if random() < 0.3 { &gaps } else { &[] }, 0.0);
+            let (mut work, mut apart) = (Work::default(), true);
+            let Work { points, ring, edges, ends, boxes, .. } = &mut work;
+            outlines(&Path::svg(&d), 4.0, 1.0, points, |points| {
+                dashed(points, pen.dashes, [1.0, 0.0], |dash| {
+                    let from = edges.len();
+                    apart &= widen(dash, pen.width / 2.0, &pen, ring, (edges, ends));
+                    boxes.push(bounds(&edges[from..]));
+                })
+            });
+            if !apart || !boxes_apart(boxes) {
+                continue;
+            }
+            let fill = |union: bool| {
+                let mut pixels = vec![0u32; 24 * 24];
+                let mut canvas = Canvas::new(&mut pixels, 24, 24, (0, 0), 1.0);
+                match union {
+                    true => canvas.fill_union(edges, ends, &mut UnionFill::default(), |_, _| RED),
+                    false => canvas.fill_with(&mut placed(edges, Transform::new()), false, |_, _| RED),
+                }
+                pixels.iter().map(|pixel| pixel >> 24).collect::<Vec<u32>>()
+            };
+            let (sum, union) = (fill(false), fill(true));
+            assert!(sum.iter().zip(&union).all(|(sum, union)| sum.abs_diff(*union) <= 1), "{d} {pen:?}");
+            summed += 1;
+        }
+        assert!(summed >= 800, "{summed} summed");
+    }
+
+    /// Each pixel's share of what `edges` (in pixels, a `side`-pixel square from the origin)
+    /// enclose by the nonzero rule, worked out along 64 lines across each row, exactly along
+    /// each: the truth to a 64th wherever an outline turns inside a pixel.
+    fn along_lines(edges: &[[Point; 2]], side: usize) -> Vec<f32> {
+        let mut shares = vec![0.0; side * side];
+        for (y, line) in (0..side * 64).map(|n| (n / 64, (n as f32 + 0.5) / 64.0)) {
+            let mut crossings: Vec<(f32, i32)> =
+                edges.iter().filter(|[a, b]| (a.y <= line) != (b.y <= line)).map(|[a, b]| (a.x + (line - a.y) * (b.x - a.x) / (b.y - a.y), if b.y > a.y { 1 } else { -1 })).collect();
+            crossings.sort_by(|one, other| one.0.total_cmp(&other.0));
+            let mut winding = 0;
+            for pair in crossings.windows(2) {
+                winding += pair[0].1;
+                let (from, to) = (pair[0].0.clamp(0.0, side as f32), pair[1].0.clamp(0.0, side as f32));
+                for x in (winding != 0).then_some(from as usize..(to.ceil() as usize).min(side)).into_iter().flatten() {
+                    shares[y * side + x] += (to.min(x as f32 + 1.0) - from.max(x as f32)).max(0.0) / 64.0;
+                }
+            }
+        }
+        shares
+    }
+
+    #[test]
+    fn any_stroke_covers_each_pixel_once() {
+        // Strokes made up at random, many overlapping themselves again and again (lines and
+        // curves going anywhere, any pen, dashed or not; clear of the block's sides): each pixel
+        // as the union of its outline worked out along 64 lines a row has it, to a 64th where the
+        // outline turns inside a pixel (two 16ths where a row cost too much to sweep).
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let (caps, joins) = ([Cap::Flat, Cap::Round, Cap::Square], [Join::Mitre(4.0), Join::Round, Join::Bevel]);
+        for n in 0..300 {
+            let way = if random() < 0.5 { "L" } else { "Q" };
+            let points: String = (0..2 * (1 + n % 4)).map(|k| format!("{}{} {}", if k % 2 == 0 { way } else { " " }, 8.0 + random() * 16.0, 8.0 + random() * 16.0)).collect();
+            let d = format!("M{} {}{points}{}", 8.0 + random() * 16.0, 8.0 + random() * 16.0, if random() < 0.3 { "z" } else { "" });
+            let gaps = [0.5 + random() * 3.0, 0.3 + random() * 2.0];
+            let pen = Pen::new(0.5 + random() * 4.0).cap(caps[(random() * 3.0) as usize]).join(joins[(random() * 3.0) as usize]).dashes(if random() < 0.3 { &gaps } else { &[] }, 0.0);
+            let (path, back, mut pixels) = (Path::svg(&d), Transform::new().scale(1.0 / FINER, 1.0 / FINER), vec![0u32; 32 * 32]);
+            Work::default().line(&mut Canvas::new(&mut pixels, 32, 32, (0, 0), 1.0), &path, &pen, [FINER, FINER, FINER / 2.0], [Transform::new(), back], |_, _| RED);
+            // (Its outline as `line` makes it: in subpixel units, curves flattened finer the wider
+            // it is.)
+            let (mut work, half) = (Work::default(), (pen.width * FINER / 2.0).max(FINER / 2.0));
+            let Work { points, ring, edges, ends, .. } = &mut work;
+            outlines(&path, FINER, FINER / (half / FINER).max(1.0), points, |points| dashed(points, pen.dashes, [FINER, 0.0], |dash| _ = widen(dash, half, &pen, ring, (edges, ends))));
+            let truth = along_lines(&edges.iter().map(|edge| edge.map(|end| back.apply(end))).collect::<Vec<_>>(), 32);
+            let off = pixels.iter().zip(&truth).map(|(pixel, want)| ((pixel >> 24) as f32 / 255.0 - want).abs()).fold(0.0, f32::max);
+            assert!(off < 0.13, "{d} {pen:?}: off by {off}");
+        }
     }
 
     #[test]
