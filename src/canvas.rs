@@ -518,9 +518,7 @@ impl<'a> Canvas<'a> {
     pub(crate) fn fill_union(&mut self, edges: &[[Point; 2]], ends: &[usize], scratch: &mut UnionFill, ink: impl FnMut(i32, i32) -> Color) {
         #[cfg(feature = "gpu-draw")]
         if let Some(list) = self.list.as_deref_mut() {
-            let all = edges.iter().flatten().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |all, p| [all[0].min(p.x), all[1].min(p.y), all[2].max(p.x), all[3].max(p.y)]);
-            let far = |at: f32| at.clamp(-16_777_216.0, 16_777_216.0) as i32;
-            let area = [far(all[0].floor()) - 1, far(all[1].floor()) - 1, far(all[2].ceil()) + 2, far(all[3].ceil()) + 2];
+            let area = crate::gpu_draw::bounds(&mut |each| edges.iter().for_each(|[a, b]| each(*a, *b)), 1.0);
             return list.patch(area, self.clip, self.scale, |canvas| canvas.lay_union(edges, ends, scratch, ink));
         }
         self.lay_union(edges, ends, scratch, ink);

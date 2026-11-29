@@ -137,7 +137,8 @@ impl UnionFill {
 
     /// How many rows after row `y` (before row `starting`, where chains start) come out as it
     /// did, and so need no working out: while every chain goes on along the segment it leaves
-    /// row `y` by, and no two of them cross. (In most rows of most strokes, so.)
+    /// row `y` by, no two of them cross, and each is marked as it lies there. (In most rows of
+    /// most strokes, so.)
     fn quiet(&mut self, y: usize, starting: usize) -> usize {
         let (row, chains, segments, bottom) = (&self.row, &self.chains, &self.segments, y as f32 + 1.0);
         let along = |chain: &InRow| segments[(chain.first + chain.count - 1) as usize];
@@ -149,11 +150,31 @@ impl UnionFill {
         // neighbours meet where the left one goes right faster.
         self.placed.clear();
         self.placed.extend(row.iter().enumerate().map(|(at, chain)| (x_at(along(chain), bottom), at as u32)));
-        sort_by(&mut self.placed, |placed| placed.0);
+        sort_by_key(&mut self.placed, pair_key);
+        // (Two chains crossing right at the row's end leave no event in it: marked in the order
+        // they had before, they would be summed wrongly row after row.)
+        if !self.marked_as_placed() {
+            return 0;
+        }
         let slope = |placed: &(f32, u32)| along(&row[placed.1 as usize]).slope;
         let meeting = self.placed.windows(2).map(|pair| (pair[1].0 - pair[0].0) / (slope(&pair[0]) - slope(&pair[1])).max(0.0));
         let ending = row.iter().map(|chain| along(chain).bottom.y as usize - y - 1);
         meeting.map(|rows| (rows.ceil() as usize).saturating_sub(1)).chain(ending).fold(starting - y - 1, usize::min)
+    }
+
+    /// Whether each chain of the row is marked an edge of the union as their order in `placed`
+    /// (all of them, left to right) has it.
+    fn marked_as_placed(&self) -> bool {
+        let mut left = 0;
+        for &(_, at) in &self.placed {
+            let chain = self.row[at as usize];
+            let turn = self.chains[chain.chain as usize].turn;
+            if chain.edge != edge_between(left, left + turn) {
+                return false;
+            }
+            left += turn;
+        }
+        true
     }
 
     /// Cuts the outlines into chains, in pixels from `area`'s first cell.
@@ -239,7 +260,7 @@ impl UnionFill {
         let starting = self.by_row[self.row_starts[y]..self.row_starts[y + 1]].iter().map(|&chain| (chain, chains[chain as usize].segments[0]));
         self.row.extend(starting.map(|(chain, first)| InRow { chain, first, count: 0, left: 0.0, right: 0.0, place: NOWHERE, winding: 0, edge: 0, since: 0.0, since_segment: first }));
         self.row.iter_mut().for_each(|chain| *chain = measured(*chain, chains[chain.chain as usize].segments[1], segments, [top, top + 1.0]));
-        sort_by(&mut self.row, |chain| chain.left);
+        sort_by_key(&mut self.row, |chain| chain.left);
     }
 
     /// Where the group starting at `at` in the row list ends: chains whose spans across the row
@@ -278,7 +299,7 @@ impl UnionFill {
         }
         self.placed.clear();
         self.placed.extend(group.map(|at| (x_at(segments[row[at].first as usize], top), at as u32)));
-        sort_by(&mut self.placed, |placed| placed.0);
+        sort_by_key(&mut self.placed, pair_key);
         let lower = |placed: &(f32, u32)| x_at(segments[row[placed.1 as usize].first as usize], top + 1.0);
         if self.placed.windows(2).any(|pair| pair[0].0 == pair[1].0 || lower(&pair[0]) >= lower(&pair[1])) {
             return None;
@@ -319,7 +340,7 @@ impl UnionFill {
                 return false;
             }
         }
-        sort_by(&mut self.events, |event| event.0);
+        sort_by_key(&mut self.events, pair_key);
         cost + 4 * self.events.len() <= limit
     }
 
@@ -354,7 +375,20 @@ impl UnionFill {
     /// ones are put back in order, all as they lie at height `next`. Says the places that
     /// changed.
     fn happen(&mut self, events: Range<usize>, next: f32, cells: &mut Cells) -> Range<usize> {
-        let from = self.leave_or_arrive(events.clone(), ENDS, next, cells).min(self.leave_or_arrive(events.clone(), STARTS, next, cells));
+        // (All ending chains leave before any starting one is placed among the rest.)
+        let mut from = usize::MAX;
+        for at in events.clone() {
+            let (height, event) = self.events[at];
+            if event & !CHAIN == ENDS {
+                from = from.min(self.leave((event & CHAIN) as usize, height, cells));
+            }
+        }
+        for at in events.clone() {
+            let event = self.events[at].1;
+            if event & !CHAIN == STARTS {
+                from = from.min(self.arrive((event & CHAIN) as usize, next));
+            }
+        }
         let moved = self.events[events].iter().filter(|event| event.1 & !CHAIN != ENDS).map(|(_, event)| self.row[(event & CHAIN) as usize].place);
         let (low, high) = moved.filter(|place| *place != NOWHERE).fold((usize::MAX, 0), |(low, high), place| (low.min(place as usize), high.max(place as usize + 1)));
         if low < high {
@@ -362,23 +396,6 @@ impl UnionFill {
         }
         let from = from.min(low).min(self.placed.len());
         from..high.max(from + 1).min(self.placed.len())
-    }
-
-    /// Lets those of the events `events` that are of `kind` happen: chains ending leave the
-    /// places (see `leave`), or starting ones take theirs as they lie at height `next` (see
-    /// `arrive`). Says the first place that changed.
-    fn leave_or_arrive(&mut self, events: Range<usize>, kind: u32, next: f32, cells: &mut Cells) -> usize {
-        let mut from = usize::MAX;
-        for at in events {
-            let (height, event) = self.events[at];
-            let chain = (event & CHAIN) as usize;
-            match event & !CHAIN {
-                ENDS if kind == ENDS => from = from.min(self.leave(chain, height, cells)),
-                STARTS if kind == STARTS => from = from.min(self.arrive(chain, next)),
-                _ => {}
-            }
-        }
-        from
     }
 
     /// Takes a chain (its place in `row`) from the places at height `y`, summing what it was
@@ -408,7 +425,7 @@ impl UnionFill {
     fn reorder(&mut self, places: Range<usize>, y: f32) {
         let (row, segments) = (&self.row, &self.segments);
         self.placed[places.clone()].iter_mut().for_each(|(x, at)| *x = x_of(row[*at as usize], segments, y));
-        sort_by(&mut self.placed[places.clone()], |placed| placed.0);
+        sort_by_key(&mut self.placed[places.clone()], pair_key);
         places.for_each(|place| self.row[self.placed[place].1 as usize].place = place as u32);
     }
 
@@ -449,7 +466,7 @@ impl UnionFill {
             // (In order as along the line before: only those crossing between the two move.)
             let (row, segments) = (&self.row, &self.segments);
             self.placed.iter_mut().for_each(|(x, at)| *x = x_of(row[*at as usize], segments, (band[0] + band[1]) / 2.0));
-            sort_by(&mut self.placed, |placed| placed.0);
+            sort_by_key(&mut self.placed, pair_key);
             self.walk(winding, (band[0] + band[1]) / 2.0, |x, entering| cells.add(Segment { top: pt(x, band[0]), bottom: pt(x, band[1]), slope: 0.0 }, band, entering));
         }
         turned.round() as i32
@@ -564,7 +581,7 @@ fn cross(segments: &[Segment], [(one, a, a_ends), (other, b, b_ends)]: [(usize, 
         if lo < hi {
             let (near, far) = (x_at(s, lo) - x_at(t, lo), x_at(s, hi) - x_at(t, hi));
             let touch = |apart: f32, y: f32| apart.abs() <= TOUCHING * (1.0 + x_at(s, y).abs());
-            let crossed = !touch(near, lo) && !touch(far, hi) && (near < 0.0) != (far < 0.0);
+            let crossed = (near < 0.0) != (far < 0.0);
             let at = [touch(near, lo).then_some(lo), touch(far, hi).then_some(hi), crossed.then(|| lo + (hi - lo) * near / (near - far))];
             let inside = at.into_iter().flatten().filter(|y| *y > top && *y < bottom && !at_end(*y));
             events.extend(inside.flat_map(|y| [(y, one as u32 | CROSSES), (y, other as u32 | CROSSES)]));
@@ -582,7 +599,7 @@ fn cross(segments: &[Segment], [(one, a, a_ends), (other, b, b_ends)]: [(usize, 
 /// Sorts a list by a key: by insertion, which is quick for a list nearly in order (as a row's
 /// chains are, row after row); by heap where it is far from that, so no list costs more than
 /// n log n.
-fn sort_by<T: Copy>(list: &mut [T], key: impl Fn(&T) -> f32) {
+fn sort_by_key<T: Copy>(list: &mut [T], key: impl Fn(&T) -> f32) {
     let mut moved = 0;
     for at in 1..list.len() {
         let item = list[at];
@@ -597,6 +614,12 @@ fn sort_by<T: Copy>(list: &mut [T], key: impl Fn(&T) -> f32) {
             return heap_sort(list, key);
         }
     }
+}
+
+/// What `placed` and `events` are sorted by: the first of each pair (an x, a height). (One
+/// function for both: one copy of the sort.)
+fn pair_key(pair: &(f32, u32)) -> f32 {
+    pair.0
 }
 
 /// Sorts a list by a key, by heap.
@@ -748,5 +771,39 @@ mod tests {
         let rings = [&square([-3.25, 2.25, 8.5, 8.5], true)[..], &square([5.5, 5.75, 11.75, 11.5], true)[..]];
         let (whole, part) = (filled(&rings, 20, (-6, 0), true), filled(&rings, 14, (6, 0), true));
         assert!((0..14).all(|y| (6..14).all(|x| whole[y * 20 + x + 6] == part[y * 14 + x - 6])));
+    }
+
+    #[test]
+    fn chains_crossing_just_below_where_a_row_starts_are_put_in_order() {
+        // Two rings' left sides cross 0.004 below the top of row 5, 1,000 pixels into the shape
+        // (a speck at its left): there, so near is taken as touching. A triangle starting in the
+        // row beside them has the row's order worked out before they cross. Covered as their
+        // union's outline is.
+        let speck = [pt(1.0, 1.0), pt(1.5, 1.0), pt(1.5, 1.5)];
+        let (one, other) = ([pt(998.5, 2.0), pt(1002.5, 10.0), pt(1012.0, 10.0), pt(1012.0, 2.0)], [pt(1001.504, 2.0), pt(997.504, 10.0), pt(1010.0, 10.0), pt(1010.0, 2.0)]);
+        let triangle = [pt(1000.35, 5.001), pt(1000.4, 5.5), pt(1000.3, 5.5)];
+        let outline = [pt(998.5, 2.0), pt(1000.002, 5.004), pt(997.504, 10.0), pt(1012.0, 10.0), pt(1012.0, 2.0)];
+        let union = filled(&[&speck, &one, &other, &triangle], 1024, (0, 0), true);
+        assert!(worst(&union, &filled(&[&speck, &outline], 1024, (0, 0), false)) <= CLOSE);
+    }
+
+    #[test]
+    fn chains_crossing_just_before_a_row_ends_are_put_in_order_below_it() {
+        // Two rings' left sides cross 0.00002 above the end of row 3, so near there as to be
+        // taken as touching, and part: from there down, as their union's outline is.
+        let (one, other) = ([pt(12.0, 1.0), pt(16.0, 9.0), pt(22.0, 9.0), pt(22.0, 1.0)], [pt(14.99998, 1.0), pt(10.99998, 9.0), pt(20.0, 9.0), pt(20.0, 1.0)]);
+        let outline = [pt(12.0, 1.0), pt(13.49999, 3.99998), pt(10.99998, 9.0), pt(22.0, 9.0), pt(22.0, 1.0)];
+        assert!(worst(&filled(&[&one, &other], 24, (0, 0), true), &filled(&[&outline], 24, (0, 0), false)) <= CLOSE);
+    }
+
+    #[test]
+    fn rows_below_chains_crossing_right_at_a_row_end_are_worked_out_anew() {
+        // Two nearly level left sides crossing where row 3 ends, to the last bit (corners found
+        // by search): no event in the row puts them in order. The rows below are worked out, not
+        // taken as that row's, and are covered as the union's outline is.
+        let one = [pt(45.501514, 2.154192), pt(138.49966, 5.0101666), pt(180.7313, 5.0101666), pt(180.7313, 2.154192)];
+        let other = [pt(165.71039, 2.154192), pt(72.71223, 5.0101666), pt(178.7313, 5.0101666), pt(178.7313, 2.154192)];
+        let outline = [pt(45.501514, 2.154192), pt(105.60595, 4.0), pt(72.71223, 5.0101666), pt(180.7313, 5.0101666), pt(180.7313, 2.154192)];
+        assert!(worst(&filled(&[&one, &other], 192, (0, 0), true), &filled(&[&outline], 192, (0, 0), false)) <= CLOSE);
     }
 }

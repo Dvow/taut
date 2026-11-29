@@ -646,7 +646,7 @@ fn inked(texels: &mut [u32], width: i32, under: Color) -> [i32; 4] {
 
 /// The pixels the edges `each` gives can reach, `reach` more each way: left, top, right,
 /// bottom.
-fn bounds(edges: Edges, reach: f32) -> [i32; 4] {
+pub(crate) fn bounds(edges: Edges, reach: f32) -> [i32; 4] {
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     edges(&mut |a, b| {
         (x0, y0) = (x0.min(a.x).min(b.x), y0.min(a.y).min(b.y));
@@ -1139,6 +1139,23 @@ pub(crate) mod tests {
         assert!(!list.failed);
         list.patch([0, 0, 3000, 10], [0, 0, 4000, 4000], 1.0, |_| {});
         assert!(list.failed, "wider than the patch texture");
+    }
+
+    #[test]
+    fn a_union_is_drawn_by_the_cpu_into_a_patch_holding_all_of_it() {
+        // Two overlapping boxes as one shape (`Canvas::fill_union`, as strokes are drawn): each
+        // pixel of the patch round them as drawn straight onto a window.
+        let corners = |[x0, y0, x1, y1]: [f32; 4]| [pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)];
+        let rings = [corners([2.25, 2.25, 8.5, 8.5]), corners([5.5, 5.75, 11.75, 11.5])];
+        let edges: Vec<[Point; 2]> = rings.iter().flat_map(|ring| (0..4).map(|at| [ring[at], ring[(at + 1) % 4]])).collect();
+        let mut window = vec![0; 16 * 16];
+        let union = |canvas: &mut Canvas| canvas.fill_union(&edges, &[4, 8], &mut crate::union_fill::UnionFill::default(), |_, _| Color::BLACK);
+        union(&mut Canvas::new(&mut window, 16, 16, (0, 0), 1.0));
+        let mut list = DrawList::default();
+        list.begin([16, 16]);
+        union(&mut Canvas::recording(&mut list, 16, 16, (0, 0), 1.0));
+        assert_eq!(list.quads.iter().map(|quad| quad.rows[0]).collect::<Vec<_>>(), [[1.0, 1.0, 14.0, 14.0]]);
+        assert_eq!(list.staging, (1..14).flat_map(|y| window[y * 16 + 1..y * 16 + 14].to_vec()).collect::<Vec<u32>>());
     }
 
     #[test]

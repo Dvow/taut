@@ -501,10 +501,7 @@ fn widen(points: &[Point], half: f32, pen: &Pen, ring: &mut Vec<Point>, (edges, 
     }
     // How far it turns at each joint, all told and each way.
     let count = pieces.len();
-    let turning = |at: usize| {
-        let (a, b) = (pieces[at][2], pieces[(at + 1) % count][2]);
-        (a.x * b.y - a.y * b.x).atan2(a.x * b.x + a.y * b.y)
-    };
+    let turning = |at: usize| angle(pieces[at][2], pieces[(at + 1) % count][2]);
     let (all, either, most) = (0..count - 1 + closed as usize).map(turning).fold((0.0f32, 0.0f32, 0.0f32), |(all, either, most), turn| (all + turn, either + turn.abs(), most.max(turn.abs())));
     // (A turn of half round goes either way: no closed outline with one is taken as simple.)
     let mut simple = if closed { either - all.abs() < 1e-3 && all.abs() < 3.0 * PI && most < PI - 1e-3 } else { either < PI };
@@ -552,12 +549,17 @@ fn boxes_apart(boxes: &[[f32; 4]]) -> bool {
 /// offset edges cross; one segment goes `from`, the next `to`. (Zero on the outside; infinite
 /// where the stroke turns straight back.)
 fn reach(from: Point, to: Point, half: f32) -> f32 {
-    let turn = (from.x * to.y - from.y * to.x).atan2(from.x * to.x + from.y * to.y);
+    let turn = angle(from, to);
     match half * (-turn / 2.0).tan() {
         _ if turn >= 0.0 => 0.0,
         reach if reach >= 0.0 => reach,
         _ => f32::INFINITY,
     }
+}
+
+/// The angle from direction `from` to direction `to`, -π to π.
+fn angle(from: Point, to: Point) -> f32 {
+    (from.x * to.y - from.y * to.x).atan2(from.x * to.x + from.y * to.y)
 }
 
 /// Continues a stroke outline from one segment's end to the next's start, adding the points to
@@ -570,8 +572,7 @@ fn corner(ring: &mut Vec<Point>, [[_, pivot, d1], [_, _, d2]]: [[Point; 3]; 2], 
     let aside = |way: Point, by: f32| pt(pivot.x + way.y * half + way.x * by, pivot.y - way.x * half + way.y * by);
     let (start, stop) = (aside(d1, 0.0), aside(d2, 0.0));
     // How far the stroke turns here: positive means this is the outer side.
-    let (cross, dot) = (d1.x * d2.y - d1.y * d2.x, d1.x * d2.x + d1.y * d2.y);
-    let turn = cross.atan2(dot);
+    let (turn, dot) = (angle(d1, d2), d1.x * d2.x + d1.y * d2.y);
     // Where the two offset edges meet, extended straight (or back).
     let meet = pt(pivot.x + (start.x + stop.x - 2.0 * pivot.x) / (1.0 + dot), pivot.y + (start.y + stop.y - 2.0 * pivot.y) / (1.0 + dot));
     match (end, pen.cap, pen.join) {

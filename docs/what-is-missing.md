@@ -229,6 +229,9 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
 - A stroke crossing itself very often within a pixel row (a scribble; a stroke much wider than
   its tightest bends) is worked out there along 16 lines: where its outline turns or ends
   between two, off by up to half a 16th of that pixel.
+- Round one-colour strokes (`.outline(&path, 2.0, color)`) are worked out on four subcells a
+  pixel: inside a sharp turn or a crossing of a thin one, a pixel can come out up to a fifth
+  light.
 - SVG cost beyond the file's budget is skipped; a small file can still take seconds at
   4096×4096. With a filter's kernel unit finer than a pixel, a picture under 512 pixels across
   may cost as much as one 512 across (a 389-byte file: 68 ms at 100 pixels).
