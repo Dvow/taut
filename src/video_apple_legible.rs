@@ -31,7 +31,7 @@ const OPTIONS_KEY: &str = "availableMediaCharacteristicsWithMediaSelectionOption
 /// captions shown from then on, in time order.
 type Changes = Vec<(Duration, Vec<Caption>)>;
 
-/// The most changes kept: the earliest go first (a stream played for hours).
+/// The most changes kept (a stream played for hours): the one farthest from the newest goes.
 const MOST_CHANGES: usize = 4096;
 
 /// The changes each output handed over, by its captions' number: the output's delegate may be
@@ -58,7 +58,10 @@ fn show_from(changes: &mut Changes, at: Duration, captions: Vec<Caption>) {
         Err(place) => changes.insert(place, (at, captions)),
     }
     if changes.len() > MOST_CHANGES {
-        changes.remove(0);
+        // (After a seek back the latest go, not the change just made.)
+        let last = changes.len() - 1;
+        let farthest = if at - changes[0].0 >= changes[last].0 - at { 0 } else { last };
+        changes.remove(farthest);
     }
 }
 
@@ -247,7 +250,7 @@ extern "C" fn text_handed_over(delegate: Obj, _: Sel, _output: Obj, strings: Obj
     // SAFETY: made by `new_with_extra` with its captions' number.
     let number: u64 = unsafe { extra_of(delegate) };
     with_changes(number, |changes| show_from(changes, at, captions));
-    crate::platform::Waker.wake();
+    crate::video::wake_window();
 }
 
 /// An attributed string handed over as a caption: its text, placed as its text markup says
@@ -343,13 +346,27 @@ mod tests {
         assert_eq!(texts(&played_through(), 500), ["one"]);
     }
 
-    #[test]
-    fn the_earliest_changes_go_past_the_most_kept() {
+    /// Changes a second apart, from `from` s, past the most kept.
+    fn played_long(from: u64) -> Changes {
         let mut changes = Vec::new();
-        for second in 0..=MOST_CHANGES as u64 {
+        for second in from..=from + MOST_CHANGES as u64 {
             show_from(&mut changes, Duration::from_secs(second), vec![Caption::plain(second.to_string())]);
         }
+        changes
+    }
+
+    #[test]
+    fn the_earliest_changes_go_past_the_most_kept() {
+        let changes = played_long(0);
         assert_eq!((changes.len(), changes[0].0), (MOST_CHANGES, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn with_the_most_kept_a_change_after_a_seek_back_stays() {
+        let mut changes = played_long(100);
+        show_from(&mut changes, ms(500), vec![Caption::plain("back")]);
+        assert_eq!((changes.len(), texts(&changes, 600)), (MOST_CHANGES, vec!["back".to_owned()]));
+        assert_eq!(changes.last().map(|(time, _)| time.as_secs()), Some(99 + MOST_CHANGES as u64));
     }
 
     #[test]

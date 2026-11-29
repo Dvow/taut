@@ -728,9 +728,7 @@ await post("/done", Object.entries(results).map(([name, value]) => `${name}=${JS
             println!("Safari: session {}, {went}", safari.session);
             safari
         }
-    }
 
-    impl Safari {
         /// Ends the session and the driver.
         fn close(&mut self) {
             webdriver(self.port, "DELETE", &format!("/session/{}", self.session), "");

@@ -541,6 +541,6 @@ jobs:
       - name: Video in a browser and under Node
         if: ${{ runner.os == 'Linux' && !cancelled() }}
         run: ~/ci test cargo test --features video --test video_web
-      - name: Video in Safari, through safaridriver (its window on the runner's screen, which is nobody's)
+      - name: Video in Safari, through safaridriver
         if: ${{ runner.os == 'macOS' && !cancelled() }}
         run: sudo safaridriver --enable && TAUT_BROWSER=safari ~/ci test cargo test --features video --test video_web

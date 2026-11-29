@@ -62,7 +62,7 @@ pub(crate) static READ_BACK: std::sync::atomic::AtomicU32 = std::sync::atomic::A
 /// Has the window run its interface again: a player tells from threads of its own what a paused
 /// video, which no longer asks, must hear (tracks, being ready). (Tests count these: a window
 /// runs once for each.)
-#[cfg(any(windows, all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 pub(crate) fn wake_window() {
     #[cfg(test)]
     WOKEN.fetch_add(1, Ordering::Relaxed);

@@ -104,7 +104,9 @@ const FRAGMENTS_AHEAD: Duration = Duration::from_secs(30);
 /// (`sidx`, which may point to more).
 const MOST_FRAGMENTS: usize = 1 << 14;
 const MOST_INDEXES: usize = 1024;
-/// How much of a box running to the end of its file is read at a time.
+/// The most of a segment index box read: its fields and 65535 references of 12 bytes.
+const MOST_SEGMENT_INDEX: u64 = 32 + 12 * 0xFFFF;
+/// How much of a box is read at a time.
 const CHUNK: usize = 1 << 16;
 
 /// What a caption track holds.
@@ -235,6 +237,8 @@ pub(crate) struct Reader<S: Source> {
     /// Every caption track fragment read gave its decode time (`tfdt`): a seek may start past
     /// the first fragment.
     timed: bool,
+    /// The segment index boxes taken in, by where they are: each is read once.
+    indexes: Vec<u64>,
 }
 
 impl<S: Source> Reader<S> {
@@ -260,7 +264,7 @@ impl<S: Source> Reader<S> {
         }
         let defaults = child(&moov, b"mvex").map(track_defaults);
         let fragmented = defaults.is_some();
-        let mut reader = Reader { source, tracks, fragments: fragmented.then_some((after, after)), defaults: defaults.unwrap_or_default(), known_to: after, timed: true };
+        let mut reader = Reader { source, tracks, fragments: fragmented.then_some((after, after)), defaults: defaults.unwrap_or_default(), known_to: after, timed: true, indexes: Vec::new() };
         if fragmented {
             reader.take_random_access_index();
             reader.take_segment_indexes_from(after);
@@ -319,15 +323,19 @@ impl<S: Source> Reader<S> {
     }
 
     /// Takes in the fragments of caption tracks that the segment index box at `at` lists, and
-    /// the boxes it points to (`MOST_INDEXES` at most).
+    /// the boxes it points to: each box once, `MOST_INDEXES` in all.
     fn take_segment_indexes(&mut self, at: u64) {
-        let (mut pending, mut read) = (vec![at], 0);
-        while let Some(at) = pending.pop().filter(|_| read < MOST_INDEXES) {
-            read += 1;
-            let Some((_, body, end)) = atom_at(&mut self.source, at).filter(|(kind, ..)| kind == b"sidx") else { continue };
-            if let Some(sidx) = read_body(&mut self.source, body, end) {
-                pending.extend(self.take_segment_index(&sidx, end));
+        let mut pending = vec![at];
+        while let Some(at) = pending.pop() {
+            let Err(place) = self.indexes.binary_search(&at) else { continue };
+            if self.indexes.len() == MOST_INDEXES {
+                return;
             }
+            self.indexes.insert(place, at);
+            let Some((_, body, end)) = atom_at(&mut self.source, at).filter(|(kind, ..)| kind == b"sidx") else { continue };
+            let Some(sidx) = read_body(&mut self.source, body, end.min(body.saturating_add(MOST_SEGMENT_INDEX))) else { continue };
+            let room = MOST_INDEXES.saturating_sub(self.indexes.len() + pending.len());
+            pending.extend(self.take_segment_index(&sidx, end).into_iter().take(room));
         }
     }
 
@@ -364,17 +372,29 @@ impl<S: Source> Reader<S> {
     /// Reads from `to` on: each track from its first sample that ends after it (in a fragmented
     /// file, read again from the fragment that holds it, as far as known).
     pub(crate) fn seek(&mut self, to: Duration) {
-        if let Some((first, _)) = self.fragments {
-            let start = self.tracks.iter().map(|track| track.reading_start(to, self.known_to)).min().filter(|_| self.timed);
-            self.fragments = Some((first, start.map_or(first, |start| start.max(first))));
-            self.tracks.iter_mut().for_each(|track| track.samples.clear());
-        }
+        let mut skipped = self.restart_fragments(to);
         loop {
+            // (A fragment skipped to gave no decode time: its times are not known.)
+            if skipped && !self.timed {
+                skipped = self.restart_fragments(to);
+            }
             self.tracks.iter_mut().for_each(|track| track.next = track.first_ending_after(to));
             if !(self.wants_fragment() && self.read_fragment()) {
                 return;
             }
         }
+    }
+
+    /// In a fragmented file, drops the samples read and reads fragments again from the one the
+    /// earliest track needs to show `to` (from the first where fragments give no decode times):
+    /// whether fragments were skipped.
+    fn restart_fragments(&mut self, to: Duration) -> bool {
+        let Some((first, _)) = self.fragments else { return false };
+        let start = self.tracks.iter().map(|track| track.reading_start(to, self.known_to)).min().filter(|_| self.timed);
+        let start = start.map_or(first, |start| start.max(first));
+        self.fragments = Some((first, start));
+        self.tracks.iter_mut().for_each(|track| track.samples.clear());
+        start > first
     }
 
     /// Reads the next sample of all tracks, in time order; none after the last.
@@ -478,22 +498,25 @@ impl<S: Source> Reader<S> {
         let decode_time = child(traf, b"tfdt").and_then(decode_time);
         self.timed &= decode_time.is_some() || track.is_none();
         let mut time = decode_time.or_else(|| track.as_ref()?.samples.last().map(Sample::end)).unwrap_or(0);
+        // (Samples are listed for a caption track only, as many as it has room for.)
+        let room = track.as_ref().map_or(0, |track| MOST_SAMPLES.saturating_sub(track.samples.len()));
         let (mut at, mut samples) = (base, Vec::new());
         // (A run's data is at its offset from the base, or right after the run before.)
         for run in children(traf, b"trun") {
-            let (offset, sizes) = run_samples(run, (duration, size), MOST_SAMPLES - samples.len());
-            at = offset.map_or(at, |offset| base.checked_add_signed(offset).unwrap_or(base));
-            for (duration, size) in sizes {
-                samples.push(Sample { time, duration, at, size });
-                (time, at) = (time.saturating_add(u64::from(duration)), at.saturating_add(u64::from(size)));
+            let run = TrackRun::read(run, (duration, size), room - samples.len());
+            at = run.offset.map_or(at, |offset| base.checked_add_signed(offset).unwrap_or(base));
+            let mut sample_at = at;
+            for (duration, size) in run.samples {
+                samples.push(Sample { time, duration, at: sample_at, size });
+                (time, sample_at) = (time.saturating_add(u64::from(duration)), sample_at.saturating_add(u64::from(size)));
             }
+            at = at.saturating_add(run.data);
         }
         let Some(track) = track else { return at };
         if let (Some(first), Some(last)) = (samples.first(), samples.last()) {
             track.remember(Fragment { at: moof, from: first.time, to: last.end() });
         }
-        let room = MOST_SAMPLES.saturating_sub(track.samples.len());
-        track.samples.extend(samples.into_iter().take(room));
+        track.samples.extend(samples);
         at
     }
 }
@@ -503,22 +526,34 @@ fn rescaled(time: u64, from: u32, to: u64) -> u64 {
     u64::try_from(u128::from(time) * u128::from(to) / u128::from(from.max(1))).unwrap_or(u64::MAX)
 }
 
-/// A track run's data offset (from the fragment's base), where it gives one, and its samples'
-/// durations and sizes, `most` at most.
-fn run_samples(run: &[u8], (duration, size): (u32, u32), most: usize) -> (Option<i64>, Vec<(u32, u32)>) {
-    let (Some(flags), Some(count)) = (be32(run, 0), be32(run, 4)) else { return (None, Vec::new()) };
-    let offset = if flags & 1 != 0 { be32(run, 8).map(|offset| i64::from(offset as i32)) } else { None };
-    let at = 8 + if flags & 1 != 0 { 4 } else { 0 } + if flags & 4 != 0 { 4 } else { 0 };
-    let fields = [0x100, 0x200, 0x400, 0x800].iter().filter(|bit| flags & **bit != 0).count();
-    // (No more samples than the run has room for, or than a sane run holds.)
-    let room = if fields == 0 { 1 << 16 } else { run.len().saturating_sub(at) / (fields * 4) };
-    let samples = (0..(count as usize).min(room).min(most)).map(|nth| {
-        let field = |order: usize| be32(run, at + (nth * fields + order) * 4);
-        let duration = if flags & 0x100 != 0 { field(0).unwrap_or(duration) } else { duration };
-        let size = if flags & 0x200 != 0 { field(usize::from(flags & 0x100 != 0)).unwrap_or(size) } else { size };
-        (duration, size)
-    });
-    (offset, samples.collect())
+/// A track run (`trun`): its data offset (from the fragment's base) where it gives one, the size
+/// of all its samples' data, and the durations and sizes of its first samples.
+struct TrackRun {
+    offset: Option<i64>,
+    data: u64,
+    samples: Vec<(u32, u32)>,
+}
+
+impl TrackRun {
+    /// Reads a run whose samples' duration and size are these where it gives none: `most`
+    /// samples listed at most.
+    fn read(run: &[u8], (duration, size): (u32, u32), most: usize) -> TrackRun {
+        let (Some(flags), Some(count)) = (be32(run, 0), be32(run, 4)) else { return TrackRun { offset: None, data: 0, samples: Vec::new() } };
+        let offset = if flags & 1 != 0 { be32(run, 8).map(|offset| i64::from(offset as i32)) } else { None };
+        let at = 8 + if flags & 1 != 0 { 4 } else { 0 } + if flags & 4 != 0 { 4 } else { 0 };
+        let fields = [0x100, 0x200, 0x400, 0x800].iter().filter(|bit| flags & **bit != 0).count();
+        // (No more samples than the run has room for, or than a sane run holds.)
+        let room = if fields == 0 { 1 << 16 } else { run.len().saturating_sub(at) / (fields * 4) };
+        let count = (count as usize).min(room);
+        let sample = |nth: usize| {
+            let field = |order: usize| be32(run, at + (nth * fields + order) * 4);
+            let duration = if flags & 0x100 != 0 { field(0).unwrap_or(duration) } else { duration };
+            let size = if flags & 0x200 != 0 { field(usize::from(flags & 0x100 != 0)).unwrap_or(size) } else { size };
+            (duration, size)
+        };
+        let data = if flags & 0x200 != 0 { (0..count).map(|nth| u64::from(sample(nth).1)).sum() } else { count as u64 * u64::from(size) };
+        TrackRun { offset, data, samples: (0..count.min(most)).map(sample).collect() }
+    }
 }
 
 /// A track fragment's decode time (`tfdt`, version 0 or 1).
@@ -703,33 +738,27 @@ fn atom_at(source: &mut impl Source, at: u64) -> Option<([u8; 4], u64, u64)> {
     (end >= body).then_some((kind, body, end))
 }
 
-/// A box's body, from `body` to `end` (`u64::MAX`: the source's end), read into memory: none
-/// past `MOST`, or where the source gives less.
+/// A box's body, from `body` to `end` (`u64::MAX`: the source's end), read into memory `CHUNK`
+/// bytes at a time (room is made only for what comes): none past `MOST` or the source's size,
+/// or where the source gives less before `end`.
 fn read_body(source: &mut impl Source, body: u64, end: u64) -> Option<Vec<u8>> {
-    if end == u64::MAX {
-        return read_rest(source, body);
-    }
-    let length = end.checked_sub(body).filter(|length| *length <= MOST)?;
-    let mut bytes = vec![0; length as usize];
-    (source.read_at(body, &mut bytes) == bytes.len()).then_some(bytes)
-}
-
-/// The rest of a source from `body`, `CHUNK` bytes at a time until it gives less: none past
-/// `MOST`.
-fn read_rest(source: &mut impl Source, body: u64) -> Option<Vec<u8>> {
+    let to_the_end = end == u64::MAX;
+    let length = match to_the_end {
+        true => MOST,
+        false => end.checked_sub(body).filter(|length| *length <= MOST && source.size().is_none_or(|size| end <= size))?,
+    };
     let mut bytes = Vec::new();
-    loop {
+    while (bytes.len() as u64) < length {
         let start = bytes.len();
-        bytes.resize(start + CHUNK, 0);
+        let wanted = CHUNK.min((length - start as u64) as usize);
+        bytes.resize(start + wanted, 0);
         let read = source.read_at(body.checked_add(start as u64)?, &mut bytes[start..]);
         bytes.truncate(start + read);
-        if read < CHUNK {
-            return Some(bytes);
-        }
-        if bytes.len() as u64 >= MOST {
-            return None;
+        if read < wanted {
+            return to_the_end.then_some(bytes);
         }
     }
+    (!to_the_end).then_some(bytes)
 }
 
 /// The boxes in `bytes`, each its kind and body (a box cut short ends them).
@@ -1170,10 +1199,63 @@ mod tests {
         while let Some(at) = bytes.windows(4).position(|kind| kind == b"tfdt") {
             bytes[at..at + 4].copy_from_slice(b"free");
         }
-        let mut reader = reader(bytes);
-        while reader.read_next().is_some() {}
-        reader.seek(at(205));
-        assert_eq!(next_samples(&mut reader, 2), [(at(200), "English 20".to_owned()), (at(200), "Français 20".to_owned())]);
+        // (Before any was read, the index leads past the first; read, they are known.)
+        for read_first in [false, true] {
+            let mut reader = reader(bytes.clone());
+            if read_first {
+                while reader.read_next().is_some() {}
+            }
+            reader.seek(at(205));
+            assert_eq!(next_samples(&mut reader, 2), [(at(200), "English 20".to_owned()), (at(200), "Français 20".to_owned())], "read first: {read_first}");
+        }
+    }
+
+    #[test]
+    fn a_run_lists_no_more_samples_than_asked_and_sizes_all_its_data() {
+        // (A run of 4G samples with no fields: as many as a sane run holds, of 7 bytes each.)
+        let run = TrackRun::read(&words(&[0, u32::MAX]), (10, 7), 3);
+        assert_eq!((run.samples, run.data), (vec![(10, 7); 3], 7 << 16));
+        // (A run of three sizes, at an offset: none listed.)
+        let run = TrackRun::read(&words(&[0x201, 3, 100, 5, 6, 7]), (10, 1), 0);
+        assert_eq!((run.offset, run.samples.len(), run.data), (Some(100), 0, 18));
+    }
+
+    /// Bytes that note the most room a read was given, their size known or not.
+    struct Roomy(std::sync::Arc<[u8]>, bool, usize);
+
+    impl Source for Roomy {
+        fn read_at(&mut self, at: u64, into: &mut [u8]) -> usize {
+            self.2 = self.2.max(into.len());
+            self.0.read_at(at, into)
+        }
+        fn size(&mut self) -> Option<u64> {
+            self.1.then(|| self.0.len() as u64)
+        }
+    }
+
+    #[test]
+    fn room_is_made_only_for_bytes_that_come() {
+        for (sized, most_room) in [(true, 0), (false, CHUNK)] {
+            let mut source = Roomy(vec![0u8; 100].into(), sized, 0);
+            assert_eq!(read_body(&mut source, 50, 50 + (32 << 20)), None);
+            assert_eq!(source.2, most_room, "size known: {sized}");
+            assert_eq!(read_body(&mut source, 10, 30).map(|bytes| bytes.len()), Some(20));
+            assert_eq!(read_body(&mut source, 90, u64::MAX).map(|bytes| bytes.len()), Some(10));
+        }
+    }
+
+    #[test]
+    fn a_segment_index_pointed_to_many_times_is_read_once() {
+        let mut bytes = fragmented(&each_second(3), true, Index::None);
+        // (One index pointing 2000 times to the next, which lists 1000 fragments.)
+        let pointing = segment_index(1, &(0, vec![(true, 0, 0); 2000]), 0);
+        let listing = segment_index(1, &(0, vec![(false, 100, 1); 1000]), 0);
+        let fragments = bytes.windows(4).position(|kind| kind == b"moof").unwrap() - 4;
+        bytes.splice(fragments..fragments, [pointing, listing].concat());
+        let (reader, read) = watched(&bytes);
+        let read = read.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read < 2 * bytes.len() as u64, "{read} bytes of {} read to open", bytes.len());
+        assert_eq!(reader.indexes.len(), 2);
     }
 
     #[test]
