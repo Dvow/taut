@@ -1,7 +1,7 @@
 # Costs and speed
 
-Sizes, memory, CPU, and speed beside Dear ImGui, egui, libpng and libjpeg-turbo, each with its
-date. Methods: [how it is tested](how-it-is-tested.md).
+Sizes, memory, CPU, and speed beside Dear ImGui, egui, GPUI, libpng and libjpeg-turbo, each with
+its date. Methods: [how it is tested](how-it-is-tested.md).
 
 ## What it costs
 
@@ -74,7 +74,7 @@ dialog are compiled in only when called. What calls can't reveal is a feature, o
 
 Same window, same profile (Windows, 2026-11-15): egui 0.37 (eframe, wgpu) 8.3 MB, 179 crates;
 iced 0.14 (wgpu, tiny-skia) 5.9 MB, 159 crates; Slint 1.18 (femtovg, software) 7.8 MB, 245
-crates. Private memory (2026-11-11): egui 126.7 MB, iced 17.2 MB, Slint 7.3 MB.
+crates; GPUI 0.2.2 (Direct3D 11) 3.8 MB, 437 crates (2026-11-28). Private memory (2026-11-11): egui 126.7 MB, iced 17.2 MB, Slint 7.3 MB.
 
 ## GPU or CPU
 
@@ -263,6 +263,35 @@ Dear ImGui and egui frames end at GPU triangle lists; taut's include finished pi
 - Benchmarks use the built-in font; system fonts measure each new string once.
 - Long lists belong in `rows`, `list` or a table, so cost doesn't grow with length.
 - Dragging describes at most twice per move; moving a panel doesn't re-lay out.
+
+### Beside GPUI
+
+The same window in GPUI 0.2.2 (Zed's library), same machine, in turns, 2026-11-28; best of 3
+runs. Both sides: fixed sizes (bar 44, rows 38, gap 6), the system's font, the same pointer
+positions; each test clicks the same 50 buttons on both. Every test ends at finished pixels:
+taut's drawn by the CPU, GPUI's by Direct3D 11 (a copy of GPUI whose event entry is public and
+which waits for the GPU instead of presenting). taut / GPUI, µs (nothing new: ns):
+
+| In a virtualized list (`rows`, `uniform_list`) | 100 rows | 1,000 rows | 10,000 rows |
+| --- | --- | --- | --- |
+| Pointer moves onto a button | 26 / 2,619 | 24 / 1,339 | 26 / 1,126 |
+| A click (mean of press and release) | 24 / 1,750 | 27 / 1,191 | 25 / 1,236 |
+| The whole window redrawn | 256 / 1,439 | 258 / 1,146 | 255 / 1,217 |
+| Pointer moves, nothing new (ns) | 17 / 1,304 | 17 / 1,244 | 30 / 1,443 |
+
+| In a plain scroll column | 100 rows | 1,000 rows | 10,000 rows |
+| --- | --- | --- | --- |
+| Pointer moves onto a button | 28 / 2,720 | 180 / 47,612 | 1,730 / 548,535 |
+| A click (mean of press and release) | 34 / 2,825 | 261 / 48,586 | 2,581 / 599,969 |
+| The whole window redrawn | 244 / 2,644 | 390 / 48,762 | 1,966 / 575,726 |
+| Pointer moves, nothing new (ns) | 28 / 4,113 | 28 / 43,529 | 15 / 556,029 |
+
+- In a virtualized list taut is 43–101× faster per change, 4–6× for a whole redraw.
+- GPUI renders, lays out and paints the whole window for any change, 7–8 µs a box; taut
+  redraws only what changed.
+- In a plain column GPUI also hit-tests every box on every pointer move: 0.56 ms at 10,000 rows.
+- Without text, GPUI's frames take about as long: the cost is boxes, not letters.
+- From run to run the PC varied up to 3×; the table keeps each side's quickest.
 
 ### Picture files
 
