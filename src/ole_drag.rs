@@ -453,7 +453,7 @@ impl Source {
 /// Whether a screen point is on window `hwnd`, with nothing over it.
 fn over(hwnd: HANDLE, at: POINT) -> bool {
     // SAFETY: a plain query about the screen.
-    unsafe { WindowFromPoint(at) == hwnd }
+    hwnd != 0 && unsafe { WindowFromPoint(at) == hwnd }
 }
 
 /// How a drag out of a window runs: Windows' `DoDragDrop`, or a test's replacement. It gets the

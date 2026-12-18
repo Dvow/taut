@@ -37,11 +37,12 @@ takes `&mut` to what it changes and returns what the user did.
 
 ## Why taut
 
-- **Small:** the program above is 457 KB on Windows, 758 KB on Linux (iced 5.9 MB, Slint 7.8 MB,
-  egui 8.3 MB). Only the parts called are compiled in.
-- **No dependencies:** 0 crates (iced 159, egui 179, Slint 245). No GPU needed.
+- **Small:** the program above is 457 KB on Windows, 758 KB on Linux (GPUI 3.8 MB, iced 5.9 MB,
+  Slint 7.8 MB, egui 8.3 MB). Only the parts called are compiled in.
+- **No dependencies:** 0 crates (iced 159, egui 179, Slint 245, GPUI 437). No GPU needed.
 - **Fast:** a 1,000-row window is described and redrawn in 172 µs (one frame: Dear ImGui 244 µs,
-  egui 6,114 µs). Idle costs nothing.
+  egui 6,114 µs); a change in a long list costs 24 µs to finished pixels (GPUI 1,339 µs). Idle
+  costs nothing.
 - **Accessible:** full keyboard use; screen readers through UI Automation, AT-SPI,
   NSAccessibility, UIAccessibility and Android's accessibility nodes.
 - **Tested:** over 1,100 tests on Windows 11, Ubuntu and Arch Linux, and on macOS 26, the iOS 26 simulator and an Android 15 emulator; every
