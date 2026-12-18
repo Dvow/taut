@@ -224,6 +224,8 @@ impl Automation {
     }
 
     /// A `BSTR`, freed by whoever it is handed to.
+    #[cold]
+    #[inline(never)]
     fn text(&self, text: &str) -> Text {
         let units: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: Windows copies as many units as told.
@@ -232,6 +234,8 @@ impl Automation {
 
     /// A `VARIANT`. (A `BSTR` in it is Windows' to free when the value is an answer, this
     /// library's when only shown to Windows.)
+    #[cold]
+    #[inline(never)]
     fn variant(&self, value: &Value) -> Variant {
         let mut held = Held { room: [0; 2] };
         let kind = match value {
@@ -242,6 +246,18 @@ impl Automation {
             Value::Text(text) => (held.text = self.text(text), 8).1,
         };
         Variant { kind, unused: [0; 3], held }
+    }
+
+    /// A `SAFEARRAY` of `VT_I4` (3) integers.
+    #[cold]
+    #[inline(never)]
+    fn i32_array(&self, numbers: &[i32]) -> *mut c_void {
+        // SAFETY: Windows makes an array of `VT_I4` (3) and copies each element in.
+        unsafe {
+            let row = (self.numbers)(3, 0, numbers.len() as u32);
+            (0..numbers.len() as i32).for_each(|at| _ = (self.put)(row, &at, (&raw const numbers[at as usize]).cast()));
+            row
+        }
     }
 }
 
@@ -395,6 +411,38 @@ fn register(hwnd: HANDLE, automation: &'static Automation) -> Option<Rc<WindowTr
     Some(tree)
 }
 
+/// Reads a NUL-terminated UTF-16 string pointer into a Rust `String`.
+///
+/// # Safety
+/// `text` is either null or points to a NUL-terminated UTF-16 string.
+#[cold]
+#[inline(never)]
+unsafe fn utf16_to_string(text: *const u16) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    // SAFETY: caller promises `text` is NUL-terminated.
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `len` UTF-16 units precede the NUL terminator.
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) })
+}
+
+/// Formats `id` as 16 lowercase hex digits without pulling in `core::fmt`.
+#[cold]
+#[inline(never)]
+fn hex_u64(id: u64) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = HEX[((id >> (60 - i * 4)) & 0xf) as usize];
+    }
+    // SAFETY: `HEX` contains only ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out.to_vec()) }
+}
+
 /// After a run: Windows' copy of the window's elements is updated, and listeners hear what
 /// changed: focus moved, a name, value or state changed, elements came or went. Nothing for a
 /// window never asked.
@@ -402,6 +450,12 @@ pub(crate) fn tell(hwnd: HANDLE, ui: &Ui) {
     if !ui.listening {
         return;
     }
+    tell_listening(hwnd, ui);
+}
+
+#[cold]
+#[inline(never)]
+fn tell_listening(hwnd: HANDLE, ui: &Ui) {
     let Some(tree) = window_tree(hwnd) else { return };
     let (news, keyboard) = (ui.access_nodes(), ui.window_focused);
     let had_keyboard = tree.keyboard.replace(keyboard);
@@ -415,30 +469,39 @@ pub(crate) fn tell(hwnd: HANDLE, ui: &Ui) {
     let moved = from == Some(tree.turn.get()) && was.len() == news.len() && had_keyboard == keyboard && !tree.fresh.get();
     let kept = tree.turn.replace(turn) == turn && was.len() == news.len();
     if moved {
-        let shows = |node: &AccessNode| Value::Truth(!node.visible);
-        let flips = was.iter().zip(news).filter(|(was, now)| was.visible != now.visible);
-        let changes: Vec<Change> = flips.map(|(was, now)| Change::Property(now.id, OFF_THE_SCREEN, shows(was), shows(now))).collect();
+        let mut flipped = Vec::new();
+        for (old, now) in was.iter().zip(news) {
+            if old.visible != now.visible {
+                push_change(&mut flipped, Change::Property(now.id, OFF_THE_SCREEN, Value::Truth(!old.visible), Value::Truth(!now.visible)));
+            }
+        }
         accessibility::follow_move(&mut was, news);
         drop(was);
-        // SAFETY: a call without arguments.
-        if !changes.is_empty() && unsafe { (tree.automation.listening)() } != 0 {
-            changes.into_iter().for_each(|change| raise(&tree, change));
-        }
+        raise_all(&tree, flipped);
         return;
     }
     let (fresh, unchanged) = (tree.fresh.replace(false), kept || *was == news);
     let same = fresh || (unchanged && had_keyboard == keyboard);
-    let changes = if same { Vec::new() } else { changes(&was, had_keyboard, news, keyboard) };
+    let list = if same { Vec::new() } else { changes(&was, had_keyboard, news, keyboard) };
     if !unchanged {
         was.clear();
-        was.extend_from_slice(news);
+        for node in news {
+            was.push(node.clone());
+        }
     }
     drop(was);
+    raise_all(&tree, list);
+}
+
+/// Raises all `changes` if any UIA client is listening.
+fn raise_all(tree: &Rc<WindowTree>, changes: Vec<Change>) {
     // SAFETY: a call without arguments. (Nobody listens: nobody is told.)
     if changes.is_empty() || unsafe { (tree.automation.listening)() } == 0 {
         return;
     }
-    changes.into_iter().for_each(|change| raise(&tree, change));
+    for change in changes {
+        raise(tree, change);
+    }
 }
 
 /// After a run: listeners say what the app announced, as a notification of the window (4: other
@@ -475,18 +538,66 @@ enum Change {
     Caret(Id),
 }
 
+/// Parent id of node `at` in `list` (0 for the window).
+fn parent_id(list: &[AccessNode], at: usize) -> Id {
+    list[at].parent.map_or(0, |group| list[group].id)
+}
+
+/// Whether the direct children (id and role, in order) of `group` differ between `was` and `now`.
+fn children_differ(was: &[AccessNode], now: &[AccessNode], group: Id) -> bool {
+    let (mut i, mut j) = (0, 0);
+    loop {
+        while i < was.len() && parent_id(was, i) != group {
+            i += 1;
+        }
+        while j < now.len() && parent_id(now, j) != group {
+            j += 1;
+        }
+        if i == was.len() || j == now.len() {
+            return i != was.len() || j != now.len();
+        }
+        if (was[i].id, was[i].role) != (now[j].id, now[j].role) {
+            return true;
+        }
+        (i, j) = (i + 1, j + 1);
+    }
+}
+
+/// Whether the full `(parent_id, (id, role))` lists differ between `was` and `now`.
+fn structure_changed(was: &[AccessNode], now: &[AccessNode]) -> bool {
+    if was.len() != now.len() {
+        return true;
+    }
+    for i in 0..was.len() {
+        if (parent_id(was, i), was[i].id, was[i].role) != (parent_id(now, i), now[i].id, now[i].role) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Appends one change (outlined so `Vec<Change>::push` is not duplicated across `compare`/`changes`).
+#[cold]
+#[inline(never)]
+fn push_change(changes: &mut Vec<Change>, change: Change) {
+    changes.push(change);
+}
+
 /// What changed between what Windows was told of a window (`was`) and what it holds `now`.
+#[cold]
+#[inline(never)]
 fn changes(was: &[AccessNode], had_keyboard: bool, now: &[AccessNode], keyboard: bool) -> Vec<Change> {
     let mut changes = Vec::new();
-    // Each element (id and role) with its parent (0: the window): equal lists mean nothing came
-    // or went.
-    let lineage = |list: &[AccessNode]| list.iter().map(|node| (node.parent.map_or(0, |group| list[group].id), (node.id, node.role))).collect::<Vec<_>>();
-    let (before, after) = (lineage(was), lineage(now));
-    let inside = |lineage: &[(Id, (Id, Role))], group: Id| lineage.iter().filter(|(within, _)| *within == group).map(|(_, thing)| *thing).collect::<Vec<_>>();
-    // (A new group is reported by its parent.)
-    let groups = now.iter().filter(|node| node.role.is_container() && before.iter().any(|(_, thing)| *thing == (node.id, node.role))).map(|node| node.id);
-    let altered = std::iter::once(0).chain(groups).filter(|group| before != after && inside(&before, *group) != inside(&after, *group));
-    changes.extend(altered.map(Change::Children));
+    if structure_changed(was, now) {
+        if children_differ(was, now, 0) {
+            push_change(&mut changes, Change::Children(0));
+        }
+        for node in now {
+            if node.role.is_container() && was.iter().any(|old| (old.id, old.role) == (node.id, node.role)) && children_differ(was, now, node.id) {
+                push_change(&mut changes, Change::Children(node.id));
+            }
+        }
+    }
     for (at, node) in now.iter().enumerate() {
         let same = |old: &&AccessNode| (old.id, old.role) == (node.id, node.role);
         let old = was.get(at).filter(same).or_else(|| was.iter().find(same));
@@ -496,61 +607,107 @@ fn changes(was: &[AccessNode], had_keyboard: bool, now: &[AccessNode], keyboard:
     }
     let on = |list: &[AccessNode], keyboard: bool| list.iter().find(|node| node.focused && keyboard).map(|node| node.id);
     match (on(was, had_keyboard), on(now, keyboard)) {
-        (before, Some(id)) if before != Some(id) => changes.push(Change::Focus(id)),
-        (Some(_), None) if keyboard => changes.push(Change::Focus(0)),
+        (before, Some(id)) if before != Some(id) => push_change(&mut changes, Change::Focus(id)),
+        (Some(_), None) if keyboard => push_change(&mut changes, Change::Focus(0)),
         _ => {}
     }
     changes
 }
 
+#[cold]
+#[inline(never)]
+fn diff_str(changes: &mut Vec<Change>, id: Id, property: i32, old: &str, new: &str) {
+    if old != new {
+        push_change(changes, Change::Property(id, property, Value::Text(old.to_owned()), Value::Text(new.to_owned())));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn diff_bool(changes: &mut Vec<Change>, id: Id, property: i32, old: bool, new: bool) {
+    if old != new {
+        push_change(changes, Change::Property(id, property, Value::Truth(old), Value::Truth(new)));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn diff_opt_i32(changes: &mut Vec<Change>, id: Id, property: i32, old: Option<i32>, new: Option<i32>) {
+    if old != new {
+        let to = |v: Option<i32>| v.map_or(Value::None, Value::Number);
+        push_change(changes, Change::Property(id, property, to(old), to(new)));
+    }
+}
+
 /// What of one element differs from what Windows was told.
+#[cold]
 fn compare(old: &AccessNode, new: &AccessNode, changes: &mut Vec<Change>) {
-    let text = |text: &String| Value::Text(text.clone());
-    let amount = |node: &AccessNode| node.value_range.map_or(Value::None, |amount| Value::Real(amount[0] as f64));
-    let on = |node: &AccessNode| node.on == Some(true);
-    let counts = |node: &AccessNode, which: usize| node.grid.filter(|_| node.role == Role::Table).map_or(Value::None, |grid| Value::Number(grid[which] as i32));
-    // (A tree item's expand state, which it has besides selection.)
-    let opened = |node: &AccessNode| node.expanded.filter(|_| node.role == Role::TreeItem).map_or(Value::None, |open| Value::Number(open as i32));
-    // State is reported as the property its role has for it.
-    let (state, stands): (i32, fn(bool) -> Value) = match new.role {
-        Role::CheckBox | Role::Switch | Role::MenuItem | Role::Button => (TICKED, |on| Value::Number(on as i32)),
-        Role::Fold | Role::ComboBox | Role::Submenu => (UNFOLDED, |on| Value::Number(on as i32)),
-        _ => (IS_SELECTED, Value::Truth),
-    };
-    let properties = [
-        (NAME, text(&old.name), text(&new.name)),
-        (VALUE, text(&old.value), text(&new.value)),
-        (AMOUNT, amount(old), amount(new)),
-        (state, stands(on(old)), stands(on(new))),
-        (UNFOLDED, opened(old), opened(new)),
-        (ENABLED, Value::Truth(old.enabled), Value::Truth(new.enabled)),
-        (STATUS, sort_status(old), sort_status(new)),
-        (ROW_COUNT, counts(old, 0), counts(new, 0)),
-        (OFF_THE_SCREEN, Value::Truth(!old.visible), Value::Truth(!new.visible)),
-        (COLUMN_COUNT, counts(old, 1), counts(new, 1)),
-    ];
     let id = new.id;
-    changes.extend(properties.into_iter().filter(|(_, was, is)| was != is).map(|(property, was, is)| Change::Property(id, property, was, is)));
-    if matches!(new.role, Role::RadioButton | Role::Tab | Role::Row | Role::TableRow | Role::MenuItemRadio | Role::TreeItem) && on(new) && !on(old) {
-        changes.push(Change::Picked(id));
+    diff_str(changes, id, NAME, &old.name, &new.name);
+    diff_str(changes, id, VALUE, &old.value, &new.value);
+    diff_bool(changes, id, ENABLED, old.enabled, new.enabled);
+    diff_bool(changes, id, OFF_THE_SCREEN, !old.visible, !new.visible);
+    if INPUT_FACES.get().is_some() {
+        let (oa, na) = (old.value_range.map(|v| v[0] as f64), new.value_range.map(|v| v[0] as f64));
+        if oa != na {
+            push_change(changes, Change::Property(id, AMOUNT, oa.map_or(Value::None, Value::Real), na.map_or(Value::None, Value::Real)));
+        }
+        if matches!(new.role, Role::TextBox | Role::PasswordBox) && old.value != new.value {
+            push_change(changes, Change::Text(id));
+        }
     }
-    // A text box is read through the text pattern: its text, and its caret; other text, by its
-    // selection (a document's).
-    if matches!(new.role, Role::TextBox | Role::PasswordBox) {
-        changes.extend((old.value != new.value).then_some(Change::Text(id)));
+    if INPUT_FACES.get().is_some() || CHOICE_FOLD_FACES.get().is_some() || TABLE_FACES.get().is_some() {
+        compare_state(old, new, changes);
     }
-    if new.reads_text() {
-        changes.extend((old.caret != new.caret).then_some(Change::Caret(id)));
+    if TABLE_FACES.get().is_some() {
+        compare_table(old, new, changes);
     }
+    if new.reads_text() && old.caret != new.caret {
+        push_change(changes, Change::Caret(id));
+    }
+}
+
+/// Compares role-dependent toggle, fold, and selection state changes.
+fn compare_state(old: &AccessNode, new: &AccessNode, changes: &mut Vec<Change>) {
+    let (id, on_old, on_new) = (new.id, old.on == Some(true), new.on == Some(true));
+    // State is reported as the property its role has for it.
+    match new.role {
+        Role::CheckBox | Role::Switch | Role::MenuItem | Role::Button => diff_opt_i32(changes, id, TICKED, Some(on_old as i32), Some(on_new as i32)),
+        Role::Fold | Role::ComboBox | Role::Submenu => diff_opt_i32(changes, id, UNFOLDED, Some(on_old as i32), Some(on_new as i32)),
+        _ => diff_bool(changes, id, IS_SELECTED, on_old, on_new),
+    }
+    // (A tree item's expand state, which it has besides selection.)
+    let opened = |node: &AccessNode| node.expanded.filter(|_| node.role == Role::TreeItem).map(|open| open as i32);
+    diff_opt_i32(changes, id, UNFOLDED, opened(old), opened(new));
+    if matches!(new.role, Role::RadioButton | Role::Tab | Role::Row | Role::TableRow | Role::MenuItemRadio | Role::TreeItem) && on_new && !on_old {
+        push_change(changes, Change::Picked(id));
+    }
+}
+
+/// Compares table sort status and row/column counts.
+fn compare_table(old: &AccessNode, new: &AccessNode, changes: &mut Vec<Change>) {
+    let id = new.id;
+    let counts = |node: &AccessNode, which: usize| node.grid.filter(|_| node.role == Role::Table).map(|grid| grid[which] as i32);
+    if old.sorted != new.sorted {
+        push_change(changes, Change::Property(id, STATUS, sort_status(old), sort_status(new)));
+    }
+    diff_opt_i32(changes, id, ROW_COUNT, counts(old, 0), counts(new, 0));
+    diff_opt_i32(changes, id, COLUMN_COUNT, counts(old, 1), counts(new, 1));
 }
 
 /// For the column heading the rows are sorted by, the direction in words a screen reader says;
 /// nothing for anything else.
 fn sort_status(node: &AccessNode) -> Value {
-    node.sort_word().map_or(Value::None, |way| Value::Text(format!("sorted {way}")))
+    match node.sorted {
+        Some(true) => Value::Text("sorted descending".into()),
+        Some(false) => Value::Text("sorted ascending".into()),
+        None => Value::None,
+    }
 }
 
 /// Raises one change to listeners.
+#[cold]
+#[inline(never)]
 fn raise(tree: &Rc<WindowTree>, change: Change) {
     let automation = tree.automation;
     let (Change::Children(id) | Change::Property(id, ..) | Change::Picked(id) | Change::Focus(id) | Change::Text(id) | Change::Caret(id)) = &change;
@@ -649,7 +806,7 @@ pub(crate) fn gone(hwnd: HANDLE) {
 /// object, so whichever one a call comes through, the object is found.
 #[repr(C)]
 struct Face {
-    table: *const c_void,
+    table: Cell<*const c_void>,
     of: *const Provider,
 }
 
@@ -866,9 +1023,9 @@ static AS_FOLD: FoldTable = FoldTable { unknown: UNKNOWN, unfold: Provider::unfo
 static AS_GRID: GridTable = GridTable { unknown: UNKNOWN, item: Provider::item, rows: Provider::grid_number::<0>, columns: Provider::grid_number::<1> };
 static AS_IN_GRID: InGridTable =
     InGridTable { unknown: UNKNOWN, row: Provider::grid_number::<0>, column: Provider::grid_number::<1>, rows_spanned: Provider::one, columns_spanned: Provider::one, grid: Provider::grid_of };
-static AS_HEADED: HeadedTable = HeadedTable { unknown: UNKNOWN, row_headings: Provider::no_headings, column_headings: Provider::headings, by_rows: Provider::by_rows };
+static AS_HEADED: HeadedTable = HeadedTable { unknown: UNKNOWN, row_headings: Provider::no_headings, column_headings: Provider::headings, by_rows: Provider::zero };
 static AS_UNDER_HEADING: UnderHeadingTable = UnderHeadingTable { unknown: UNKNOWN, row_headings: Provider::no_headings, column_headings: Provider::headings };
-static AS_SELECTION: SelectionTable = SelectionTable { unknown: UNKNOWN, selection: Provider::selected_items, many: Provider::many, required: Provider::required };
+static AS_SELECTION: SelectionTable = SelectionTable { unknown: UNKNOWN, selection: Provider::selected_items, many: Provider::many, required: Provider::zero };
 static AS_SCROLL_ITEM: ScrollItemTable = ScrollItemTable { unknown: UNKNOWN, show: Provider::bring };
 static AS_TEXT: TextTable = TextTable {
     unknown: UNKNOWN,
@@ -964,35 +1121,89 @@ fn way(node: &AccessNode, pattern: i32) -> Option<usize> {
     }
 }
 
+/// Optional COM interface vtable groups, registered on first use of a matching widget role so
+/// small programs without tables, trees, sliders, text boxes or checkboxes pay nothing for them.
+static INPUT_FACES: OnceLock<[usize; 3]> = OnceLock::new();
+static CHOICE_FOLD_FACES: OnceLock<[usize; 3]> = OnceLock::new();
+static TABLE_FACES: OnceLock<[usize; 5]> = OnceLock::new();
+
+#[cold]
+#[inline(never)]
+fn enable_inputs() {
+    INPUT_FACES.get_or_init(|| [&raw const AS_TICK as usize, &raw const AS_TYPED as usize, &raw const AS_SLIDE as usize]);
+}
+
+#[cold]
+#[inline(never)]
+fn enable_choices() {
+    CHOICE_FOLD_FACES.get_or_init(|| [&raw const AS_CHOICE as usize, &raw const AS_FOLD as usize, &raw const AS_SELECTION as usize]);
+}
+
+#[cold]
+#[inline(never)]
+fn enable_tables() {
+    TABLE_FACES.get_or_init(|| [&raw const AS_GRID as usize, &raw const AS_IN_GRID as usize, &raw const AS_HEADED as usize, &raw const AS_UNDER_HEADING as usize, &raw const AS_SELECTION as usize]);
+}
+
+/// Registers the UIA pattern interfaces needed by `role` (and `on` for toggleable roles).
+/// Inlined so compile-time constant roles (like plain `Role::Button`) compile to nothing.
+#[inline]
+pub(crate) fn register_role(role: Role, on: Option<bool>) {
+    match role {
+        Role::TextBox | Role::PasswordBox | Role::SpinButton | Role::Slider | Role::Progress | Role::CheckBox | Role::Switch => enable_inputs(),
+        Role::Button | Role::MenuItem if on.is_some() => enable_inputs(),
+        Role::ComboBox => {
+            enable_inputs();
+            enable_choices();
+        }
+        Role::Tree | Role::TreeItem | Role::RadioButton | Role::Tab | Role::Row | Role::MenuItemRadio | Role::Fold | Role::Submenu => enable_choices(),
+        Role::Table | Role::Cell | Role::ColumnHeader => enable_tables(),
+        Role::TableRow => {
+            enable_tables();
+            enable_choices();
+        }
+        _ => {}
+    }
+}
+
+/// The COM vtable pointer for `face`, or null if no widget using that pattern was ever described.
+#[cold]
+fn face_table(face: usize) -> *const c_void {
+    match face {
+        THING => (&raw const AS_THING).cast(),
+        PLACE => (&raw const AS_PLACE).cast(),
+        WINDOW => (&raw const AS_WINDOW).cast(),
+        PRESS => (&raw const AS_PRESS).cast(),
+        TEXT => (&raw const AS_TEXT).cast(),
+        SCROLL_ITEM => (&raw const AS_SCROLL_ITEM).cast(),
+        TICK => INPUT_FACES.get().map_or(std::ptr::null(), |t| t[0] as *const c_void),
+        TYPED => INPUT_FACES.get().map_or(std::ptr::null(), |t| t[1] as *const c_void),
+        SLIDE => INPUT_FACES.get().map_or(std::ptr::null(), |t| t[2] as *const c_void),
+        CHOICE => CHOICE_FOLD_FACES.get().map_or(std::ptr::null(), |t| t[0] as *const c_void),
+        FOLD => CHOICE_FOLD_FACES.get().map_or(std::ptr::null(), |t| t[1] as *const c_void),
+        GRID => TABLE_FACES.get().map_or(std::ptr::null(), |t| t[0] as *const c_void),
+        IN_GRID => TABLE_FACES.get().map_or(std::ptr::null(), |t| t[1] as *const c_void),
+        HEADED => TABLE_FACES.get().map_or(std::ptr::null(), |t| t[2] as *const c_void),
+        UNDER_HEADING => TABLE_FACES.get().map_or(std::ptr::null(), |t| t[3] as *const c_void),
+        SELECTION => TABLE_FACES.get().map(|t| t[4]).or_else(|| CHOICE_FOLD_FACES.get().map(|t| t[2])).map_or(std::ptr::null(), |p| p as *const c_void),
+        _ => std::ptr::null(),
+    }
+}
+
 impl Provider {
     /// A face of the provider for an element of a window (0: the window), with one more
     /// reference for the caller. One provider per element at a time: made on first ask, found
     /// again while anybody holds it.
+    #[cold]
+    #[inline(never)]
     fn of(tree: &Rc<WindowTree>, id: Id, face: usize) -> *mut Face {
         let role = tree.nodes.borrow().iter().find(|node| node.id == id).map(|node| node.role);
         // SAFETY: the providers out are alive: each removes itself from the list before it is
         // freed.
         let known = tree.out.borrow().iter().copied().find(|provider| unsafe { ((**provider).id, (**provider).role) } == (id, role));
         let provider = known.unwrap_or_else(|| {
-            let tables: [*const c_void; FACES] = [
-                (&raw const AS_THING).cast(),
-                (&raw const AS_PLACE).cast(),
-                (&raw const AS_WINDOW).cast(),
-                (&raw const AS_PRESS).cast(),
-                (&raw const AS_TICK).cast(),
-                (&raw const AS_CHOICE).cast(),
-                (&raw const AS_TYPED).cast(),
-                (&raw const AS_SLIDE).cast(),
-                (&raw const AS_FOLD).cast(),
-                (&raw const AS_TEXT).cast(),
-                (&raw const AS_GRID).cast(),
-                (&raw const AS_IN_GRID).cast(),
-                (&raw const AS_HEADED).cast(),
-                (&raw const AS_UNDER_HEADING).cast(),
-                (&raw const AS_SELECTION).cast(),
-                (&raw const AS_SCROLL_ITEM).cast(),
-            ];
-            let provider = Box::into_raw(Box::new(Provider { faces: tables.map(|table| Face { table, of: std::ptr::null() }), held: Cell::new(0), tree: tree.clone(), id, role }));
+            let faces = std::array::from_fn(|i| Face { table: Cell::new(face_table(i)), of: std::ptr::null() });
+            let provider = Box::into_raw(Box::new(Provider { faces, held: Cell::new(0), tree: tree.clone(), id, role }));
             // SAFETY: the provider was just made and nothing else knows it.
             unsafe { (*provider).faces.iter_mut().for_each(|face| face.of = provider) };
             tree.out.borrow_mut().push(provider);
@@ -1008,8 +1219,23 @@ impl Provider {
         (&raw const self.faces[face]).cast_mut()
     }
 
+    /// Returns `face` with one more reference if its vtable is registered (populating it lazily
+    /// if a widget using that pattern was added after this provider was created).
+    fn held_if_ready(&self, face: usize) -> Option<*mut Face> {
+        if self.faces[face].table.get().is_null() {
+            let table = face_table(face);
+            if table.is_null() {
+                return None;
+            }
+            self.faces[face].table.set(table);
+        }
+        Some(self.held(face))
+    }
+
     /// Where this provider's element is in its window's list; nothing for the window. (An error
     /// once the element or window is gone.)
+    #[cold]
+    #[inline(never)]
     fn at(&self, nodes: &[AccessNode]) -> Result<Option<usize>, i32> {
         if self.tree.hwnd.get() == 0 {
             return Err(GONE);
@@ -1020,6 +1246,15 @@ impl Provider {
         nodes.iter().position(|node| (node.id, Some(node.role)) == (self.id, self.role)).map(Some).ok_or(GONE)
     }
 
+    /// Borrows this provider's element from its window's node list.
+    #[cold]
+    #[inline(never)]
+    fn borrow_node(&self) -> Result<std::cell::Ref<'_, AccessNode>, i32> {
+        let nodes = self.tree.nodes.borrow();
+        let at = self.at(&nodes)?.ok_or(NO_SUCH)?;
+        Ok(std::cell::Ref::map(nodes, |list| &list[at]))
+    }
+
     /// The visible part of this provider's element: all of it, but in a table only as far as
     /// the table shows. (A row is told whole, however far the table is scrolled sideways.)
     fn visible_bounds(&self) -> Result<Rect, i32> {
@@ -1027,48 +1262,61 @@ impl Provider {
         let at = self.at(&nodes)?.ok_or(NO_SUCH)?;
         Ok(accessibility::view(&nodes, at))
     }
-    /// The element of this provider's table that `find` picks from the window's list and the
-    /// table's index in it: its id. (Nothing where none; an error for an element not in a
-    /// table.)
-    fn in_table(&self, find: impl FnOnce(&[AccessNode], usize) -> Option<usize>) -> Result<Option<Id>, i32> {
-        let nodes = self.tree.nodes.borrow();
-        let at = self.at(&nodes)?.ok_or(NO_SUCH)?;
-        let table = if nodes[at].role == Role::Table { Some(at) } else { accessibility::table_of(&nodes, at) };
-        let table = table.ok_or(NOT_DONE)?;
-        Ok(find(&nodes, table).map(|found| nodes[found].id))
+    /// The index of this provider's table in `nodes` (itself if it is a table, else its cell's
+    /// table).
+    #[cold]
+    #[inline(never)]
+    fn table_index(&self, nodes: &[AccessNode]) -> Result<usize, i32> {
+        let at = self.at(nodes)?.ok_or(NO_SUCH)?;
+        let table = if nodes[at].role == Role::Table { Some(at) } else { accessibility::table_of(nodes, at) };
+        table.ok_or(NOT_DONE)
     }
     /// The provider of this table's cell at a row and column, from 0. A row of a long table
     /// not told (it tells rows in view) is scrolled into view first: the window is asked. None
     /// where it still is not; an error for a row or column the table lacks.
     fn cell(&self, row: i32, column: i32) -> Result<*mut Face, i32> {
-        let [rows, columns] = self.thing(|node| node.grid.unwrap_or_default())?;
+        let [rows, columns] = self.borrow_node()?.grid.unwrap_or_default();
         let place = [row as u32, column as u32];
         if row < 0 || column < 0 || place[0] >= rows || place[1] >= columns {
             return Err(NO_SUCH);
         }
-        let find = |nodes: &[AccessNode], table: usize| accessibility::cell_at(nodes, table, place);
-        if self.in_table(find)?.is_none() {
-            // (Not done, the window was busy: none.)
-            let table = self.in_table(|_, table| Some(table))?.unwrap_or(self.id);
-            _ = self.tree.ask(Ask::Row(table, place[0], None));
+        if let Some(id) = self.cell_id(place)? {
+            return Ok(Provider::of(&self.tree, id, THING));
         }
-        Ok(self.in_table(find)?.map_or(std::ptr::null_mut(), |id| Provider::of(&self.tree, id, THING)))
+        // (Not done, the window was busy: none.)
+        _ = self.tree.ask(Ask::Row(self.table_id()?, place[0], None));
+        Ok(self.cell_id(place)?.map_or(std::ptr::null_mut(), |id| Provider::of(&self.tree, id, THING)))
+    }
+    /// The id of this table's cell at `place`, if currently in the node list.
+    fn cell_id(&self, place: [u32; 2]) -> Result<Option<Id>, i32> {
+        let nodes = self.tree.nodes.borrow();
+        let table = self.table_index(&nodes)?;
+        Ok(accessibility::cell_at(&nodes, table, place).map(|found| nodes[found].id))
     }
     /// A `SAFEARRAY` of the column headings: for a table, all in order; for a cell, its
     /// column's.
     fn headings_over(&self) -> Result<*mut c_void, i32> {
-        let column = self.thing(|node| (node.role == Role::Cell).then(|| node.grid.unwrap_or_default()[1]))?;
         let mut ids = Vec::new();
-        self.in_table(|nodes, table| {
-            let heads = |at: &usize| nodes[*at].role == Role::ColumnHeader && nodes[*at].parent == Some(table);
-            ids.extend((table + 1..nodes.len()).filter(heads).map(|at| nodes[at].id).filter(|_| column.is_none()));
-            ids.extend(column.and_then(|column| accessibility::heading_at(nodes, table, column)).map(|at| nodes[at].id));
-            None
-        })?;
+        let nodes = self.tree.nodes.borrow();
+        let (at, table) = (self.at(&nodes)?.ok_or(NO_SUCH)?, self.table_index(&nodes)?);
+        if nodes[at].role == Role::Cell {
+            let col = nodes[at].grid.unwrap_or_default()[1];
+            ids.extend(accessibility::heading_at(&nodes, table, col).map(|head| nodes[head].id));
+            drop(nodes);
+            return Ok(self.providers(&ids));
+        }
+        for node in &nodes[table + 1..] {
+            if node.role == Role::ColumnHeader && node.parent == Some(table) {
+                ids.push(node.id);
+            }
+        }
+        drop(nodes);
         Ok(self.providers(&ids))
     }
     /// A `SAFEARRAY` of the providers of some elements, by id. (The array holds a reference to
     /// each.)
+    #[cold]
+    #[inline(never)]
     fn providers(&self, ids: &[Id]) -> *mut c_void {
         let automation = self.tree.automation;
         // SAFETY: Windows makes an array of so many `VT_UNKNOWN` (13) and adds its own
@@ -1084,17 +1332,12 @@ impl Provider {
         }
     }
 
-    /// Reads something of this provider's element.
-    fn thing<T>(&self, read: impl FnOnce(&AccessNode) -> T) -> Result<T, i32> {
-        let nodes = self.tree.nodes.borrow();
-        let at = self.at(&nodes)?.ok_or(NO_SUCH)?;
-        Ok(read(&nodes[at]))
-    }
-
     /// Asks the window to act on this provider's element, which must exist and be enabled: the
     /// window gets a message, and has done it when the message returns.
+    #[cold]
+    #[inline(never)]
     fn ask(&self, ask: Ask) -> Result<(), i32> {
-        if !self.thing(|node| node.enabled)? {
+        if !self.borrow_node()?.enabled {
             return Err(NOT_NOW);
         }
         self.tree.ask(ask)
@@ -1102,6 +1345,8 @@ impl Provider {
 
     /// A `SAFEARRAY` holding one range of this box's text, between two characters. (The array
     /// holds a reference.)
+    #[cold]
+    #[inline(never)]
     fn stretches(&self, ends: [u32; 2]) -> *mut c_void {
         let (automation, stretch) = (self.tree.automation, Stretch::made(&self.tree, self.id, ends));
         // SAFETY: Windows makes an array of one `VT_UNKNOWN` (13) and adds its own reference to
@@ -1116,11 +1361,7 @@ impl Provider {
     /// The selection in this box, in characters: both at the caret where nothing is selected,
     /// and at the start while unfocused.
     fn selected(&self) -> Result<[u32; 2], i32> {
-        self.thing(|node| node.caret.map_or([0, 0], |[from, to]| [from.min(to), from.max(to)]))
-    }
-    /// How many characters the box holds.
-    fn length(&self) -> Result<u32, i32> {
-        self.thing(|node| node.text().chars().count() as u32)
+        Ok(self.borrow_node()?.caret.map_or([0, 0], |[from, to]| [from.min(to), from.max(to)]))
     }
 
     /// A property of the element, by id. (The window's own come from Windows' host provider.)
@@ -1134,7 +1375,7 @@ impl Provider {
             HAS_KEYBOARD => Value::Truth(node.focused && self.tree.keyboard.get()),
             TAKES_KEYBOARD => Value::Truth(node.enabled && node.takes_keyboard()),
             ENABLED => Value::Truth(node.enabled),
-            AUTOMATION_ID => Value::Text(format!("{:016x}", node.id)),
+            AUTOMATION_ID => Value::Text(hex_u64(node.id)),
             KEYS if !node.shortcut.is_empty() => Value::Text(node.shortcut.clone()),
             HELP | DESCRIPTION if !node.description.is_empty() => Value::Text(node.description.clone()),
             HIDES_TEXT => Value::Truth(node.role == Role::PasswordBox),
@@ -1145,8 +1386,8 @@ impl Provider {
             NTH | OF_SO_MANY => node.position.map_or(Value::None, |of| Value::Number(of[(property == OF_SO_MANY) as usize] as i32)),
             // (The sorted column's heading says so, and the direction: in words, and as ARIA
             // has it.)
-            STATUS => sort_status(node),
-            ARIA if node.sorted.is_some() => Value::Text(format!("sort={}", node.sort_word().unwrap_or_default())),
+            STATUS if TABLE_FACES.get().is_some() => sort_status(node),
+            ARIA if TABLE_FACES.get().is_some() && node.sorted.is_some() => Value::Text(if node.sorted == Some(true) { "sort=descending" } else { "sort=ascending" }.into()),
             _ => Value::None,
         })
     }
@@ -1171,8 +1412,10 @@ impl Provider {
 
     /// Sets a slider to a value it can take. (Left alone where it is there already.)
     fn slide_to(&self, to: f64) -> Result<(), i32> {
-        let [at, least, most] = self.thing(|node| node.value_range.unwrap_or_default().map(f64::from))?;
-        if !matches!(self.thing(|node| node.role)?, Role::Slider | Role::SpinButton) {
+        let node = self.borrow_node()?;
+        let (role, [at, least, most]) = (node.role, node.value_range.unwrap_or_default().map(f64::from));
+        drop(node);
+        if !matches!(role, Role::Slider | Role::SpinButton) {
             return Err(NOT_DONE);
         }
         if !(least..=most).contains(&to) {
@@ -1185,8 +1428,8 @@ impl Provider {
     /// ones, and for the window.
     fn face_for(&self, pattern: i32) -> Result<*mut Face, i32> {
         let nodes = self.tree.nodes.borrow();
-        let face = self.at(&nodes)?.and_then(|at| way(&nodes[at], pattern));
-        Ok(face.map_or(std::ptr::null_mut(), |face| self.held(face)))
+        let face = self.at(&nodes)?.and_then(|at| way(&nodes[at], pattern)).and_then(|face| self.held_if_ready(face));
+        Ok(face.unwrap_or(std::ptr::null_mut()))
     }
 
     /// Windows' own provider for the window, on which the window's provider builds: it knows
@@ -1203,17 +1446,11 @@ impl Provider {
     /// The runtime id that tells this element from all others: `UiaAppendRuntimeId` (3), the
     /// id's two halves, and the role. (The window uses Windows': no array.)
     fn runtime_id_array(&self) -> *mut c_void {
-        let (automation, numbers) = (self.tree.automation, [3, self.id as i32, (self.id >> 32) as i32, self.role.map_or(0, |role| role as i32)]);
         if self.id == 0 {
             return std::ptr::null_mut();
         }
-        // SAFETY: Windows makes an array of four `VT_I4` (3) and copies one in at a time from
-        // where pointed.
-        unsafe {
-            let row = (automation.numbers)(3, 0, 4);
-            (0..4).for_each(|at: i32| _ = (automation.put)(row, &at, (&raw const numbers[at as usize]).cast()));
-            row
-        }
+        let numbers = [3, self.id as i32, (self.id >> 32) as i32, self.role.map_or(0, |role| role as i32)];
+        self.tree.automation.i32_array(&numbers)
     }
 
     /// The element's screen rectangle in pixels: left, top, width, height. (The window's,
@@ -1240,8 +1477,8 @@ impl Provider {
     fn letter_at(&self, spot: Spot) -> Result<u32, i32> {
         let (scale, corner) = (self.tree.scale.get() as f64, self.tree.corner());
         let at = pt(((spot.x - corner.x as f64) / scale) as f32, ((spot.y - corner.y as f64) / scale) as f32);
-        let caret = self.selected()?[1];
-        self.thing(|node| node.letter_at(at).unwrap_or(caret))
+        let node = self.borrow_node()?;
+        Ok(node.letter_at(at).unwrap_or_else(|| node.caret.map_or(0, |[from, to]| from.max(to))))
     }
 
     /// The focused element, if any.
@@ -1253,28 +1490,45 @@ impl Provider {
     /// Selects the element alone: a tree item as a click does, whatever else is selected;
     /// anything else as a click, unless selected already.
     fn pick_alone(&self) -> Result<(), i32> {
-        match self.thing(|node| (node.role, node.on == Some(true)))? {
-            (Role::TreeItem, _) => self.ask(Ask::Press(self.id)),
+        let node = self.borrow_node()?;
+        let (role, on) = (node.role, node.on == Some(true));
+        drop(node);
+        match (role, on) {
+            (Role::TreeItem, _) | (_, false) => self.ask(Ask::Press(self.id)),
             (_, true) => Ok(()),
-            (_, false) => self.ask(Ask::Press(self.id)),
         }
+    }
+    /// The id of this provider's table.
+    fn table_id(&self) -> Result<Id, i32> {
+        let nodes = self.tree.nodes.borrow();
+        Ok(nodes[self.table_index(&nodes)?].id)
     }
     /// Adds the element to the selection (`more`) or removes it, unless it is so already: a
     /// tree item as Control+Space does, anything else as a click. (One of a single-selection
     /// set cannot be unselected: another is selected instead.)
+    #[cold]
+    #[inline(never)]
     fn pick_too(&self, more: bool) -> Result<(), i32> {
-        match self.thing(|node| (node.role, node.on == Some(true), node.position))? {
+        let node = self.borrow_node()?;
+        let (role, on, pos) = (node.role, node.on == Some(true), node.position);
+        drop(node);
+        match (role, on, pos) {
             (_, on, _) if on == more => Ok(()),
             (Role::TreeItem, ..) => self.ask(Ask::Pick(self.id)),
-            (Role::TableRow, _, Some([nth, _])) => self.ask(Ask::Row(self.in_table(|_, table| Some(table))?.unwrap_or(0), nth - 1, Some(false))),
+            (Role::TableRow, _, Some([nth, _])) => self.ask(Ask::Row(self.table_id()?, nth - 1, Some(false))),
             _ if more => self.ask(Ask::Press(self.id)),
             _ => Err(NOT_DONE),
         }
     }
     /// Expands (`open`) or collapses the element, unless it is so already: a tree item as the
     /// arrow keys do, anything else as a click. (An element with nothing to expand cannot.)
+    #[cold]
+    #[inline(never)]
     fn open_to(&self, open: bool) -> Result<(), i32> {
-        match self.thing(|node| (node.role, node.unfolded()))? {
+        let node = self.borrow_node()?;
+        let (role, unfolded) = (node.role, node.unfolded());
+        drop(node);
+        match (role, unfolded) {
             (_, Some(now)) if now == open => Ok(()),
             (_, None) => Err(NOT_DONE),
             (Role::TreeItem, _) => self.ask(Ask::Open(self.id, open)),
@@ -1292,26 +1546,36 @@ impl Provider {
     /// A `SAFEARRAY` of the providers of this tree's selected items, or this table's selected
     /// rows, among those told.
     fn tree_selection(&self) -> Result<*mut c_void, i32> {
+        let mut ids = Vec::new();
         let nodes = self.tree.nodes.borrow();
         let at = self.at(&nodes)?.ok_or(NO_SUCH)?;
         let rows = &nodes[at].selected_rows;
-        let picked = |item: &AccessNode| match item.role {
-            Role::TableRow => item.position.is_some_and(|[nth, _]| rows.iter().any(|[from, to]| (*from..*to).contains(&(nth - 1)))),
-            _ => item.on == Some(true),
-        };
-        let ids: Vec<Id> = nodes.iter().filter(|item| item.parent == Some(at) && picked(item)).map(|item| item.id).collect();
+        for item in nodes.iter() {
+            if item.parent != Some(at) {
+                continue;
+            }
+            let picked = match item.role {
+                Role::TableRow => item.position.is_some_and(|[nth, _]| rows.iter().any(|[from, to]| (*from..*to).contains(&(nth - 1)))),
+                _ => item.on == Some(true),
+            };
+            if picked {
+                ids.push(item.id);
+            }
+        }
+        drop(nodes);
         Ok(self.providers(&ids))
     }
 
     /// `QueryInterface`. Every provider has all the faces above; only the window's is a
     /// fragment root. Asked for `IUnknown` (the last IID), it answers with its first face,
     /// always the same, as COM requires.
+    #[cold]
     unsafe extern "system" fn query(this: *mut Face, name: *const [u32; 4], out: *mut *mut Face) -> i32 {
-        // SAFETY: Windows passes the IID and room for the answer; the rest is as for `answer`.
+        // SAFETY: Windows passes the IID and room for the answer; `this` is a held provider face.
         unsafe {
-            let name = name.read_unaligned();
-            let face = NAMES.iter().position(|known| *known == name).map(|face| face % FACES);
-            answer(this, out, |provider| face.filter(|face| *face != WINDOW || provider.id == 0).map(|face| provider.held(face)).ok_or(NO_INTERFACE))
+            let (name, provider) = (name.read_unaligned(), Provider::called(this));
+            let face = NAMES.iter().position(|known| *known == name).map(|face| face % FACES).filter(|face| *face != WINDOW || provider.id == 0);
+            write_out(out, face.and_then(|face| provider.held_if_ready(face)).ok_or(NO_INTERFACE), std::ptr::null_mut())
         }
     }
 
@@ -1330,6 +1594,7 @@ impl Provider {
     }
 
     /// `AddRef`.
+    #[cold]
     unsafe extern "system" fn hold(this: *mut Face) -> u32 {
         // SAFETY: the caller holds the provider.
         let held = unsafe { &Provider::called(this).held };
@@ -1338,6 +1603,8 @@ impl Provider {
     }
 
     /// `Release`; frees the provider on the last.
+    #[cold]
+    #[inline(never)]
     unsafe extern "system" fn release(this: *mut Face) -> u32 {
         // SAFETY: the caller holds the provider, so it is alive. It was made by `Box::into_raw`
         // in `of`, and nothing uses it after the last release: it is out of the list it is
@@ -1356,227 +1623,279 @@ impl Provider {
 
     /// The provider's options: server side (2), called on its own thread (0x20,
     /// `UseComThreading`).
-    unsafe extern "system" fn options(this: *mut Face, out: *mut i32) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |_| Ok(0x22)) }
+    #[cold]
+    unsafe extern "system" fn options(_this: *mut Face, out: *mut i32) -> i32 {
+        // SAFETY: Windows provides room for the answer.
+        unsafe { out.write(0x22) };
+        0
     }
+    #[cold]
     unsafe extern "system" fn pattern(this: *mut Face, pattern: i32, out: *mut *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.face_for(pattern)) }
+        // SAFETY: as for `answer_by_ptr`.
+        unsafe { answer_by_ptr(this, pattern, out.cast(), |provider, id| provider.face_for(id).map(|p| p.cast())) }
     }
+    #[cold]
     unsafe extern "system" fn property(this: *mut Face, property: i32, out: *mut Variant) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(provider.tree.automation.variant(&provider.value_of(property)?))) }
+        // SAFETY: `this` is held; `out` has room for a `Variant`.
+        unsafe {
+            let provider = enter_provider(this);
+            finish_out(this, out, provider.value_of(property).map(|v| provider.tree.automation.variant(&v)), std::mem::zeroed())
+        }
     }
+    #[cold]
     unsafe extern "system" fn host(this: *mut Face, out: *mut *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(provider.windows_own())) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out.cast(), |provider| Ok(provider.windows_own().cast())) }
     }
 
+    #[cold]
     unsafe extern "system" fn navigate(this: *mut Face, direction: i32, out: *mut *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(provider.beside(direction)?.map_or(std::ptr::null_mut(), |id| Provider::of(&provider.tree, id, PLACE)))) }
+        // SAFETY: as for `answer_by_ptr`.
+        unsafe { answer_by_ptr(this, direction, out.cast(), |provider, dir| Ok(provider.beside(dir)?.map_or(std::ptr::null_mut(), |id| Provider::of(&provider.tree, id, PLACE).cast()))) }
     }
+    #[cold]
     unsafe extern "system" fn runtime_id(this: *mut Face, out: *mut *mut c_void) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(provider.runtime_id_array())) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out, |provider| Ok(provider.runtime_id_array())) }
     }
+    #[cold]
     unsafe extern "system" fn bounds(this: *mut Face, out: *mut [f64; 4]) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.on_screen()) }
+        // SAFETY: `this` is held; `out` has room for `[f64; 4]`.
+        unsafe { finish_out(this, out, enter_provider(this).on_screen(), [0.0; 4]) }
     }
     /// Embedded fragment roots: none.
-    unsafe extern "system" fn roots(this: *mut Face, out: *mut *mut c_void) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |_| Ok(std::ptr::null_mut())) }
+    #[cold]
+    unsafe extern "system" fn roots(_this: *mut Face, out: *mut *mut c_void) -> i32 {
+        // SAFETY: Windows provides room for the answer.
+        unsafe { out.write(std::ptr::null_mut()) };
+        0
     }
     /// Focus goes to the element. (To the window, Windows has done it.)
+    #[cold]
     unsafe extern "system" fn focus(this: *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, &mut (), |provider| if provider.id == 0 { Ok(()) } else { provider.ask(Ask::Focus(provider.id)) }) }
+        // SAFETY: as for `answer_do`.
+        unsafe { answer_do(this, |provider| if provider.id == 0 { Ok(()) } else { provider.ask(Ask::Focus(provider.id)) }) }
     }
+    #[cold]
     unsafe extern "system" fn root(this: *mut Face, out: *mut *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(Provider::of(&provider.tree, 0, WINDOW))) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out.cast(), |provider| Ok(Provider::of(&provider.tree, 0, WINDOW).cast())) }
     }
 
+    #[cold]
     unsafe extern "system" fn at_point(this: *mut Face, x: f64, y: f64, out: *mut *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing_at(x, y)) }
+        // SAFETY: `this` is held; `out` has room for `*mut Face`.
+        unsafe { finish_out(this, out, enter_provider(this).thing_at(x, y), std::ptr::null_mut()) }
     }
+    #[cold]
     unsafe extern "system" fn focused(this: *mut Face, out: *mut *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(provider.with_keyboard())) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out.cast(), |provider| Ok(provider.with_keyboard().cast())) }
     }
 
     /// `ScrollIntoView`: its container scrolls so it shows (focus stays). Any element, enabled
     /// or not.
+    #[cold]
     unsafe extern "system" fn bring(this: *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, &mut (), |provider| provider.thing(|_| ()).and_then(|()| provider.tree.ask(Ask::Show(provider.id)))) }
+        // SAFETY: as for `answer_do`.
+        unsafe { answer_do(this, |provider| provider.borrow_node().map(|_| ()).and_then(|()| provider.tree.ask(Ask::Show(provider.id)))) }
     }
     /// `Invoke`: a button, menu row, heading; or a check box, which toggles.
+    #[cold]
     unsafe extern "system" fn press(this: *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, &mut (), |provider| provider.ask(Ask::Press(provider.id))) }
+        // SAFETY: as for `answer_do`.
+        unsafe { answer_do(this, |provider| provider.ask(Ask::Press(provider.id))) }
     }
     /// Toggle, selection or expand state: on (1) or off (0).
+    #[cold]
     unsafe extern "system" fn on(this: *mut Face, out: *mut i32) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|node| (node.on == Some(true)) as i32)) }
+        // SAFETY: as for `answer_i32`.
+        unsafe { answer_i32(this, out, |node| (node.on == Some(true)) as i32) }
     }
     /// Selects it alone (see `pick_alone`).
+    #[cold]
     unsafe extern "system" fn pick(this: *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, &mut (), |provider| provider.pick_alone()) }
+        // SAFETY: as for `answer_do`.
+        unsafe { answer_do(this, Provider::pick_alone) }
     }
     /// Adds it to the selection, or removes it (see `pick_too`).
+    #[cold]
     unsafe extern "system" fn add_pick(this: *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, &mut (), |provider| provider.pick_too(true)) }
+        // SAFETY: as for `answer_do`.
+        unsafe { answer_do(this, |provider| provider.pick_too(true)) }
     }
+    #[cold]
     unsafe extern "system" fn unpick(this: *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, &mut (), |provider| provider.pick_too(false)) }
+        // SAFETY: as for `answer_do`.
+        unsafe { answer_do(this, |provider| provider.pick_too(false)) }
     }
     /// Its selection container: a tree item's tree, a table row's table. (Not told for anything
     /// else.)
+    #[cold]
     unsafe extern "system" fn among(this: *mut Face, out: *mut *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.item_tree()) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out.cast(), |provider| provider.item_tree().map(|p| p.cast())) }
     }
     /// Expands and collapses it (see `open_to`).
+    #[cold]
     unsafe extern "system" fn unfold(this: *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, &mut (), |provider| provider.open_to(true)) }
+        // SAFETY: as for `answer_do`.
+        unsafe { answer_do(this, |provider| provider.open_to(true)) }
     }
+    #[cold]
     unsafe extern "system" fn fold(this: *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, &mut (), |provider| provider.open_to(false)) }
+        // SAFETY: as for `answer_do`.
+        unsafe { answer_do(this, |provider| provider.open_to(false)) }
     }
     /// Expanded (1) or collapsed (0); a tree item with no children is a leaf (3).
+    #[cold]
     unsafe extern "system" fn unfolded(this: *mut Face, out: *mut i32) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|node| node.unfolded().map_or(3, |open| open as i32))) }
+        // SAFETY: as for `answer_i32`.
+        unsafe { answer_i32(this, out, |node| node.unfolded().map_or(3, |open| open as i32)) }
     }
     /// A tree's selected items, among those told.
+    #[cold]
     unsafe extern "system" fn selected_items(this: *mut Face, out: *mut *mut c_void) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.tree_selection()) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out, Provider::tree_selection) }
     }
     /// Whether a tree allows multiple selection; a table does.
+    #[cold]
     unsafe extern "system" fn many(this: *mut Face, out: *mut i32) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|node| (node.on == Some(true) || node.role == Role::Table) as i32)) }
+        // SAFETY: as for `answer_i32`.
+        unsafe { answer_i32(this, out, |node| (node.on == Some(true) || node.role == Role::Table) as i32) }
     }
-    /// Whether selection is required: never.
-    unsafe extern "system" fn required(this: *mut Face, out: *mut i32) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|_| 0)) }
+    /// Zero: selection required (never), row or column major (row = 0).
+    #[cold]
+    unsafe extern "system" fn zero(this: *mut Face, out: *mut i32) -> i32 {
+        // SAFETY: as for `answer_i32`.
+        unsafe { answer_i32(this, out, |_| 0) }
     }
 
     /// `SetValue`: the given text replaces the box's. (Not for a box that only shows a choice
     /// from a list.)
+    #[cold]
     unsafe extern "system" fn type_in(this: *mut Face, text: *const u16) -> i32 {
-        // SAFETY: as for `answer`; the text is NUL-terminated and read up to there.
+        // SAFETY: `this` is held; `text` is NUL-terminated UTF-16.
         unsafe {
-            let len = (0..).take_while(|at| !text.is_null() && *text.add(*at) != 0).count();
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(if len == 0 { std::ptr::dangling() } else { text }, len));
-            answer(this, &mut (), |provider| if provider.thing(|node| node.role)? == Role::ComboBox { Err(NOT_DONE) } else { provider.ask(Ask::Type(provider.id, text)) })
+            let (text, provider) = (utf16_to_string(text), enter_provider(this));
+            let res = match provider.borrow_node().map(|n| n.role) {
+                Ok(Role::ComboBox) => Err(NOT_DONE),
+                Ok(_) => provider.ask(Ask::Type(provider.id, text)),
+                Err(code) => Err(code),
+            };
+            finish_do(this, res)
         }
     }
+    #[cold]
     unsafe extern "system" fn typed(this: *mut Face, out: *mut Text) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(provider.tree.automation.text(&provider.thing(|node| node.value.clone())?))) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out.cast(), |provider| Ok(provider.tree.automation.text(&provider.borrow_node()?.value).cast())) }
     }
     /// Read-only: what is disabled, and progress bars.
+    #[cold]
     unsafe extern "system" fn read_only(this: *mut Face, out: *mut i32) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|node| (!node.enabled || matches!(node.role, Role::Progress | Role::ComboBox)) as i32)) }
+        // SAFETY: as for `answer_i32`.
+        unsafe { answer_i32(this, out, |node| (!node.enabled || matches!(node.role, Role::Progress | Role::ComboBox)) as i32) }
     }
 
+    #[cold]
     unsafe extern "system" fn slide(this: *mut Face, to: f64) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, &mut (), |provider| provider.slide_to(to)) }
+        // SAFETY: `this` is held.
+        unsafe { finish_do(this, enter_provider(this).slide_to(to)) }
     }
     /// The value (`WHICH` 0), minimum (1) or maximum (2).
+    #[cold]
     unsafe extern "system" fn amount<const WHICH: usize>(this: *mut Face, out: *mut f64) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|node| node.value_range.unwrap_or_default()[WHICH] as f64)) }
+        // SAFETY: as for `answer_f64`.
+        unsafe { answer_f64(this, out, |node| node.value_range.unwrap_or_default()[WHICH] as f64) }
     }
     /// The small change, as the part says (0 for what does not step).
+    #[cold]
     unsafe extern "system" fn step(this: *mut Face, out: *mut f64) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|node| node.step as f64)) }
+        // SAFETY: as for `answer_f64`.
+        unsafe { answer_f64(this, out, |node| node.step as f64) }
     }
 
     /// A table's cell at a row and column, from 0. Nothing for a row out of view (a long table
     /// tells only visible rows); an error for a row or column the table lacks.
+    #[cold]
     unsafe extern "system" fn item(this: *mut Face, row: i32, column: i32, out: *mut *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.cell(row, column)) }
+        // SAFETY: `this` is held; `out` has room for `*mut Face`.
+        unsafe { finish_out(this, out, enter_provider(this).cell(row, column), std::ptr::null_mut()) }
     }
     /// A table's row count (`WHICH` 0) and visible column count (1); a cell's row (0) and
     /// column (1), from 0.
+    #[cold]
     unsafe extern "system" fn grid_number<const WHICH: usize>(this: *mut Face, out: *mut i32) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|node| node.grid.unwrap_or_default()[WHICH] as i32)) }
+        // SAFETY: as for `answer_i32`.
+        unsafe { answer_i32(this, out, |node| node.grid.unwrap_or_default()[WHICH] as i32) }
     }
     /// Row or column span: 1.
+    #[cold]
     unsafe extern "system" fn one(this: *mut Face, out: *mut i32) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|_| 1)) }
+        // SAFETY: as for `answer_i32`.
+        unsafe { answer_i32(this, out, |_| 1) }
     }
     /// A cell's table.
+    #[cold]
     unsafe extern "system" fn grid_of(this: *mut Face, out: *mut *mut Face) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(provider.in_table(|_, table| Some(table))?.map_or(std::ptr::null_mut(), |id| Provider::of(&provider.tree, id, THING)))) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out.cast(), |provider| Ok(Provider::of(&provider.tree, provider.table_id()?, THING).cast())) }
     }
     /// The column headings: a table's, in order; a cell's own.
+    #[cold]
     unsafe extern "system" fn headings(this: *mut Face, out: *mut *mut c_void) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.headings_over()) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out, Provider::headings_over) }
     }
     /// Row headings: none.
+    #[cold]
     unsafe extern "system" fn no_headings(this: *mut Face, out: *mut *mut c_void) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|_| ()).map(|_| provider.providers(&[]))) }
-    }
-    /// Row or column major: row (0).
-    unsafe extern "system" fn by_rows(this: *mut Face, out: *mut i32) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| provider.thing(|_| 0)) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out, |provider| provider.borrow_node().map(|_| provider.providers(&[]))) }
     }
 
     /// A text box's selection: one range, empty at the caret where nothing is selected.
+    #[cold]
     unsafe extern "system" fn selection(this: *mut Face, out: *mut *mut c_void) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(provider.stretches(provider.selected()?))) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out, |provider| Ok(provider.stretches(provider.selected()?))) }
     }
     /// The visible range: from the first character that shows to the last.
+    #[cold]
     unsafe extern "system" fn in_view(this: *mut Face, out: *mut *mut c_void) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(provider.stretches(provider.thing(AccessNode::shown_letters)?))) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out, |provider| Ok(provider.stretches(provider.borrow_node()?.shown_letters()))) }
     }
     /// `RangeFromChild`: a text box has no children.
-    unsafe extern "system" fn of_child(this: *mut Face, _child: *mut Face, out: *mut *mut Stretch) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |_| Err(NO_SUCH)) }
+    #[cold]
+    unsafe extern "system" fn of_child(_this: *mut Face, _child: *mut Face, out: *mut *mut Stretch) -> i32 {
+        // SAFETY: Windows provides room for the answer.
+        unsafe { out.write(std::ptr::null_mut()) };
+        NO_SUCH
     }
     /// `RangeFromPoint`: empty, before the character at a screen point (the nearest on its
     /// line); the caret where letters are not known.
+    #[cold]
     unsafe extern "system" fn at_spot(this: *mut Face, spot: Spot, out: *mut *mut Stretch) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(Stretch::made(&provider.tree, provider.id, [provider.letter_at(spot)?; 2]))) }
+        // SAFETY: `this` is held; `out` has room for `*mut Stretch`.
+        unsafe {
+            let provider = enter_provider(this);
+            finish_out(this, out, provider.letter_at(spot).map(|at| Stretch::made(&provider.tree, provider.id, [at; 2])), std::ptr::null_mut())
+        }
     }
+    #[cold]
     unsafe extern "system" fn all_text(this: *mut Face, out: *mut *mut Stretch) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |provider| Ok(Stretch::made(&provider.tree, provider.id, [0, provider.length()?]))) }
+        // SAFETY: as for `answer_ptr`.
+        unsafe { answer_ptr(this, out.cast(), |provider| Ok(Stretch::made(&provider.tree, provider.id, [0, provider.borrow_node()?.char_count()]).cast())) }
     }
     /// Supported text selection: single (1).
-    unsafe extern "system" fn selects(this: *mut Face, out: *mut i32) -> i32 {
-        // SAFETY: as for `answer`.
-        unsafe { answer(this, out, |_| Ok(1)) }
+    #[cold]
+    unsafe extern "system" fn selects(_this: *mut Face, out: *mut i32) -> i32 {
+        // SAFETY: Windows provides room for the answer.
+        unsafe { out.write(1) };
+        0
     }
 }
 
@@ -1730,24 +2049,60 @@ static AS_STRETCH: StretchTable = StretchTable {
     inside: Stretch::inside,
 };
 
-/// What every range function does: as `answer` for a provider.
+/// Lowercases one character when `any_case` is true.
+fn fold_char(c: char, any_case: bool) -> char {
+    if any_case { c.to_lowercase().next().unwrap_or(c) } else { c }
+}
+
+/// Whether `letters[at..]` starts with `sought` (already lowercased when `any_case`).
+fn matches_at(letters: &[char], at: usize, sought: &[char], any_case: bool) -> bool {
+    for (i, &want) in sought.iter().enumerate() {
+        if fold_char(letters[at + i], any_case) != want {
+            return false;
+        }
+    }
+    true
+}
+
+/// Writes four `f32` values as `f64` entries into a `SAFEARRAY`, advancing `at`.
 ///
 /// # Safety
-/// `this` is a held range, and `out` has room for an answer.
-unsafe fn about<T>(this: *mut Stretch, out: *mut T, ask: impl FnOnce(&Stretch) -> Result<T, i32>) -> i32 {
-    // SAFETY: as the caller promises. (All zeros is valid for every answer type.) The range is
-    // referenced while it answers, as a provider is (see `answer`), and released when nothing
-    // of it is borrowed.
+/// `row` is a valid `VT_R8` `SAFEARRAY` with space for four elements starting at `*at`.
+unsafe fn put_f64_rect(automation: &Automation, row: *mut c_void, at: &mut i32, vals: [f32; 4]) {
+    for val in vals {
+        let num = f64::from(val);
+        // SAFETY: caller guarantees `row` has room at `*at`.
+        unsafe { (automation.put)(row, at, (&raw const num).cast()) };
+        *at += 1;
+    }
+}
+
+/// Adds a temporary reference to a `Stretch` and returns it.
+///
+/// # Safety
+/// `this` is a held `Stretch`.
+#[cold]
+#[inline(never)]
+unsafe fn enter_stretch<'a>(this: *mut Stretch) -> &'a Stretch {
+    // SAFETY: caller holds `this`.
     unsafe {
         Stretch::hold(this);
-        let (answer, code) = match ask(&*this) {
-            Ok(answer) => (answer, 0),
-            Err(code) => (std::mem::zeroed(), code),
-        };
-        out.write(answer);
-        Stretch::release(this);
-        code
+        &*this
     }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn about_ptr(this: *mut Stretch, out: *mut *mut c_void, get: fn(&Stretch) -> Result<*mut c_void, i32>) -> i32 {
+    // SAFETY: `this` is held; `out` has room for a pointer.
+    unsafe { finish_stretch_out(this, out, get(enter_stretch(this)), std::ptr::null_mut()) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn about_do(this: *mut Stretch, act: fn(&Stretch) -> Result<(), i32>) -> i32 {
+    // SAFETY: `this` is held.
+    unsafe { finish_stretch_do(this, act(enter_stretch(this))) }
 }
 
 impl Stretch {
@@ -1757,6 +2112,8 @@ impl Stretch {
     ///
     /// # Safety
     /// `other` is a held COM object, or null.
+    #[cold]
+    #[inline(never)]
     unsafe fn ours<'a>(other: *mut Stretch) -> Option<&'a Stretch> {
         // SAFETY: as the caller promises, every COM object starts with that word.
         let ours = !other.is_null() && unsafe { other.cast::<*const StretchTable>().read() } == &raw const AS_STRETCH;
@@ -1764,18 +2121,27 @@ impl Stretch {
         ours.then(|| unsafe { &*other })
     }
     /// A range of box `id`'s text, referenced once.
+    #[cold]
+    #[inline(never)]
     fn made(tree: &Rc<WindowTree>, id: Id, ends: [u32; 2]) -> *mut Stretch {
         Box::into_raw(Box::new(Stretch { table: &raw const AS_STRETCH, held: Cell::new(1), tree: tree.clone(), id, ends: Cell::new(ends) }))
     }
-    /// Reads something of its box. (An error once the box or window is gone.)
-    fn of_box<T>(&self, read: impl FnOnce(&AccessNode) -> T) -> Result<T, i32> {
+    /// Borrows its box's `AccessNode`. (An error once the box or window is gone.)
+    #[cold]
+    #[inline(never)]
+    fn borrow_node(&self) -> Result<std::cell::Ref<'_, AccessNode>, i32> {
+        if self.tree.hwnd.get() == 0 {
+            return Err(GONE);
+        }
         let nodes = self.tree.nodes.borrow();
-        let found = nodes.iter().find(|node| node.id == self.id && node.reads_text());
-        found.filter(|_| self.tree.hwnd.get() != 0).map(read).ok_or(GONE)
+        let at = nodes.iter().position(|node| node.id == self.id && node.reads_text()).ok_or(GONE)?;
+        Ok(std::cell::Ref::map(nodes, |list| &list[at]))
     }
     /// Its box's text now, in characters; and its two ends inside that.
+    #[cold]
+    #[inline(never)]
     fn letters(&self) -> Result<(Vec<char>, [usize; 2]), i32> {
-        let letters: Vec<char> = self.of_box(|node| node.text().chars().collect())?;
+        let letters: Vec<char> = self.borrow_node()?.text().chars().collect();
         let ends = self.ends.get().map(|end| (end as usize).min(letters.len()));
         Ok((letters, ends))
     }
@@ -1783,10 +2149,20 @@ impl Stretch {
         self.ends.set(ends.map(|end| end as u32));
     }
 
+    /// Its box's text, clamped ends, and marks together (shared by unit-movement methods).
+    #[cold]
+    #[inline(never)]
+    fn letters_and_marks(&self) -> Result<(Vec<char>, [usize; 2], Marks), i32> {
+        let node = self.borrow_node()?;
+        let letters: Vec<char> = node.text().chars().collect();
+        let ends = self.ends.get().map(|end| (end as usize).min(letters.len()));
+        let marks = Marks { wrong: node.misspelled.clone(), lines: node.line_starts() };
+        Ok((letters, ends, marks))
+    }
+
     /// `ExpandToEnclosingUnit`.
     fn widened(&self, unit: i32) -> Result<(), i32> {
-        let (letters, [from, _]) = self.letters()?;
-        let marks = self.marks()?;
+        let (letters, [from, _], marks) = self.letters_and_marks()?;
         let from = start_before(&letters, unit, from, &marks);
         self.put([from, start_after(&letters, unit, from, &marks).max(from)]);
         Ok(())
@@ -1794,8 +2170,7 @@ impl Stretch {
     /// Moves by `count` units: an empty range as it is, any other as the one unit starting
     /// where it lands. Returns how many it moved.
     fn went(&self, unit: i32, count: i32) -> Result<i32, i32> {
-        let (letters, [from, to]) = self.letters()?;
-        let marks = self.marks()?;
+        let (letters, [from, to], marks) = self.letters_and_marks()?;
         let (mut at, mut went) = gone_by(&letters, unit, from, count, &marks);
         // (A non-empty range stops at the last unit: the text's end is a caret position, not a
         // unit.)
@@ -1809,8 +2184,7 @@ impl Stretch {
     }
     /// Moves one end by `count` units; an end passing the other takes it along.
     fn end_went(&self, end: i32, unit: i32, count: i32) -> Result<i32, i32> {
-        let (letters, mut ends) = self.letters()?;
-        let marks = self.marks()?;
+        let (letters, mut ends, marks) = self.letters_and_marks()?;
         let (at, went) = gone_by(&letters, unit, ends[(end != 0) as usize], count, &marks);
         ends[(end != 0) as usize] = at;
         self.put(if ends[0] > ends[1] { [at, at] } else { ends });
@@ -1825,39 +2199,47 @@ impl Stretch {
     /// Its text, or up to `most` characters (negative: all).
     fn read(&self, most: i32) -> Result<Text, i32> {
         let (letters, [from, to]) = self.letters()?;
-        let text: String = letters[from..to].iter().take(if most < 0 { usize::MAX } else { most as usize }).collect();
+        let take = if most < 0 { to - from } else { (most as usize).min(to - from) };
+        let mut text = String::new();
+        for &c in &letters[from..from + take] {
+            text.push(c);
+        }
         Ok(self.tree.automation.text(&text))
     }
     /// The first occurrence of a text in it (the last, backward), as a range of its own; none
     /// where absent.
     fn found(&self, sought: &str, backward: bool, any_case: bool) -> Result<*mut Stretch, i32> {
         let (letters, [from, to]) = self.letters()?;
-        let small = |letter: &char| if any_case { letter.to_lowercase().next().unwrap_or(*letter) } else { *letter };
-        let sought: Vec<char> = sought.chars().map(|letter| small(&letter)).collect();
-        let fits = |at: &usize| letters[*at..].iter().map(small).take(sought.len()).eq(sought.iter().copied());
-        let mut places = (from..(to + 1).saturating_sub(sought.len())).filter(fits);
-        let at = if backward { places.next_back() } else { places.next() };
-        let stretch = |at: usize| Stretch::made(&self.tree, self.id, [at as u32, (at + sought.len()) as u32]);
-        Ok(at.filter(|_| !sought.is_empty()).map_or(std::ptr::null_mut(), stretch))
+        let mut needle = Vec::new();
+        for c in sought.chars() {
+            needle.push(fold_char(c, any_case));
+        }
+        if needle.is_empty() || to < from + needle.len() {
+            return Ok(std::ptr::null_mut());
+        }
+        let last = to - needle.len();
+        let mut hit = None;
+        for step in 0..=last - from {
+            let at = if backward { last - step } else { from + step };
+            if matches_at(&letters, at, &needle, any_case) {
+                hit = Some(at);
+                break;
+            }
+        }
+        Ok(hit.map_or(std::ptr::null_mut(), |at| Stretch::made(&self.tree, self.id, [at as u32, (at + needle.len()) as u32])))
     }
     /// A text attribute: read-only, and annotation types (see `marked`); anything else is
     /// unsupported.
     fn looks(&self, look: i32) -> Result<Variant, i32> {
-        let (automation, usable) = (self.tree.automation, self.of_box(|node| node.enabled)?);
+        let automation = self.tree.automation;
+        let node = self.borrow_node()?;
         if look == READ_ONLY {
-            return Ok(automation.variant(&Value::Truth(!usable)));
+            return Ok(automation.variant(&Value::Truth(!node.enabled)));
         }
-        let marks = if look == MARKS { Some(marked(&self.marks()?.wrong, self.ends.get())) } else { None };
+        let marks = (look == MARKS).then(|| marked(&node.misspelled, self.ends.get()));
+        drop(node);
         if let Some(Some(marks)) = marks {
-            // SAFETY: Windows makes an array of so many `VT_I4` (3) and copies one in at a time
-            // from where pointed; it goes in a `VT_ARRAY | VT_I4` (0x2003) value for the
-            // receiver.
-            let row = unsafe {
-                let row = (automation.numbers)(3, 0, marks.len() as u32);
-                (0..marks.len() as i32).for_each(|at| _ = (automation.put)(row, &at, (&raw const marks[at as usize]).cast()));
-                row
-            };
-            return Ok(Variant { kind: 0x2003, unused: [0; 3], held: Held { object: row } });
+            return Ok(Variant { kind: 0x2003, unused: [0; 3], held: Held { object: automation.i32_array(marks) } });
         }
         let mut answer = std::ptr::null_mut();
         // SAFETY: Windows hands out its mixed value (part annotated, part not) or its
@@ -1865,48 +2247,62 @@ impl Stretch {
         unsafe { if marks.is_some() { (automation.mixed)(&mut answer) } else { (automation.unknown)(&mut answer) } };
         Ok(Variant { kind: if answer.is_null() { 0 } else { 13 }, unused: [0; 3], held: Held { object: answer } })
     }
-    /// Its box's misspelled words ([`AccessNode::misspelled`]) and lines.
-    fn marks(&self) -> Result<Marks, i32> {
-        self.of_box(|node| Marks { wrong: node.misspelled.clone(), lines: node.line_starts() })
-    }
     /// Its bounding rectangles as a `SAFEARRAY` (left, top, width, height, each in a row): one
     /// per line it shows on, as drawn; an empty range's, the cursor's place there.
     fn on_screen(&self) -> Result<*mut c_void, i32> {
-        let lines = self.of_box(|node| node.range_rects(self.ends.get()))?;
+        let lines = self.borrow_node()?.range_rects(self.ends.get());
         let (scale, corner, automation) = (self.tree.scale.get(), self.tree.corner(), self.tree.automation);
-        let numbers: Vec<f64> = lines.iter().flat_map(|line| [corner.x as f32 + line.x * scale, corner.y as f32 + line.y * scale, line.w * scale, line.h * scale]).map(f64::from).collect();
         // SAFETY: Windows makes an array of `VT_R8` (5) and copies one in at a time from where
         // pointed.
         unsafe {
-            let row = (automation.numbers)(5, 0, numbers.len() as u32);
-            (0..numbers.len() as i32).for_each(|at| _ = (automation.put)(row, &at, (&raw const numbers[at as usize]).cast()));
+            let row = (automation.numbers)(5, 0, (lines.len() * 4) as u32);
+            let mut at = 0i32;
+            for line in &lines {
+                put_f64_rect(automation, row, &mut at, [corner.x as f32 + line.x * scale, corner.y as f32 + line.y * scale, line.w * scale, line.h * scale]);
+            }
             Ok(row)
         }
     }
     /// `FindAttribute` for misspelled words (annotation types holding a spelling error): the
     /// first wholly in the range, or the last, backward. Nothing for other attributes.
     fn found_wrong(&self, look: i32, value: &Variant, backward: bool) -> Result<*mut Stretch, i32> {
-        let [from, to] = self.ends.get();
-        let mut words = self.marks()?.wrong.into_iter().filter(|[start, end]| from <= *start && *end <= to && look == MARKS && asks_wrong(value));
-        let word = if backward { words.next_back() } else { words.next() };
-        Ok(word.map_or(std::ptr::null_mut(), |word| Stretch::made(&self.tree, self.id, word)))
+        let node = self.borrow_node()?;
+        if look != MARKS || !asks_wrong(value) {
+            return Ok(std::ptr::null_mut());
+        }
+        let ([from, to], wrong) = (self.ends.get(), &node.misspelled);
+        let mut found = None;
+        for step in 0..wrong.len() {
+            let word = wrong[if backward { wrong.len() - 1 - step } else { step }];
+            if from <= word[0] && word[1] <= to {
+                found = Some(word);
+                break;
+            }
+        }
+        drop(node);
+        Ok(found.map_or(std::ptr::null_mut(), |word| Stretch::made(&self.tree, self.id, word)))
     }
     /// Has its box select it: the window is asked. (Not a disabled box, nor a password box.)
     fn selects(&self) -> Result<(), i32> {
-        if !self.of_box(|node| node.enabled && node.role == Role::TextBox)? {
+        let node = self.borrow_node()?;
+        let ok = node.enabled && node.role == Role::TextBox;
+        drop(node);
+        if !ok {
             return Err(NOT_NOW);
         }
         self.tree.ask(Ask::Select(self.id, self.ends.get()))
     }
 
     /// `QueryInterface`: a range, and `IUnknown`.
+    #[cold]
     unsafe extern "system" fn query(this: *mut Stretch, name: *const [u32; 4], out: *mut *mut Stretch) -> i32 {
-        // SAFETY: Windows passes the IID; the rest is as for `about`.
+        // SAFETY: Windows passes the IID and room for the answer; `this` is held.
         unsafe {
-            let known = [A_STRETCH, NAMES[FACES]].contains(&name.read_unaligned());
-            about(this, out, |stretch| if known { Ok((stretch.held.set(stretch.held.get() + 1), this).1) } else { Err(NO_INTERFACE) })
+            let ptr = [A_STRETCH, NAMES[FACES]].contains(&name.read_unaligned()).then(|| (Stretch::hold(this), this).1);
+            write_out(out, ptr.ok_or(NO_INTERFACE), std::ptr::null_mut())
         }
     }
+    #[cold]
     unsafe extern "system" fn hold(this: *mut Stretch) -> u32 {
         // SAFETY: the caller holds the range.
         let held = unsafe { &(*this).held };
@@ -1914,6 +2310,8 @@ impl Stretch {
         held.get()
     }
     /// `Release`; frees the range on the last.
+    #[cold]
+    #[inline(never)]
     unsafe extern "system" fn release(this: *mut Stretch) -> u32 {
         // SAFETY: the caller holds the range, so it is alive; it was made by `Box::into_raw` in
         // `made`, and nobody knows it after the last release.
@@ -1926,120 +2324,197 @@ impl Stretch {
             left
         }
     }
+    #[cold]
     unsafe extern "system" fn copy(this: *mut Stretch, out: *mut *mut Stretch) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, out, |stretch| Ok(Stretch::made(&stretch.tree, stretch.id, stretch.ends.get()))) }
+        // SAFETY: as for `about_ptr`.
+        unsafe { about_ptr(this, out.cast(), |stretch| Ok(Stretch::made(&stretch.tree, stretch.id, stretch.ends.get()).cast())) }
     }
     /// Whether another range covers the same characters of the same box.
+    #[cold]
     unsafe extern "system" fn same(this: *mut Stretch, other: *mut Stretch, out: *mut i32) -> i32 {
-        // SAFETY: as for `about`; the other is a held COM object, or null.
-        unsafe {
-            let other = Stretch::ours(other).map(|other| (other.id, other.ends.get()));
-            about(this, out, |stretch| other.map(|other| (other == (stretch.id, stretch.ends.get())) as i32).ok_or(NO_SUCH))
-        }
+        // SAFETY: `this` is held; `other` is a COM object or null.
+        unsafe { write_out(out, Stretch::ours(other).map(|o| ((o.id, o.ends.get()) == ((*this).id, (*this).ends.get())) as i32).ok_or(NO_SUCH), 0) }
     }
     /// How far an endpoint of this one (0: start, 1: end) lies after another's.
+    #[cold]
     unsafe extern "system" fn compare_ends(this: *mut Stretch, end: i32, other: *mut Stretch, other_end: i32, out: *mut i32) -> i32 {
         // SAFETY: as for `same`.
-        unsafe {
-            let there = Stretch::ours(other).map(|other| other.ends.get()[(other_end != 0) as usize] as i32);
-            about(this, out, |stretch| there.map(|there| stretch.ends.get()[(end != 0) as usize] as i32 - there).ok_or(NO_SUCH))
-        }
+        unsafe { write_out(out, Stretch::ours(other).map(|o| (*this).ends.get()[(end != 0) as usize] as i32 - o.ends.get()[(other_end != 0) as usize] as i32).ok_or(NO_SUCH), 0) }
     }
+    #[cold]
     unsafe extern "system" fn widen(this: *mut Stretch, unit: i32) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, &mut (), |stretch| stretch.widened(unit)) }
+        // SAFETY: `this` is held.
+        unsafe { finish_stretch_do(this, enter_stretch(this).widened(unit)) }
     }
     /// `FindAttribute`: misspelled words (see `found_wrong`).
+    #[cold]
     unsafe extern "system" fn find_look(this: *mut Stretch, look: i32, value: Variant, backward: i32, out: *mut *mut Stretch) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, out, |stretch| stretch.found_wrong(look, &value, backward != 0)) }
+        // SAFETY: `this` is held; `out` has room for `*mut Stretch`.
+        unsafe { finish_stretch_out(this, out, enter_stretch(this).found_wrong(look, &value, backward != 0), std::ptr::null_mut()) }
     }
+    #[cold]
     unsafe extern "system" fn find_text(this: *mut Stretch, text: *const u16, backward: i32, any_case: i32, out: *mut *mut Stretch) -> i32 {
-        // SAFETY: as for `about`; the text is NUL-terminated and read up to there.
+        // SAFETY: `this` is held; `text` is NUL-terminated UTF-16; `out` has room.
         unsafe {
-            let len = (0..).take_while(|at| !text.is_null() && *text.add(*at) != 0).count();
-            let sought = String::from_utf16_lossy(std::slice::from_raw_parts(if len == 0 { std::ptr::dangling() } else { text }, len));
-            about(this, out, |stretch| stretch.found(&sought, backward != 0, any_case != 0))
+            let sought = utf16_to_string(text);
+            finish_stretch_out(this, out, enter_stretch(this).found(&sought, backward != 0, any_case != 0), std::ptr::null_mut())
         }
     }
+    #[cold]
     unsafe extern "system" fn look(this: *mut Stretch, look: i32, out: *mut Variant) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, out, |stretch| stretch.looks(look)) }
+        // SAFETY: `this` is held; `out` has room for `Variant`.
+        unsafe { finish_stretch_out(this, out, enter_stretch(this).looks(look), std::mem::zeroed()) }
     }
+    #[cold]
     unsafe extern "system" fn lies(this: *mut Stretch, out: *mut *mut c_void) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, out, |stretch| stretch.on_screen()) }
+        // SAFETY: as for `about_ptr`.
+        unsafe { about_ptr(this, out, Stretch::on_screen) }
     }
     /// `GetEnclosingElement`: its box.
+    #[cold]
     unsafe extern "system" fn within(this: *mut Stretch, out: *mut *mut Face) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, out, |stretch| stretch.of_box(|_| ()).map(|_| Provider::of(&stretch.tree, stretch.id, THING))) }
+        // SAFETY: as for `about_ptr`.
+        unsafe { about_ptr(this, out.cast(), |stretch| stretch.borrow_node().map(|_| Provider::of(&stretch.tree, stretch.id, THING).cast())) }
     }
+    #[cold]
     unsafe extern "system" fn text(this: *mut Stretch, most: i32, out: *mut Text) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, out, |stretch| stretch.read(most)) }
+        // SAFETY: `this` is held; `out` has room for `Text`.
+        unsafe { finish_stretch_out(this, out, enter_stretch(this).read(most), std::ptr::null_mut()) }
     }
+    #[cold]
     unsafe extern "system" fn go(this: *mut Stretch, unit: i32, count: i32, out: *mut i32) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, out, |stretch| stretch.went(unit, count)) }
+        // SAFETY: `this` is held; `out` has room for `i32`.
+        unsafe { finish_stretch_out(this, out, enter_stretch(this).went(unit, count), 0) }
     }
+    #[cold]
     unsafe extern "system" fn move_end(this: *mut Stretch, end: i32, unit: i32, count: i32, out: *mut i32) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, out, |stretch| stretch.end_went(end, unit, count)) }
+        // SAFETY: `this` is held; `out` has room for `i32`.
+        unsafe { finish_stretch_out(this, out, enter_stretch(this).end_went(end, unit, count), 0) }
     }
+    #[cold]
     unsafe extern "system" fn move_end_to(this: *mut Stretch, end: i32, other: *mut Stretch, other_end: i32) -> i32 {
         // SAFETY: as for `same`.
         unsafe {
-            let there = Stretch::ours(other).map(|other| other.ends.get()[(other_end != 0) as usize]);
-            about(this, &mut (), |stretch| there.map(|there| stretch.end_put(end, there)).ok_or(NO_SUCH))
+            let Some(other) = Stretch::ours(other) else { return NO_SUCH };
+            (*this).end_put(end, other.ends.get()[(other_end != 0) as usize]);
+            0
         }
     }
+    #[cold]
     unsafe extern "system" fn select(this: *mut Stretch) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, &mut (), |stretch| stretch.selects()) }
+        // SAFETY: as for `about_do`.
+        unsafe { about_do(this, Stretch::selects) }
     }
     /// `AddToSelection`, `RemoveFromSelection`: a box has one selection.
-    unsafe extern "system" fn not_done(this: *mut Stretch) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, &mut (), |_| Err(NOT_DONE)) }
+    #[cold]
+    unsafe extern "system" fn not_done(_this: *mut Stretch) -> i32 {
+        NOT_DONE
     }
     /// `ScrollIntoView`: the box keeps its caret in view itself.
+    #[cold]
     unsafe extern "system" fn show(this: *mut Stretch, _at_top: i32) -> i32 {
-        // SAFETY: as for `about`.
-        unsafe { about(this, &mut (), |stretch| stretch.of_box(|_| ())) }
+        // SAFETY: as for `about_do`.
+        unsafe { about_do(this, |stretch| stretch.borrow_node().map(|_| ())) }
     }
     /// `GetChildren`: none (an empty array).
+    #[cold]
     unsafe extern "system" fn inside(this: *mut Stretch, out: *mut *mut c_void) -> i32 {
-        // SAFETY: as for `about`; Windows makes an empty array.
-        unsafe { about(this, out, |stretch| stretch.of_box(|_| (stretch.tree.automation.numbers)(13, 0, 0))) }
+        // SAFETY: as for `about_ptr`; Windows makes an empty array.
+        unsafe { about_ptr(this, out, |stretch| stretch.borrow_node().map(|_| (stretch.tree.automation.numbers)(13, 0, 0))) }
     }
 }
 
-/// What every provider function does: the provider is found by the face called and gives its
-/// answer, written where Windows wants it. No answer is all zeros ("none" for every answer
-/// type), and the return says why.
+/// Adds a temporary reference to a provider and returns it.
 ///
 /// # Safety
-/// `this` is a face of a held provider, and `out` has room for an answer: so whenever Windows
-/// calls a provider function.
-unsafe fn answer<T>(this: *mut Face, out: *mut T, ask: impl FnOnce(&Provider) -> Result<T, i32>) -> i32 {
-    // SAFETY: as the caller promises. (All zeros is valid for every answer type here: a number,
-    // a pointer, a rectangle, a `VT_EMPTY` `Variant`.) And the provider is referenced while it
-    // answers: what it asks of its window may close the window (a button closing a second
-    // window), which releases all its providers. So the provider, and what was told of its
-    // window, stay until the answer is written; then the reference ends, when nothing of the
-    // provider is borrowed.
+/// `this` is a face of a held provider.
+#[cold]
+#[inline(never)]
+unsafe fn enter_provider<'a>(this: *mut Face) -> &'a Provider {
+    // SAFETY: caller holds `this`.
     unsafe {
         Provider::hold(this);
-        let (answer, code) = match ask(Provider::called(this)) {
-            Ok(answer) => (answer, 0),
-            Err(code) => (std::mem::zeroed(), code),
-        };
-        out.write(answer);
-        Provider::release(this);
-        code
+        Provider::called(this)
     }
+}
+
+/// Writes `res` (or `fallback` on error) into `out` and returns the HRESULT.
+#[inline(always)]
+unsafe fn write_out<T>(out: *mut T, res: Result<T, i32>, fallback: T) -> i32 {
+    let (val, code) = match res {
+        Ok(v) => (v, 0),
+        Err(code) => (fallback, code),
+    };
+    // SAFETY: caller guarantees `out` has room for `T`.
+    unsafe { out.write(val) };
+    code
+}
+
+#[inline(always)]
+unsafe fn finish_out<T>(this: *mut Face, out: *mut T, res: Result<T, i32>, fallback: T) -> i32 {
+    // SAFETY: `out` has room for `T`; `this` was entered via `enter_provider`.
+    let code = unsafe { write_out(out, res, fallback) };
+    unsafe { Provider::release(this) };
+    code
+}
+
+#[inline(always)]
+unsafe fn finish_do(this: *mut Face, res: Result<(), i32>) -> i32 {
+    let code = res.err().unwrap_or(0);
+    // SAFETY: `this` was entered via `enter_provider`.
+    unsafe { Provider::release(this) };
+    code
+}
+
+#[inline(always)]
+unsafe fn finish_stretch_out<T>(this: *mut Stretch, out: *mut T, res: Result<T, i32>, fallback: T) -> i32 {
+    // SAFETY: `out` has room for `T`; `this` was entered via `enter_stretch`.
+    let code = unsafe { write_out(out, res, fallback) };
+    unsafe { Stretch::release(this) };
+    code
+}
+
+#[inline(always)]
+unsafe fn finish_stretch_do(this: *mut Stretch, res: Result<(), i32>) -> i32 {
+    let code = res.err().unwrap_or(0);
+    // SAFETY: `this` was entered via `enter_stretch`.
+    unsafe { Stretch::release(this) };
+    code
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn answer_i32(this: *mut Face, out: *mut i32, read: fn(&AccessNode) -> i32) -> i32 {
+    // SAFETY: `this` is held; `out` has room for `i32`.
+    unsafe { finish_out(this, out, enter_provider(this).borrow_node().map(|n| read(&n)), 0) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn answer_f64(this: *mut Face, out: *mut f64, read: fn(&AccessNode) -> f64) -> i32 {
+    // SAFETY: `this` is held; `out` has room for `f64`.
+    unsafe { finish_out(this, out, enter_provider(this).borrow_node().map(|n| read(&n)), 0.0) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn answer_do(this: *mut Face, act: fn(&Provider) -> Result<(), i32>) -> i32 {
+    // SAFETY: `this` is held.
+    unsafe { finish_do(this, act(enter_provider(this))) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn answer_ptr(this: *mut Face, out: *mut *mut c_void, get: fn(&Provider) -> Result<*mut c_void, i32>) -> i32 {
+    // SAFETY: `this` is held; `out` has room for a pointer.
+    unsafe { finish_out(this, out, get(enter_provider(this)), std::ptr::null_mut()) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn answer_by_ptr(this: *mut Face, arg: i32, out: *mut *mut c_void, get: fn(&Provider, i32) -> Result<*mut c_void, i32>) -> i32 {
+    // SAFETY: `this` is held; `out` has room for a pointer.
+    unsafe { finish_out(this, out, get(enter_provider(this), arg), std::ptr::null_mut()) }
 }
 
 #[cfg(test)]
@@ -2116,6 +2591,9 @@ pub(crate) mod tests {
     /// What Windows was told of a missing window (no window is 1), at two pixels per unit,
     /// focused.
     fn made_tree(things: Vec<AccessNode>) -> Rc<WindowTree> {
+        enable_inputs();
+        enable_choices();
+        enable_tables();
         let thread = unsafe { GetCurrentThreadId() };
         Rc::new(WindowTree {
             automation: automation().unwrap(),
@@ -2168,7 +2646,7 @@ pub(crate) mod tests {
             Held(Provider::of(tree, id, THING))
         }
         fn table<T>(&self) -> &'static T {
-            unsafe { &*(*self.0).table.cast() }
+            unsafe { &*(*self.0).table.get().cast() }
         }
         /// The provider itself, to see its reference count.
         fn provider(&self) -> &Provider {
@@ -2247,7 +2725,7 @@ pub(crate) mod tests {
         let tree = window_tree(hwnd).expect("a window that was asked what is in it");
         let id = tree.nodes.borrow().iter().find(|node| node.name == name).map(|node| node.id).expect("a thing of that name");
         let way = Held::of(&tree, id).way(pattern).expect("a thing that does this");
-        let text = text.map(|text| text.encode_utf16().chain([0]).collect::<Vec<u16>>());
+        let text = text.map(crate::windows::wide);
         unsafe {
             match (&text, amount) {
                 (Some(text), _) => (way.table::<TypedTable>().put)(way.0, text.as_ptr()),
@@ -2464,7 +2942,7 @@ pub(crate) mod tests {
         };
         assert_eq!((slide(5, 11.0), slide(5, -1.0), slide(5, 4.0), slide(5, 6.0), slide(11, 0.7)), (NO_SUCH, NO_SUCH, 0, NOT_NOW, NOT_DONE));
         let typed = Held::of(&tree, 6).way(TO_TYPE).unwrap();
-        let text: Vec<u16> = "Grace".encode_utf16().chain([0]).collect();
+        let text = crate::windows::wide("Grace");
         assert_eq!(unsafe { ((typed.table::<TypedTable>().put)(typed.0, text.as_ptr()), (typed.table::<TypedTable>().put)(typed.0, std::ptr::null())) }, (NOT_NOW, NOT_NOW));
     }
 
@@ -2554,7 +3032,7 @@ pub(crate) mod tests {
             (went, self.text().unwrap())
         }
         fn found(&self, text: &str, backward: bool, any_case: bool) -> Option<Kept> {
-            let (text, mut out) = (text.encode_utf16().chain([0]).collect::<Vec<u16>>(), std::ptr::null_mut());
+            let (text, mut out) = (crate::windows::wide(text), std::ptr::null_mut());
             assert_eq!(unsafe { (self.table().find_text)(self.0, text.as_ptr(), backward as i32, any_case as i32, &mut out) }, 0);
             (!out.is_null()).then(|| Kept(out))
         }
@@ -2780,6 +3258,77 @@ pub(crate) mod tests {
     /// program's client serves one such thread at a time (a second is refused with "failed").
     static WINDOWS_ASKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    type Handle = *mut c_void;
+
+    /// Windows' flat UI Automation client functions, holding `WINDOWS_ASKS` and COM STA for a test.
+    struct UiaClient {
+        _alone: std::sync::MutexGuard<'static, ()>,
+        core: HANDLE,
+        node_of: unsafe extern "system" fn(*mut Face, *mut Handle) -> i32,
+        pattern_of: unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32,
+        value_of: unsafe extern "system" fn(Handle, i32, *mut Variant) -> i32,
+        all_of: unsafe extern "system" fn(Handle, *mut Handle) -> i32,
+        text_of: unsafe extern "system" fn(Handle, i32, *mut Text) -> i32,
+        widen: unsafe extern "system" fn(Handle, i32) -> i32,
+        go: unsafe extern "system" fn(Handle, i32, i32, *mut i32) -> i32,
+        look: unsafe extern "system" fn(Handle, i32, *mut Variant) -> i32,
+        let_go: [unsafe extern "system" fn(Handle) -> i32; 3],
+    }
+
+    impl Drop for UiaClient {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    impl UiaClient {
+        fn open() -> Self {
+            let core = library("uiautomationcore.dll").unwrap();
+            let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
+            assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+            unsafe {
+                Self {
+                    _alone,
+                    core,
+                    node_of: found(core, c"UiaNodeFromProvider").unwrap(),
+                    pattern_of: found(core, c"UiaGetPatternProvider").unwrap(),
+                    value_of: found(core, c"UiaGetPropertyValue").unwrap(),
+                    all_of: found(core, c"TextPattern_get_DocumentRange").unwrap(),
+                    text_of: found(core, c"TextRange_GetText").unwrap(),
+                    widen: found(core, c"TextRange_ExpandToEnclosingUnit").unwrap(),
+                    go: found(core, c"TextRange_Move").unwrap(),
+                    look: found(core, c"TextRange_GetAttributeValue").unwrap(),
+                    let_go: [c"UiaTextRangeRelease", c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()),
+                }
+            }
+        }
+        unsafe fn sym<F: Copy>(&self, name: &CStr) -> F {
+            unsafe { found(self.core, name).unwrap() }
+        }
+        fn property(&self, node: Handle, property: i32) -> Value {
+            let mut value = std::mem::MaybeUninit::<Variant>::zeroed();
+            assert_eq!(unsafe { (self.value_of)(node, property, value.as_mut_ptr()) }, 0);
+            read(unsafe { value.assume_init() })
+        }
+        fn read_range(&self, stretch: Handle) -> String {
+            let mut text = std::ptr::null_mut();
+            assert_eq!(unsafe { (self.text_of)(stretch, -1, &mut text) }, 0);
+            read_text(text)
+        }
+        fn first_mark(&self, stretch: Handle) -> (u16, Option<i32>) {
+            let mut value = std::mem::MaybeUninit::<Variant>::zeroed();
+            assert_eq!(unsafe { (self.look)(stretch, MARKS, value.as_mut_ptr()) }, 0);
+            let (value, mut first) = (unsafe { value.assume_init() }, 0i32);
+            let row = unsafe { value.held.object };
+            let marked = value.kind == 0x2003 && unsafe { SafeArrayGetElement(row, &0, (&raw mut first).cast()) } == 0;
+            (value.kind == 0x2003).then(|| unsafe { SafeArrayDestroy(row) });
+            (value.kind, marked.then_some(first))
+        }
+        fn release_all(&self, handles: [Handle; 3]) {
+            unsafe { handles.into_iter().zip(self.let_go).for_each(|(held, let_go)| _ = let_go(held)) };
+        }
+    }
+
     /// The names of the providers in an array Windows got.
     fn names_in(row: *mut c_void) -> Vec<String> {
         let mut names = Vec::new();
@@ -2871,36 +3420,23 @@ pub(crate) mod tests {
         // Windows' own UI Automation client, by its flat functions: a cell through the table's
         // grid pattern, and the table's and cell's properties, which it gets from the patterns.
         // (No window, no other program.)
-        type Handle = *mut c_void;
-        let core = library("uiautomationcore.dll").unwrap();
-        let (node_of, pattern_of): (unsafe extern "system" fn(*mut Face, *mut Handle) -> i32, unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32) =
-            unsafe { (found(core, c"UiaNodeFromProvider").unwrap(), found(core, c"UiaGetPatternProvider").unwrap()) };
-        let item_of: unsafe extern "system" fn(Handle, i32, i32, *mut Handle) -> i32 = unsafe { found(core, c"GridPattern_GetItem").unwrap() };
-        let value_of: unsafe extern "system" fn(Handle, i32, *mut Variant) -> i32 = unsafe { found(core, c"UiaGetPropertyValue").unwrap() };
-        let let_go: [unsafe extern "system" fn(Handle) -> i32; 2] = unsafe { [c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
-        let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
-        assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+        let uia = UiaClient::open();
+        let item_of: unsafe extern "system" fn(Handle, i32, i32, *mut Handle) -> i32 = unsafe { uia.sym(c"GridPattern_GetItem") };
         let tree = made_tree(ledger());
         let (face, mut node, mut pattern, mut cell) = (Provider::of(&tree, 1, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-        let property = |node: Handle, property: i32| {
-            let mut value = std::mem::MaybeUninit::<Variant>::zeroed();
-            assert_eq!(unsafe { value_of(node, property, value.as_mut_ptr()) }, 0);
-            read(unsafe { value.assume_init() })
-        };
         unsafe {
-            assert_eq!((node_of(face, &mut node), pattern_of(node, 10006, &mut pattern), pattern.is_null()), (0, 0, false));
+            assert_eq!(((uia.node_of)(face, &mut node), (uia.pattern_of)(node, 10006, &mut pattern), pattern.is_null()), (0, 0, false));
             assert_eq!((item_of(pattern, 11, 1, &mut cell), cell.is_null()), (0, false));
         }
         // The table: row and column counts. The cell: name, control type, position.
-        assert_eq!([property(node, 30062), property(node, 30063), property(node, CONTROL_TYPE)], [Value::Number(40), Value::Number(2), Value::Number(50036)]);
-        assert_eq!(property(cell, NAME), Value::Text("Open".into()));
-        assert_eq!([property(cell, CONTROL_TYPE), property(cell, 30064), property(cell, 30065), property(cell, 30066)], [50029, 11, 1, 1].map(Value::Number));
+        assert_eq!([uia.property(node, 30062), uia.property(node, 30063), uia.property(node, CONTROL_TYPE)], [Value::Number(40), Value::Number(2), Value::Number(50036)]);
+        assert_eq!(uia.property(cell, NAME), Value::Text("Open".into()));
+        assert_eq!([uia.property(cell, CONTROL_TYPE), uia.property(cell, 30064), uia.property(cell, 30065), uia.property(cell, 30066)], [50029, 11, 1, 1].map(Value::Number));
         unsafe {
-            let_go[1](cell);
-            let_go[0](pattern);
-            let_go[1](node);
+            (uia.let_go[2])(cell);
+            (uia.let_go[1])(pattern);
+            (uia.let_go[2])(node);
             Provider::release(face);
-            CoUninitialize();
         }
     }
 
@@ -2908,40 +3444,25 @@ pub(crate) mod tests {
     fn windows_itself_reads_a_text_box_through_the_text_pattern() {
         // Windows' own UI Automation client, handed a text box's provider: the text pattern and
         // ranges, by the IIDs and vtable order it knows. (No window, no other program.)
-        type Handle = *mut c_void;
-        let core = library("uiautomationcore.dll").unwrap();
-        let (node_of, pattern_of): (unsafe extern "system" fn(*mut Face, *mut Handle) -> i32, unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32) =
-            unsafe { (found(core, c"UiaNodeFromProvider").unwrap(), found(core, c"UiaGetPatternProvider").unwrap()) };
-        let all_of: unsafe extern "system" fn(Handle, *mut Handle) -> i32 = unsafe { found(core, c"TextPattern_get_DocumentRange").unwrap() };
-        let text_of: unsafe extern "system" fn(Handle, i32, *mut Text) -> i32 = unsafe { found(core, c"TextRange_GetText").unwrap() };
-        let widen: unsafe extern "system" fn(Handle, i32) -> i32 = unsafe { found(core, c"TextRange_ExpandToEnclosingUnit").unwrap() };
-        let go: unsafe extern "system" fn(Handle, i32, i32, *mut i32) -> i32 = unsafe { found(core, c"TextRange_Move").unwrap() };
-        let move_end: unsafe extern "system" fn(Handle, i32, i32, i32, *mut i32) -> i32 = unsafe { found(core, c"TextRange_MoveEndpointByUnit").unwrap() };
-        let let_go: [unsafe extern "system" fn(Handle) -> i32; 3] = unsafe { [c"UiaTextRangeRelease", c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
-        let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
-        assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+        let uia = UiaClient::open();
+        let move_end: unsafe extern "system" fn(Handle, i32, i32, i32, *mut i32) -> i32 = unsafe { uia.sym(c"TextRange_MoveEndpointByUnit") };
         let tree = made_tree(vec![thing(1, Role::Button, "Save", None), notes()]);
         let (face, mut node, mut pattern, mut stretch, mut went) = (Provider::of(&tree, 6, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), [0; 2]);
-        let read = |stretch: Handle| {
-            let mut text = std::ptr::null_mut();
-            assert_eq!(unsafe { text_of(stretch, -1, &mut text) }, 0);
-            read_text(text)
-        };
         unsafe {
-            assert_eq!((node_of(face, &mut node), pattern_of(node, 10014, &mut pattern), pattern.is_null()), (0, 0, false));
-            assert_eq!((all_of(pattern, &mut stretch), stretch.is_null()), (0, false));
+            assert_eq!(((uia.node_of)(face, &mut node), (uia.pattern_of)(node, 10014, &mut pattern), pattern.is_null()), (0, 0, false));
+            assert_eq!(((uia.all_of)(pattern, &mut stretch), stretch.is_null()), (0, false));
         }
-        assert_eq!(read(stretch), "one two\nthree");
+        assert_eq!(uia.read_range(stretch), "one two\nthree");
         // By word (2) and line (3), as a screen reader reads.
         unsafe {
-            assert_eq!((widen(stretch, 2), read(stretch)), (0, "one ".to_string()));
-            assert_eq!((go(stretch, 2, 1, &mut went[0]), went[0], read(stretch)), (0, 1, "two\n".to_string()));
-            assert_eq!((go(stretch, 3, 1, &mut went[0]), went[0], read(stretch)), (0, 1, "three".to_string()));
-            assert_eq!((move_end(stretch, 0, 0, -2, &mut went[1]), went[1], read(stretch)), (0, -2, "o\nthree".to_string()));
-            [stretch, pattern, node].into_iter().zip(let_go).for_each(|(held, let_go)| _ = let_go(held));
+            assert_eq!(((uia.widen)(stretch, 2), uia.read_range(stretch)), (0, "one ".to_string()));
+            assert_eq!(((uia.go)(stretch, 2, 1, &mut went[0]), went[0], uia.read_range(stretch)), (0, 1, "two\n".to_string()));
+            assert_eq!(((uia.go)(stretch, 3, 1, &mut went[0]), went[0], uia.read_range(stretch)), (0, 1, "three".to_string()));
+            assert_eq!((move_end(stretch, 0, 0, -2, &mut went[1]), went[1], uia.read_range(stretch)), (0, -2, "o\nthree".to_string()));
+            uia.release_all([stretch, pattern, node]);
             Provider::release(face);
-            CoUninitialize();
         }
+        drop(uia);
         // Every range Windows got is freed: only this test and the provider hold what was told.
         // (Windows keeps one reference to a provider it made a node of after the node is
         // released, as with a node alone; from now on that provider says its window is gone.)
@@ -2953,35 +3474,26 @@ pub(crate) mod tests {
     fn windows_itself_reads_the_part_of_a_selection_in_a_table_cell() {
         // Windows' own UI Automation client, only reading: a cell's text pattern and its
         // selection, a document's selection that runs through it. (No window, no other program.)
-        type Handle = *mut c_void;
-        let core = library("uiautomationcore.dll").unwrap();
-        let (node_of, pattern_of): (unsafe extern "system" fn(*mut Face, *mut Handle) -> i32, unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32) =
-            unsafe { (found(core, c"UiaNodeFromProvider").unwrap(), found(core, c"UiaGetPatternProvider").unwrap()) };
-        let picked_of: unsafe extern "system" fn(Handle, *mut *mut c_void) -> i32 = unsafe { found(core, c"TextPattern_GetSelection").unwrap() };
-        let text_of: unsafe extern "system" fn(Handle, i32, *mut Text) -> i32 = unsafe { found(core, c"TextRange_GetText").unwrap() };
-        let let_go: [unsafe extern "system" fn(Handle) -> i32; 3] = unsafe { [c"UiaTextRangeRelease", c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
-        let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
-        assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+        let uia = UiaClient::open();
+        let picked_of: unsafe extern "system" fn(Handle, *mut *mut c_void) -> i32 = unsafe { uia.sym(c"TextPattern_GetSelection") };
         let mut nodes = ledger();
         nodes[4].caret = Some([2, 5]);
         let tree = made_tree(nodes);
-        let (face, mut node, mut pattern, mut row, mut text) = (Provider::of(&tree, 5, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        let (face, mut node, mut pattern, mut row) = (Provider::of(&tree, 5, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
         // (The selection comes as variants each holding a range's handle as a number, VT_I8.)
         let mut first = std::mem::MaybeUninit::<Variant>::zeroed();
         let stretch = unsafe {
-            assert_eq!((node_of(face, &mut node), pattern_of(node, 10014, &mut pattern), pattern.is_null()), (0, 0, false), "a cell is read as text");
+            assert_eq!(((uia.node_of)(face, &mut node), (uia.pattern_of)(node, 10014, &mut pattern), pattern.is_null()), (0, 0, false), "a cell is read as text");
             assert_eq!((picked_of(pattern, &mut row), SafeArrayGetElement(row, &0, first.as_mut_ptr().cast())), (0, 0));
             let first = first.assume_init();
             assert_eq!(first.kind, 20);
             first.held.object
         };
-        assert_eq!(unsafe { text_of(stretch, -1, &mut text) }, 0);
-        assert_eq!(read_text(text), "txt", "the part of \"a.txt\" selected");
+        assert_eq!(uia.read_range(stretch), "txt", "the part of \"a.txt\" selected");
+        uia.release_all([stretch, pattern, node]);
         unsafe {
-            [stretch, pattern, node].into_iter().zip(let_go).for_each(|(held, let_go)| _ = let_go(held));
             SafeArrayDestroy(row);
             Provider::release(face);
-            CoUninitialize();
         }
         tree.hwnd.set(0);
     }
@@ -2990,37 +3502,26 @@ pub(crate) mod tests {
     fn windows_itself_reads_a_documents_selection_however_far_it_runs() {
         // Windows' own UI Automation client, only reading: a document told whole, its selection
         // running from a paragraph in view to text with no node. (No window, no other program.)
-        type Handle = *mut c_void;
-        let core = library("uiautomationcore.dll").unwrap();
-        let (node_of, pattern_of): (unsafe extern "system" fn(*mut Face, *mut Handle) -> i32, unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32) =
-            unsafe { (found(core, c"UiaNodeFromProvider").unwrap(), found(core, c"UiaGetPatternProvider").unwrap()) };
-        let picked_of: unsafe extern "system" fn(Handle, *mut *mut c_void) -> i32 = unsafe { found(core, c"TextPattern_GetSelection").unwrap() };
-        let all_of: unsafe extern "system" fn(Handle, *mut Handle) -> i32 = unsafe { found(core, c"TextPattern_get_DocumentRange").unwrap() };
-        let text_of: unsafe extern "system" fn(Handle, i32, *mut Text) -> i32 = unsafe { found(core, c"TextRange_GetText").unwrap() };
-        let let_go: [unsafe extern "system" fn(Handle) -> i32; 3] = unsafe { [c"UiaTextRangeRelease", c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
-        let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
-        assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+        let uia = UiaClient::open();
+        let picked_of: unsafe extern "system" fn(Handle, *mut *mut c_void) -> i32 = unsafe { uia.sym(c"TextPattern_GetSelection") };
         let whole = Letters { key: 0, lines: vec![0, 6, 22, 50], places: Vec::new(), first_placed: 0, text: "Notes\nThe first part.\nA second part, out of view.\nThe end.".into() };
         let document = AccessNode { letters: Some(Arc::new(whole)), caret: Some([10, 48]), ..thing(1, Role::Document, "Notes", None) };
         let tree = made_tree(vec![document, AccessNode { caret: Some([4, 16]), ..thing(2, Role::Paragraph, "The first part.", Some(0)) }]);
-        let (face, mut node, mut pattern, mut picked, mut all, mut text) =
-            (Provider::of(&tree, 1, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        let (face, mut node, mut pattern, mut picked, mut all) = (Provider::of(&tree, 1, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
         let mut first = std::mem::MaybeUninit::<Variant>::zeroed();
         let stretch = unsafe {
-            assert_eq!((node_of(face, &mut node), pattern_of(node, 10014, &mut pattern), pattern.is_null()), (0, 0, false), "a document is read as text");
+            assert_eq!(((uia.node_of)(face, &mut node), (uia.pattern_of)(node, 10014, &mut pattern), pattern.is_null()), (0, 0, false), "a document is read as text");
             assert_eq!((picked_of(pattern, &mut picked), SafeArrayGetElement(picked, &0, first.as_mut_ptr().cast())), (0, 0));
             first.assume_init().held.object
         };
-        assert_eq!(unsafe { text_of(stretch, -1, &mut text) }, 0);
-        assert_eq!(read_text(text), "first part.\nA second part, out of view", "all of the selection");
-        assert_eq!(unsafe { (all_of(pattern, &mut all), text_of(all, -1, &mut text)) }, (0, 0));
-        assert!(read_text(text).ends_with("The end."), "and all of the text");
+        assert_eq!(uia.read_range(stretch), "first part.\nA second part, out of view", "all of the selection");
+        assert_eq!(unsafe { (uia.all_of)(pattern, &mut all) }, 0);
+        assert!(uia.read_range(all).ends_with("The end."), "and all of the text");
+        unsafe { (uia.let_go[0])(all) };
+        uia.release_all([stretch, pattern, node]);
         unsafe {
-            let_go[0](all);
-            [stretch, pattern, node].into_iter().zip(let_go).for_each(|(held, let_go)| _ = let_go(held));
             SafeArrayDestroy(picked);
             Provider::release(face);
-            CoUninitialize();
         }
         tree.hwnd.set(0);
     }
@@ -3030,58 +3531,32 @@ pub(crate) mod tests {
         // Windows' own UI Automation client, only reading: is offscreen, whether scroll item is
         // supported (without calling it), and annotations on a text box's ranges. (No window,
         // no other program.)
-        type Handle = *mut c_void;
-        let core = library("uiautomationcore.dll").unwrap();
-        let (node_of, pattern_of): (unsafe extern "system" fn(*mut Face, *mut Handle) -> i32, unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32) =
-            unsafe { (found(core, c"UiaNodeFromProvider").unwrap(), found(core, c"UiaGetPatternProvider").unwrap()) };
-        let value_of: unsafe extern "system" fn(Handle, i32, *mut Variant) -> i32 = unsafe { found(core, c"UiaGetPropertyValue").unwrap() };
-        let all_of: unsafe extern "system" fn(Handle, *mut Handle) -> i32 = unsafe { found(core, c"TextPattern_get_DocumentRange").unwrap() };
-        let widen: unsafe extern "system" fn(Handle, i32) -> i32 = unsafe { found(core, c"TextRange_ExpandToEnclosingUnit").unwrap() };
-        let go: unsafe extern "system" fn(Handle, i32, i32, *mut i32) -> i32 = unsafe { found(core, c"TextRange_Move").unwrap() };
-        let look: unsafe extern "system" fn(Handle, i32, *mut Variant) -> i32 = unsafe { found(core, c"TextRange_GetAttributeValue").unwrap() };
-        let let_go: [unsafe extern "system" fn(Handle) -> i32; 3] = unsafe { [c"UiaTextRangeRelease", c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
-        let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
-        assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+        let uia = UiaClient::open();
         let letter = AccessNode { value: "the qwrty and zxcvb".into(), misspelled: vec![[4, 9], [14, 19]], ..thing(6, Role::TextBox, "Letter", None) };
         let tree = made_tree(vec![thing(1, Role::Button, "Save", None), AccessNode { visible: false, ..thing(2, Role::Button, "Later", None) }, letter]);
         let node = |id: Id| {
             let (face, mut node) = (Provider::of(&tree, id, THING), std::ptr::null_mut());
-            assert_eq!(unsafe { node_of(face, &mut node) }, 0);
+            assert_eq!(unsafe { (uia.node_of)(face, &mut node) }, 0);
             unsafe { Provider::release(face) };
             node
         };
         let (save, later, letter) = (node(1), node(2), node(6));
-        let off = |node: Handle| {
-            let mut value = std::mem::MaybeUninit::<Variant>::zeroed();
-            assert_eq!(unsafe { value_of(node, OFF_THE_SCREEN, value.as_mut_ptr()) }, 0);
-            read(unsafe { value.assume_init() })
-        };
         let scrolls = |node: Handle| {
             let mut pattern = std::ptr::null_mut();
-            assert_eq!(unsafe { pattern_of(node, 10017, &mut pattern) }, 0);
-            (!pattern.is_null()).then(|| unsafe { let_go[1](pattern) }).is_some()
+            assert_eq!(unsafe { (uia.pattern_of)(node, 10017, &mut pattern) }, 0);
+            (!pattern.is_null()).then(|| unsafe { (uia.let_go[1])(pattern) }).is_some()
         };
-        assert_eq!((off(save), off(later), scrolls(save), scrolls(later)), (Value::Truth(false), Value::Truth(true), true, true));
+        assert_eq!((uia.property(save, OFF_THE_SCREEN), uia.property(later, OFF_THE_SCREEN), scrolls(save), scrolls(later)), (Value::Truth(false), Value::Truth(true), true, true));
         // The text by format units: "the ", then "qwrty", annotated as misspelled.
         let (mut pattern, mut stretch, mut went) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
-        let marks = |stretch: Handle| {
-            let mut value = std::mem::MaybeUninit::<Variant>::zeroed();
-            assert_eq!(unsafe { look(stretch, MARKS, value.as_mut_ptr()) }, 0);
-            let (value, mut first) = (unsafe { value.assume_init() }, 0i32);
-            let row = unsafe { value.held.object };
-            let marked = value.kind == 0x2003 && unsafe { SafeArrayGetElement(row, &0, (&raw mut first).cast()) } == 0;
-            (value.kind == 0x2003).then(|| unsafe { SafeArrayDestroy(row) });
-            (value.kind, marked.then_some(first))
-        };
         unsafe {
-            assert_eq!((pattern_of(letter, 10014, &mut pattern), all_of(pattern, &mut stretch)), (0, 0));
-            assert_eq!(widen(stretch, 1), 0);
-            assert_eq!(marks(stretch), (0x2003, None), "\"the \" is not marked");
-            assert_eq!((go(stretch, 1, 1, &mut went), went), (0, 1));
-            assert_eq!(marks(stretch), (0x2003, Some(SPELT_WRONG)), "\"qwrty\" is spelt wrong");
-            [stretch, pattern, letter].into_iter().zip(let_go).for_each(|(held, let_go)| _ = let_go(held));
-            [save, later].into_iter().for_each(|node| _ = let_go[2](node));
-            CoUninitialize();
+            assert_eq!(((uia.pattern_of)(letter, 10014, &mut pattern), (uia.all_of)(pattern, &mut stretch)), (0, 0));
+            assert_eq!((uia.widen)(stretch, 1), 0);
+            assert_eq!(uia.first_mark(stretch), (0x2003, None), "\"the \" is not marked");
+            assert_eq!(((uia.go)(stretch, 1, 1, &mut went), went), (0, 1));
+            assert_eq!(uia.first_mark(stretch), (0x2003, Some(SPELT_WRONG)), "\"qwrty\" is spelt wrong");
+            uia.release_all([stretch, pattern, letter]);
+            [save, later].into_iter().for_each(|node| _ = (uia.let_go[2])(node));
         }
         tree.hwnd.set(0);
     }
@@ -3100,13 +3575,6 @@ pub(crate) mod tests {
     fn windows_itself_reads_where_each_line_of_a_document_lies() {
         // Windows' own UI Automation client, only reading, a document told whole: the
         // rectangles of all its text are its lines in view, each its own. (No window.)
-        type Handle = *mut c_void;
-        let core = library("uiautomationcore.dll").unwrap();
-        let (node_of, pattern_of): (unsafe extern "system" fn(*mut Face, *mut Handle) -> i32, unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32) =
-            unsafe { (found(core, c"UiaNodeFromProvider").unwrap(), found(core, c"UiaGetPatternProvider").unwrap()) };
-        let all_of: unsafe extern "system" fn(Handle, *mut Handle) -> i32 = unsafe { found(core, c"TextPattern_get_DocumentRange").unwrap() };
-        let rects_of: unsafe extern "system" fn(Handle, *mut *mut c_void) -> i32 = unsafe { found(core, c"TextRange_GetBoundingRectangles").unwrap() };
-        let let_go: [unsafe extern "system" fn(Handle) -> i32; 3] = unsafe { [c"UiaTextRangeRelease", c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
         let text: String = (0..300).map(|n| format!("Paragraph {n} of many.\n\n")).collect();
         let doc = crate::Markdown::parse(&text);
         let nodes = nodes_of(|ui| {
@@ -3117,14 +3585,14 @@ pub(crate) mod tests {
         let document = nodes.iter().find(|node| node.role == Role::Document).unwrap().clone();
         let lines = document.range_rects([0, document.text().chars().count() as u32]);
         assert!(lines.len() > 3 && lines.windows(2).all(|pair| pair[0].bottom() <= pair[1].y), "{lines:?}");
-        let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
-        assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+        let uia = UiaClient::open();
+        let rects_of: unsafe extern "system" fn(Handle, *mut *mut c_void) -> i32 = unsafe { uia.sym(c"TextRange_GetBoundingRectangles") };
         let tree = made_tree(nodes);
         let (scale, corner, automation) = (tree.scale.get(), tree.corner(), automation().unwrap());
         let (face, mut node, mut pattern, mut all, mut row) = (Provider::of(&tree, document.id, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
         let mut last = 0;
         unsafe {
-            assert_eq!((node_of(face, &mut node), pattern_of(node, 10014, &mut pattern), all_of(pattern, &mut all)), (0, 0, 0));
+            assert_eq!(((uia.node_of)(face, &mut node), (uia.pattern_of)(node, 10014, &mut pattern), (uia.all_of)(pattern, &mut all)), (0, 0, 0));
             assert_eq!((rects_of(all, &mut row), (automation.last)(row, 1, &mut last)), (0, 0));
         }
         let number = |at: i32| {
@@ -3136,12 +3604,10 @@ pub(crate) mod tests {
             .map(|at| rect((number(4 * at) - corner.x as f32) / scale, (number(4 * at + 1) - corner.y as f32) / scale, number(4 * at + 2) / scale, number(4 * at + 3) / scale))
             .collect();
         assert_eq!(told, lines);
+        uia.release_all([all, pattern, node]);
         unsafe {
             SafeArrayDestroy(row);
-            let_go[0](all);
-            [pattern, node].into_iter().zip(&let_go[1..]).for_each(|(held, let_go)| _ = let_go(held));
             Provider::release(face);
-            CoUninitialize();
         }
         tree.hwnd.set(0);
     }
@@ -3150,16 +3616,6 @@ pub(crate) mod tests {
     fn windows_itself_reads_a_code_boxs_words_spelt_wrong_out_of_view() {
         // Windows' own UI Automation client, only reading: annotations on a spell-checked code
         // box's text, at a comment in view and one far below it. (No window.)
-        type Handle = *mut c_void;
-        let core = library("uiautomationcore.dll").unwrap();
-        let (node_of, pattern_of): (unsafe extern "system" fn(*mut Face, *mut Handle) -> i32, unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32) =
-            unsafe { (found(core, c"UiaNodeFromProvider").unwrap(), found(core, c"UiaGetPatternProvider").unwrap()) };
-        let all_of: unsafe extern "system" fn(Handle, *mut Handle) -> i32 = unsafe { found(core, c"TextPattern_get_DocumentRange").unwrap() };
-        let widen: unsafe extern "system" fn(Handle, i32) -> i32 = unsafe { found(core, c"TextRange_ExpandToEnclosingUnit").unwrap() };
-        let go: unsafe extern "system" fn(Handle, i32, i32, *mut i32) -> i32 = unsafe { found(core, c"TextRange_Move").unwrap() };
-        let look: unsafe extern "system" fn(Handle, i32, *mut Variant) -> i32 = unsafe { found(core, c"TextRange_GetAttributeValue").unwrap() };
-        let text_of: unsafe extern "system" fn(Handle, i32, *mut Text) -> i32 = unsafe { found(core, c"TextRange_GetText").unwrap() };
-        let let_go: [unsafe extern "system" fn(Handle) -> i32; 3] = unsafe { [c"UiaTextRangeRelease", c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
         let middle: String = (0..200).map(|n| format!("let x{n} = {n};\n")).collect();
         let mut code = crate::CodeEditor::new(format!("// the quikc fox\n{middle}// jumps ovr\n"), &crate::Syntax::RUST);
         let nodes = nodes_of(|ui| {
@@ -3167,42 +3623,31 @@ pub(crate) mod tests {
             ui.code_editor(&mut code, "Source");
         });
         let source = nodes.iter().find(|node| node.role == Role::TextBox).unwrap().id;
-        let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
-        assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+        let uia = UiaClient::open();
         let tree = made_tree(nodes);
-        let (face, mut node, mut pattern, mut stretch, mut went, mut text) =
-            (Provider::of(&tree, source, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 1, std::ptr::null_mut());
-        let spelt_wrong = |stretch: Handle| {
-            let mut value = std::mem::MaybeUninit::<Variant>::zeroed();
-            assert_eq!(unsafe { look(stretch, MARKS, value.as_mut_ptr()) }, 0);
-            let (value, mut first) = (unsafe { value.assume_init() }, 0i32);
-            let marked = value.kind == 0x2003 && unsafe { SafeArrayGetElement(value.held.object, &0, (&raw mut first).cast()) } == 0;
-            (value.kind == 0x2003).then(|| unsafe { SafeArrayDestroy(value.held.object) });
-            marked && first == SPELT_WRONG
-        };
+        let (face, mut node, mut pattern, mut stretch, mut went) = (Provider::of(&tree, source, THING), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 1);
         // Format unit by format unit, the text of those annotated as spelt wrong.
         let mut wrong = Vec::new();
         unsafe {
-            assert_eq!((node_of(face, &mut node), pattern_of(node, 10014, &mut pattern), all_of(pattern, &mut stretch), widen(stretch, 1)), (0, 0, 0, 0));
+            assert_eq!(((uia.node_of)(face, &mut node), (uia.pattern_of)(node, 10014, &mut pattern), (uia.all_of)(pattern, &mut stretch), (uia.widen)(stretch, 1)), (0, 0, 0, 0));
             while went == 1 {
-                if spelt_wrong(stretch) {
-                    assert_eq!(text_of(stretch, -1, &mut text), 0);
-                    wrong.push(read_text(text));
+                if uia.first_mark(stretch).1 == Some(SPELT_WRONG) {
+                    wrong.push(uia.read_range(stretch));
                 }
-                assert_eq!(go(stretch, 1, 1, &mut went), 0);
+                assert_eq!((uia.go)(stretch, 1, 1, &mut went), 0);
             }
         }
         assert_eq!(wrong, ["quikc", "ovr"]);
-        unsafe {
-            [stretch, pattern, node].into_iter().zip(let_go).for_each(|(held, let_go)| _ = let_go(held));
-            Provider::release(face);
-            CoUninitialize();
-        }
+        uia.release_all([stretch, pattern, node]);
+        unsafe { Provider::release(face) };
         tree.hwnd.set(0);
     }
 
     #[test]
     fn windows_is_told_what_changed_and_no_more() {
+        enable_inputs();
+        enable_choices();
+        enable_tables();
         let was = everything();
         let changed = |alter: fn(&mut Vec<AccessNode>)| {
             let mut now = everything();
@@ -3298,7 +3743,7 @@ pub(crate) mod tests {
     /// Such a window, message-only (never shown or active), for what was told: providers ask it
     /// from then on. Ends with `DestroyWindow`.
     fn hearing(tree: &Rc<WindowTree>) -> HANDLE {
-        let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+        let class = crate::windows::wide("STATIC");
         let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, -3, 0, 0, std::ptr::null_mut()) };
         assert_ne!(hwnd, 0);
         unsafe { SetWindowLongPtrW(hwnd, -4, hears as *const () as isize) };
@@ -3338,7 +3783,7 @@ pub(crate) mod tests {
         unsafe { SetWindowLongPtrW(window, -4, closes as *const () as isize) };
         let press = Provider::of(&tree, 3, PRESS);
         LETTING_GO.set(press);
-        let code = unsafe { (((*press).table as *const PressTable).read().press)(press) };
+        let code = unsafe { ((*press).table.get().cast::<PressTable>().read().press)(press) };
         assert_eq!((code, LEFT.get(), tree.out.borrow().len()), (NOT_NOW, 1, 0));
         unsafe { DestroyWindow(window) };
         HEARD_BY.set(None);
@@ -3430,48 +3875,35 @@ pub(crate) mod tests {
         // Windows' own UI Automation client, by its flat functions: a tree's item properties,
         // got from the patterns; and expanding and selecting through them. (No window but a
         // hearing one, no other program.)
-        type Handle = *mut c_void;
-        let core = library("uiautomationcore.dll").unwrap();
-        let (node_of, pattern_of): (unsafe extern "system" fn(*mut Face, *mut Handle) -> i32, unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32) =
-            unsafe { (found(core, c"UiaNodeFromProvider").unwrap(), found(core, c"UiaGetPatternProvider").unwrap()) };
-        let value_of: unsafe extern "system" fn(Handle, i32, *mut Variant) -> i32 = unsafe { found(core, c"UiaGetPropertyValue").unwrap() };
-        let [expand, add]: [unsafe extern "system" fn(Handle) -> i32; 2] = unsafe { [c"ExpandCollapsePattern_Expand", c"SelectionItemPattern_AddToSelection"].map(|name| found(core, name).unwrap()) };
-        let let_go: [unsafe extern "system" fn(Handle) -> i32; 2] = unsafe { [c"UiaPatternRelease", c"UiaNodeRelease"].map(|name| found(core, name).unwrap()) };
-        let _alone = WINDOWS_ASKS.lock().unwrap_or_else(|held| held.into_inner());
-        assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+        let uia = UiaClient::open();
+        let [expand, add]: [unsafe extern "system" fn(Handle) -> i32; 2] = unsafe { [c"ExpandCollapsePattern_Expand", c"SelectionItemPattern_AddToSelection"].map(|name| uia.sym(name)) };
         let (tree, id) = grove();
         let window = hearing(&tree);
-        let property = |node: Handle, property: i32| {
-            let mut value = std::mem::MaybeUninit::<Variant>::zeroed();
-            assert_eq!(unsafe { value_of(node, property, value.as_mut_ptr()) }, 0);
-            read(unsafe { value.assume_init() })
-        };
         let [root, folder, note] = [tree.nodes.borrow()[0].id, id("folder 2"), id("note 12")];
         let faces = [root, folder, note].map(|id| Provider::of(&tree, id, THING));
         let mut nodes = [std::ptr::null_mut(); 3];
         for (face, node) in faces.iter().zip(&mut nodes) {
-            assert_eq!(unsafe { node_of(*face, node) }, 0);
+            assert_eq!(unsafe { (uia.node_of)(*face, node) }, 0);
         }
         // The tree: multiple selection, none required. A folder: tree item, level, position,
         // collapsed (0), unselected. A note: unselected.
-        assert_eq!([property(nodes[0], CONTROL_TYPE), property(nodes[0], 30060), property(nodes[0], 30061)], [Value::Number(50023), Value::Truth(true), Value::Truth(false)]);
-        let read_of = |node: Handle| [CONTROL_TYPE, LEVEL, NTH, OF_SO_MANY, UNFOLDED].map(|id| property(node, id));
+        assert_eq!([uia.property(nodes[0], CONTROL_TYPE), uia.property(nodes[0], 30060), uia.property(nodes[0], 30061)], [Value::Number(50023), Value::Truth(true), Value::Truth(false)]);
+        let read_of = |node: Handle| [CONTROL_TYPE, LEVEL, NTH, OF_SO_MANY, UNFOLDED].map(|id| uia.property(node, id));
         assert_eq!(read_of(nodes[1]), [50024, 1, 3, 10, 0].map(Value::Number));
-        assert_eq!([property(nodes[2], 30079), property(nodes[2], LEVEL)], [Value::Truth(false), Value::Number(2)]);
+        assert_eq!([uia.property(nodes[2], 30079), uia.property(nodes[2], LEVEL)], [Value::Truth(false), Value::Number(2)]);
         // Expanded and selected through the patterns Windows hands out.
         let mut patterns = [std::ptr::null_mut(); 2];
         unsafe {
-            assert_eq!((pattern_of(nodes[1], 10005, &mut patterns[0]), pattern_of(nodes[2], 10010, &mut patterns[1])), (0, 0));
+            assert_eq!(((uia.pattern_of)(nodes[1], 10005, &mut patterns[0]), (uia.pattern_of)(nodes[2], 10010, &mut patterns[1])), (0, 0));
             assert_eq!((expand(patterns[0]), add(patterns[1])), (0, 0));
         }
         // (Windows focuses each before acting: as for every client that acts.)
         assert_eq!(heard(), [Ask::Focus(folder), Ask::Open(folder, true), Ask::Focus(note), Ask::Pick(note)]);
         unsafe {
-            patterns.into_iter().for_each(|pattern| _ = let_go[0](pattern));
-            nodes.into_iter().for_each(|node| _ = let_go[1](node));
+            patterns.into_iter().for_each(|pattern| _ = (uia.let_go[1])(pattern));
+            nodes.into_iter().for_each(|node| _ = (uia.let_go[2])(node));
             faces.into_iter().for_each(|face| _ = Provider::release(face));
             DestroyWindow(window);
-            CoUninitialize();
         }
         tree.hwnd.set(0);
     }

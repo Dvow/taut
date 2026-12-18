@@ -1101,9 +1101,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_change_of_region_settings_has_them_read_again() {
-        let said = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let before = CHANGES.load(Ordering::Relaxed);
-        let [intl, other, longer, shorter] = [said("intl"), said("ImmersiveColorSet"), said("intlx"), said("int")];
+        let [intl, other, longer, shorter] = ["intl", "ImmersiveColorSet", "intlx", "int"].map(crate::windows::wide);
         // SAFETY: each is NUL-terminated text.
         let heard = [&intl, &other, &longer, &shorter].map(|text| unsafe { region_changed(text.as_ptr() as isize) });
         assert_eq!(heard, [true, false, false, false]);
@@ -1246,8 +1245,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_says_how_places_write_dates_times_and_numbers() {
-        let named = |name: &str| name.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let of = |name: &str| from_windows(named(name).as_ptr(), false);
+        let of = |name: &str| from_windows(crate::windows::wide(name).as_ptr(), false);
         // Where Windows writes as CLDR does, the two agree field for field.
         for name in ["en-US", "en-GB", "de-DE", "fr-FR", "it-IT", "pt-BR", "pt-PT", "ja-JP", "sv-SE", "cs-CZ", "fi-FI", "tr-TR", "pl-PL"] {
             assert_eq!(Some(of(name)), Locale::named(name), "{name}");
@@ -1263,10 +1261,10 @@ mod tests {
         assert_eq!([of("ko-KR"), of("zh-TW"), us].map(|locale| (locale.twelve_hour_clock, locale.am_pm_place)), [(true, AmPmPlace::Before), (true, AmPmPlace::Before), (true, AmPmPlace::After)]);
         // Native digits: Bengali always; Arabic by context, so where the display language reads
         // right to left; never in Hindi.
-        let rtl = |name: &str| from_windows(named(name).as_ptr(), true).zero_digit;
+        let rtl = |name: &str| from_windows(crate::windows::wide(name).as_ptr(), true).zero_digit;
         assert_eq!([of("bn-BD").zero_digit, of("ar-SA").zero_digit, rtl("ar-SA"), rtl("fa-IR"), rtl("hi-IN"), rtl("de-DE")], ['\u{9e6}', '0', '\u{660}', '\u{6f0}', '0', '0']);
         // Names, in the place's own language.
-        let names = |name: &str| names_from_windows(named(name).as_ptr());
+        let names = |name: &str| names_from_windows(crate::windows::wide(name).as_ptr());
         let (english, german, french) = (names("en-US"), names("de-DE"), names("fr-FR"));
         assert_eq!((english.months[10], english.days, english.halves), ("November", ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"], ["AM", "PM"]));
         assert_eq!((german.months[2], german.days[0], german.days[6]), ("März", "Mo", "So"));

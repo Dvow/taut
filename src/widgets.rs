@@ -38,16 +38,22 @@ pub(crate) enum Before {
 /// The built-in parts: text, buttons, check boxes, sliders, tabs, plots.
 impl Ui {
     /// A line of text in the normal font and colour.
+    #[inline]
     pub fn label(&mut self, text: &str) -> Response {
-        self.text(text, self.theme.font, self.theme.text)
+        self.add_text(text, self.theme.font, self.theme.text);
+        Response::default()
     }
     /// A line of muted, smaller text.
+    #[inline]
     pub fn note(&mut self, text: &str) -> Response {
-        self.text(text, self.theme.small_font, self.theme.text_dim)
+        self.add_text(text, self.theme.small_font, self.theme.text_dim);
+        Response::default()
     }
     /// A line of text.
+    #[inline]
     pub fn text(&mut self, text: &str, font: Font, color: Color) -> Response {
-        self.el().text(text, font, color).show()
+        self.add_text(text, font, color);
+        Response::default()
     }
     /// Text wrapped to as many lines as its width needs.
     pub fn paragraph(&mut self, text: &str) -> Response {
@@ -87,9 +93,10 @@ impl Ui {
         }
     }
     /// An icon in the muted text colour.
+    #[inline]
     pub fn icon(&mut self, icon: Icon) -> Response {
-        let color = self.theme.text_dim;
-        self.el().icon(icon, 16.0, color).show()
+        self.add_icon(icon, 16.0, self.theme.text_dim);
+        Response::default()
     }
     /// A picture added with [`add_picture`](Self::add_picture), at its own size.
     pub fn picture(&mut self, picture: Picture) -> Response {
@@ -102,12 +109,14 @@ impl Ui {
     }
 
     /// A button with a label. The result's `clicked` says when to act.
+    #[inline]
     pub fn button(&mut self, label: &str) -> Response {
-        self.button_like(Before::None, label, None, false)
+        self.add_button(label, false)
     }
     /// The button for the main action here: it stands out.
+    #[inline]
     pub fn primary_button(&mut self, label: &str) -> Response {
-        self.button_like(Before::None, label, None, true)
+        self.add_button(label, true)
     }
     /// A button with an icon before its label: "Save" with a disk. `clicked` says when to act.
     pub fn button_with_icon(&mut self, icon: Icon, label: &str) -> Response {
@@ -200,7 +209,9 @@ impl Ui {
                 .show();
             // (Told as a button, also while disabled: one that cannot be used then. A part that
             // is something else says so after this.)
-            self.tell(&state, Role::Button, None, "");
+            if self.listening {
+                self.tell(&state, Role::Button, None, "");
+            }
             return state;
         }
         self.el()
@@ -228,7 +239,9 @@ impl Ui {
             self.el().icon(icon, 12.0, t.text_dim).show();
         }
         self.close();
-        self.tell(&state, Role::Button, None, "");
+        if self.listening {
+            self.tell(&state, Role::Button, None, "");
+        }
         state
     }
 

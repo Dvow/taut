@@ -40,6 +40,9 @@ impl Hasher for Mix {
     }
 }
 
+/// FNV-1a offset basis: initial state of `hash` and `Open::id_seed`.
+pub(crate) const ID_INIT: u64 = 0xcbf2_9ce4_8422_2325;
+
 /// Folds one more word into a running hash.
 #[inline]
 pub(crate) fn fold(so_far: u64, word: u64) -> u64 {
@@ -62,7 +65,7 @@ pub(crate) fn stir(folded: u64) -> u64 {
 }
 
 pub(crate) fn hash(of: impl Hash) -> u64 {
-    let mut mix = Mix(0xcbf2_9ce4_8422_2325);
+    let mut mix = Mix(ID_INIT);
     of.hash(&mut mix);
     mix.finish()
 }
@@ -92,13 +95,13 @@ mod tests {
     fn bytes_are_taken_in_a_word_at_a_time() {
         let text = "a box is known by where it stands, or by its key".as_bytes();
         for end in 0..=text.len() {
-            let mut copied = 0xcbf2_9ce4_8422_2325;
+            let mut copied = ID_INIT;
             for chunk in text[..end].chunks(8) {
                 let mut word = [0; 8];
                 word[..chunk.len()].copy_from_slice(chunk);
                 copied = fold(copied, u64::from_le_bytes(word));
             }
-            let mut mix = Mix(0xcbf2_9ce4_8422_2325);
+            let mut mix = Mix(ID_INIT);
             mix.write(&text[..end]);
             assert_eq!(mix.0, copied, "{end} bytes");
         }

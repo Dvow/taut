@@ -150,7 +150,7 @@ impl Role {
 }
 
 /// One element of the window, as told to a screen reader.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct AccessNode {
     /// Its id, stable from run to run.
     pub id: Id,
@@ -261,35 +261,39 @@ impl PartialEq for Letters {
 // pointer first.)
 impl Eq for Letters {}
 
-/// Sorts `notes` stably by box index (`Note::at`): `O(n)` when already ordered (the common case),
-/// `O(n log n)` otherwise, without pulling `core::slice::sort` into small programs.
-fn sort_notes(notes: &mut [Note]) {
-    if notes.windows(2).all(|pair| pair[0].at <= pair[1].at) {
-        return;
-    }
-    let (n, mut width, mut buf) = (notes.len(), 1usize, Vec::with_capacity(notes.len()));
-    while width < n {
-        buf.clear();
-        for start in (0..n).step_by(width * 2) {
-            let (mid, end) = ((start + width).min(n), (start + width * 2).min(n));
-            merge_notes(&notes[start..mid], &notes[mid..end], &mut buf);
-        }
-        notes.copy_from_slice(&buf);
-        width *= 2;
+impl PartialEq for AccessNode {
+    #[cold]
+    #[inline(never)]
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.role == other.role
+            && [self.focused, self.enabled, self.visible] == [other.focused, other.enabled, other.visible]
+            && [self.level, self.at, self.text_box] == [other.level, other.at, other.text_box]
+            && self.step == other.step
+            && [self.on, self.expanded, self.sorted] == [other.on, other.expanded, other.sorted]
+            && self.parent == other.parent
+            && [self.position, self.grid, self.caret] == [other.position, other.grid, other.caret]
+            && self.value_range == other.value_range
+            && [self.rect, self.seen, self.text_rect] == [other.rect, other.seen, other.text_rect]
+            && [&self.name, &self.value, &self.shortcut, &self.description] == [&other.name, &other.value, &other.shortcut, &other.description]
+            && [&self.misspelled, &self.selected_rows] == [&other.misspelled, &other.selected_rows]
+            && self.letters == other.letters
     }
 }
 
-/// Merges two sorted slices of `Note` stably into `out`.
-fn merge_notes(left: &[Note], right: &[Note], out: &mut Vec<Note>) {
-    let (mut i, mut j) = (0, 0);
-    while i < left.len() && j < right.len() {
-        let take_left = left[i].at <= right[j].at;
-        out.push(if take_left { left[i] } else { right[j] });
-        i += take_left as usize;
-        j += !take_left as usize;
+/// Sorts `notes` stably by box index (`Note::at`): `O(n)` when already ordered or nearly ordered
+/// (the common case, as notes are appended in box order), without pulling `core::slice::sort` into
+/// small programs.
+#[cold]
+#[inline(never)]
+fn sort_notes(notes: &mut [Note]) {
+    for i in 1..notes.len() {
+        let mut j = i;
+        while j > 0 && notes[j - 1].at > notes[j].at {
+            notes.swap(j - 1, j);
+            j -= 1;
+        }
     }
-    out.extend_from_slice(&left[i..]);
-    out.extend_from_slice(&right[j..]);
 }
 
 /// What a widget or app told of a box this run. Its name, value and shortcut are ranges of the
@@ -353,6 +357,8 @@ impl Note {
 
 impl AccessNode {
     /// A node of a role and name, with nothing more told.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn plain(id: Id, role: Role, name: String, rect: Rect, parent: Option<usize>) -> AccessNode {
         AccessNode {
             id,
@@ -405,12 +411,19 @@ impl AccessNode {
     }
     /// Each line's first character: as wrapped where its text is laid out, else after each
     /// line break.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn line_starts(&self) -> Vec<u32> {
         if let Some(letters) = &self.letters {
             return letters.lines.clone();
         }
-        let breaks = self.text().chars().enumerate().filter(|(_, letter)| *letter == '\n').map(|(at, _)| at as u32 + 1);
-        std::iter::once(0).chain(breaks).collect()
+        let mut starts = vec![0];
+        for (at, letter) in self.text().chars().enumerate() {
+            if letter == '\n' {
+                starts.push(at as u32 + 1);
+            }
+        }
+        starts
     }
     /// The line (from 0) character `letter` is on. (The text's end is on the last.)
     #[cfg(target_vendor = "apple")]
@@ -424,8 +437,17 @@ impl AccessNode {
         let (starts, count) = (self.line_starts(), self.text().chars().count() as u32);
         Some([*starts.get(line)?, starts.get(line + 1).copied().unwrap_or(count)])
     }
+    /// Number of characters in this node's text.
+    #[cfg(windows)]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn char_count(&self) -> u32 {
+        self.text().chars().count() as u32
+    }
     /// Where character `letter` lies in the window: as drawn (in a document told whole, where
     /// its line lies), else its whole box. Past the end, an empty place after the last.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn letter_rect(&self, letter: u32) -> Rect {
         let Some(letters) = &self.letters else { return self.rect };
         let corner = |place: Rect| place.moved(self.text_rect.x, self.text_rect.y);
@@ -439,47 +461,79 @@ impl AccessNode {
     /// Where characters `from` to `to` show: a rectangle per line, cut to what shows. (An empty
     /// range: the cursor's place there, one unit wide.)
     #[cfg(any(windows, target_os = "ios"))]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn range_rects(&self, [from, to]: [u32; 2]) -> Vec<Rect> {
+        let mut lines = Vec::new();
         if from >= to {
             let at = self.letter_rect(from);
             let caret = rect(at.x, at.y, 1.0, at.h).intersect(self.seen);
-            return if caret.is_empty() { Vec::new() } else { vec![caret] };
+            if !caret.is_empty() {
+                lines.push(caret);
+            }
+            return lines;
         }
         let starts = self.line_starts();
         // (A document told whole has one place a line: one letter of the line says it.)
         let by_line = self.letters.as_ref().is_some_and(|letters| !letters.text.is_empty());
-        let mut lines = Vec::new();
-        for (line, start) in starts.iter().enumerate() {
+        for (line, &start) in starts.iter().enumerate() {
             let end = starts.get(line + 1).copied().unwrap_or(u32::MAX);
-            let (first, last) = ((*start).max(from), end.min(to));
-            let spans = (first..last).take(if by_line { 1 } else { usize::MAX }).map(|letter| self.letter_rect(letter)).reduce(|one, other| one.union(other));
-            lines.extend(spans.map(|span| span.intersect(self.seen)).filter(|span| !span.is_empty()));
+            let span = self.line_span(start.max(from), end.min(to), by_line).intersect(self.seen);
+            if !span.is_empty() {
+                lines.push(span);
+            }
         }
         lines
+    }
+    /// The bounding rect of characters `first..last` on one line (empty if `first >= last`).
+    #[cfg(any(windows, target_os = "ios"))]
+    fn line_span(&self, first: u32, last: u32, by_line: bool) -> Rect {
+        let limit = if by_line { (first + 1).min(last) } else { last };
+        let mut span = Rect::EMPTY;
+        for letter in first..limit {
+            let r = self.letter_rect(letter);
+            span = if letter == first { r } else { span.union(r) };
+        }
+        span
     }
     /// The characters that show: from the first to one past the last. (A document's told
     /// whole: all.)
     #[cfg(any(windows, target_os = "macos"))]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn shown_letters(&self) -> [u32; 2] {
-        let count = self.text().chars().count() as u32;
-        let Some(letters) = self.letters.as_ref().filter(|letters| letters.text.is_empty()) else { return [0, count] };
-        let shows = |place: &Rect| !place.moved(self.text_rect.x, self.text_rect.y).grow(0.5).intersect(self.seen).is_empty();
-        let first = letters.places.iter().position(shows).unwrap_or(0);
-        let last = letters.places.iter().rposition(shows).map_or(first, |last| last + 1);
-        [first as u32, last as u32]
+        let Some(letters) = self.letters.as_ref().filter(|letters| letters.text.is_empty()) else {
+            return [0, self.text().chars().count() as u32];
+        };
+        let (tx, ty, s) = (self.text_rect.x, self.text_rect.y, self.seen);
+        if s.w <= 0.0 || s.h <= 0.0 {
+            return [0, 0];
+        }
+        let (mut first, mut last) = (None, 0u32);
+        for (i, p) in letters.places.iter().enumerate() {
+            if p.x + tx - 0.5 < s.x + s.w && p.x + tx + p.w + 0.5 > s.x && p.y + ty - 0.5 < s.y + s.h && p.y + ty + p.h + 0.5 > s.y {
+                first = first.or(Some(i as u32));
+                last = i as u32 + 1;
+            }
+        }
+        [first.unwrap_or(0), last]
     }
     /// The character at a point in the window, or nearest it on the line there. None where
     /// its letters are not known (a document's: only its lines are), or for a point outside it.
     #[cfg(any(not(target_os = "android"), test))]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn letter_at(&self, point: crate::geom::Point) -> Option<u32> {
         let letters = self.letters.as_ref().filter(|letters| letters.text.is_empty() && self.rect.contains(point))?;
-        let near = |place: &Rect| {
-            let place = place.moved(self.text_rect.x, self.text_rect.y);
-            let (dx, dy) = ((place.x - point.x).max(point.x - place.right()).max(0.0), (place.y - point.y).max(point.y - place.bottom()).max(0.0));
-            (dy, dx)
-        };
-        let nearest = letters.places.iter().enumerate().min_by(|(_, one), (_, other)| near(one).partial_cmp(&near(other)).unwrap_or(std::cmp::Ordering::Equal));
-        nearest.map(|(at, _)| at as u32)
+        let mut best: Option<(f32, f32, u32)> = None;
+        for (i, place) in letters.places.iter().enumerate() {
+            let p = place.moved(self.text_rect.x, self.text_rect.y);
+            let (dx, dy) = ((p.x - point.x).max(point.x - p.right()).max(0.0), (p.y - point.y).max(point.y - p.bottom()).max(0.0));
+            if best.is_none_or(|(bdy, bdx, _)| dy < bdy || (dy == bdy && dx < bdx)) {
+                best = Some((dy, dx, i as u32));
+            }
+        }
+        best.map(|(.., at)| at)
     }
     /// The text unit a reader moves to from character `from`: the next one forward, or the one
     /// before; from its first character to one past its last. None at the end.
@@ -505,9 +559,8 @@ impl AccessNode {
         (range[0] < count).then_some(range)
     }
 
-    /// For the column heading the rows are sorted by: the direction, in the word both Windows
-    /// and Linux use.
-    #[cfg(any(windows, all(unix, not(any(target_vendor = "apple", target_os = "android")))))]
+    /// For the column heading the rows are sorted by: the direction, in the word Linux uses.
+    #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
     pub(crate) fn sort_word(&self) -> Option<&'static str> {
         self.sorted.map(|down| if down { "descending" } else { "ascending" })
     }
@@ -637,15 +690,23 @@ pub(crate) fn letter_at_unit(text: &str, unit: u32) -> u32 {
 }
 
 /// The text in a box and its descendants, piece after piece, up to `most` pieces.
+#[cold]
+#[inline(never)]
 fn words_in(tree: &Tree, at: u32, most: usize) -> String {
-    let texts = tree.specs[at as usize..tree.specs[at as usize].end as usize].iter().filter_map(|spec| match spec.content {
-        Content::Text { start, end, .. } if start < end => Some(&tree.strings[start as usize..end as usize]),
-        _ => None,
-    });
-    let mut words = String::new();
-    for (nth, text) in texts.take(most).enumerate() {
-        words.push_str(if nth > 0 { ", " } else { "" });
-        words.push_str(text);
+    let (mut words, mut count) = (String::new(), 0);
+    for spec in &tree.specs[at as usize..tree.specs[at as usize].end as usize] {
+        let Content::Text { start, end, .. } = spec.content else { continue };
+        if start >= end {
+            continue;
+        }
+        if count >= most {
+            break;
+        }
+        if count > 0 {
+            words.push_str(", ");
+        }
+        words.push_str(&tree.strings[start as usize..end as usize]);
+        count += 1;
     }
     words
 }
@@ -721,6 +782,56 @@ fn push_text(text: &mut String, piece: &str) -> [u32; 2] {
     [from, text.len() as u32]
 }
 
+type AddCellFn = fn(&mut NodeBuilder<'_>, u32, Rect, Rect, bool, Option<&Note>) -> Option<bool>;
+type SelectRowsFn = fn(&mut [AccessNode], &[(u32, Vec<[u32; 2]>)]);
+type PlaceRadiosFn = fn(&mut [AccessNode], &[Rover]);
+
+/// Optional accessibility tree builders registered on first use of a table, tree, or radio
+/// button so programs without them are built without that code.
+struct TableAccess {
+    add_cell: AddCellFn,
+    name_cells: fn(&mut [AccessNode]),
+    select_rows: SelectRowsFn,
+}
+struct TreeAccess {
+    add_tree: fn(&mut NodeBuilder<'_>, u32, Rect, Rect, bool),
+    place: fn(&mut [AccessNode]),
+}
+
+static TABLE_ACCESS: OnceLock<TableAccess> = OnceLock::new();
+static TREE_ACCESS: OnceLock<TreeAccess> = OnceLock::new();
+static RADIO_ACCESS: OnceLock<PlaceRadiosFn> = OnceLock::new();
+
+#[cold]
+#[inline(never)]
+fn enable_table_access() {
+    TABLE_ACCESS.get_or_init(|| TableAccess { add_cell: |b, at, rect, seen, visible, own| b.add_cell(at, rect, seen, visible, own), name_cells: name_cells_by_content, select_rows });
+}
+
+#[cold]
+#[inline(never)]
+fn enable_tree_access() {
+    TREE_ACCESS.get_or_init(|| TreeAccess { add_tree: |b, at, rect, seen, visible| b.add_tree(at, rect, seen, visible), place: place_tree_items });
+}
+
+#[cold]
+#[inline(never)]
+fn enable_radio_access() {
+    RADIO_ACCESS.get_or_init(|| place_radio_buttons);
+}
+
+/// Registers accessibility tree hooks needed for `role`. Inlined so constant roles like
+/// `Role::Button` compile to nothing.
+#[inline]
+fn register_access_role(role: Role) {
+    match role {
+        Role::Table | Role::TableRow | Role::Cell | Role::ColumnHeader => enable_table_access(),
+        Role::Tree | Role::TreeItem => enable_tree_access(),
+        Role::RadioButton => enable_radio_access(),
+        _ => {}
+    }
+}
+
 /// Updates the accessibility tree after a run (`Ui::update_access_nodes`). Set by the first
 /// call to [`Ui::set_screen_reader`] and reached by nothing else, so a program no screen reader
 /// can listen to is built without it.
@@ -783,16 +894,23 @@ impl AccessWalk<'_> {
             return false;
         }
         let (r, clip) = self.lying.lies(self.tree, at);
-        let (seen, whole) = (r.intersect(clip).intersect(self.window), at > self.shown_whole[0] && at < self.shown_whole[1]);
-        let shown = whole || !self.tree.drawn(at).moved(r.x, r.y).intersect(clip).intersect(self.window).is_empty();
+        let clip_win = clip.intersect(self.window);
+        let (seen, whole) = (r.intersect(clip_win), TABLE_ACCESS.get().is_some() && at > self.shown_whole[0] && at < self.shown_whole[1]);
+        let shown = whole || !self.tree.drawn(at).moved(r.x, r.y).intersect(clip_win).is_empty();
         self.boxes.push((at, r, seen, shown));
+        if TABLE_ACCESS.get().is_some() {
+            self.track_table(at, shown, whole);
+        }
+        self.lying.go_in(self.tree, at, r, clip);
+        true
+    }
+    /// Tracks visible table rows and headings so all their cells count as visible.
+    fn track_table(&mut self, at: u32, shown: bool, whole: bool) {
         let role = self.role_of(at);
         if shown && !whole && (role == Some(Role::TableRow) || at == self.headings) {
             self.shown_whole = [at, self.tree.specs[at as usize].end];
         }
         self.headings = if role == Some(Role::Table) { at + 1 } else { self.headings };
-        self.lying.go_in(self.tree, at, r, clip);
-        true
     }
     /// The role last told of box `at`, if any.
     fn role_of(&mut self, at: u32) -> Option<Role> {
@@ -815,6 +933,8 @@ impl AccessWalk<'_> {
 }
 
 /// The boxes of the accessibility tree (see `AccessWalk`), in window `window`, into `boxes`.
+#[cold]
+#[inline(never)]
 fn walk_access_boxes(visible: &mut VisibleBoxes, boxes: &mut Vec<AccessBox>, tree: &Tree, notes: &[Note], window: Rect) {
     let VisibleBoxes { roots, reader_root: told_from, reader_lying: told, .. } = visible;
     boxes.clear();
@@ -850,7 +970,10 @@ fn same_nodes(one: &[AccessNode], other: &[AccessNode]) -> bool {
 fn misspellings(spelling: &Spelling, role: Role, id: Id, typed: &str) -> Vec<[u32; 2]> {
     let Some(hooks) = spelling.hooks().filter(|_| role == Role::TextBox) else { return Vec::new() };
     let letters = |byte: usize| typed.get(..byte).map_or(0, |before| before.chars().count()) as u32;
-    let mut wrong: Vec<[u32; 2]> = (hooks.wrong)(spelling, id).into_iter().map(|word| [letters(word.start), letters(word.end)]).collect();
+    let mut wrong = Vec::new();
+    for word in (hooks.wrong)(spelling, id) {
+        wrong.push([letters(word.start), letters(word.end)]);
+    }
     wrong.dedup();
     wrong
 }
@@ -929,7 +1052,7 @@ impl<'a> NodeBuilder<'a> {
         // A cell with only text is all; else its content is inside it. (A note told as a cell
         // is the cell's own: its name and the part of a selection in it.)
         let own = note.filter(|note| note.role == Role::Cell);
-        if let Some(added) = self.add_cell(at, rect, seen, visible, own) {
+        if let Some(added) = TABLE_ACCESS.get().and_then(|table| (table.add_cell)(self, at, rect, seen, visible, own)) {
             if !added || !self.holds_parts(at + u32::from(own.is_some()), end) {
                 return self.merged = [at, end];
             }
@@ -939,34 +1062,24 @@ impl<'a> NodeBuilder<'a> {
         }
         let Some(role) = self.role_of(note, at) else { return };
         // (Tree items the app put in no tree are told in one: so readers give their levels.)
-        if role == Role::TreeItem && !self.groups.iter().any(|group| self.nodes[group.node as usize].role == Role::Tree) {
-            self.add_tree(at, rect, seen, visible);
+        if let Some(tree) = TREE_ACCESS.get().filter(|_| role == Role::TreeItem && !self.groups.iter().any(|group| self.nodes[group.node as usize].role == Role::Tree)) {
+            (tree.add_tree)(self, at, rect, seen, visible);
         }
         let (name, position) = (self.name_of(note, role, at), self.position_of(note, at));
-        let (value, shortcut, description) = note.map_or(("", "", ""), |note| (self.words_of(note.value), self.words_of(note.shortcut), self.words_of(note.description)));
         let (id, parent) = (self.tree.specs[at as usize].id, self.groups.last().map(|group| group.node as usize));
-        self.nodes.push(AccessNode {
-            id: if id != 0 { id } else { hash(("said", self.last_id, self.since_id)) },
-            value: value.to_string(),
-            shortcut: shortcut.to_string(),
-            description: description.to_string(),
-            on: note.and_then(|note| note.on),
-            expanded: note.and_then(|note| note.expanded),
-            level: note.map_or(0, |note| note.level),
-            value_range: note.and_then(|note| note.value_range),
-            step: note.map_or(0.0, |note| note.step),
-            position,
-            grid: note.and_then(|note| note.grid),
-            sorted: note.and_then(|note| note.sorted),
-            caret: note.and_then(|note| note.caret),
-            focused: id != 0 && id == self.focus,
-            enabled: note.is_none_or(|note| note.enabled),
-            visible,
-            misspelled: misspellings(self.spelling, role, id, value),
-            seen,
-            at,
-            ..AccessNode::plain(0, role, name, rect, parent)
-        });
+        let node_id = if id != 0 { id } else { fold(fold(0x7361_6964, self.last_id), self.since_id as u64) };
+        let mut node = AccessNode::plain(node_id, role, name, rect, parent);
+        (node.position, node.focused, node.visible, node.seen, node.at) = (position, id != 0 && id == self.focus, visible, seen, at);
+        if let Some(note) = note {
+            let value = self.words_of(note.value);
+            set_str(&mut node.value, value);
+            set_str(&mut node.shortcut, self.words_of(note.shortcut));
+            set_str(&mut node.description, self.words_of(note.description));
+            (node.on, node.expanded, node.level) = (note.on, note.expanded, note.level);
+            (node.value_range, node.step, node.grid, node.sorted, node.caret, node.enabled) = (note.value_range, note.step, note.grid, note.sorted, note.caret, note.enabled);
+            node.misspelled = misspellings(self.spelling, role, id, value);
+        }
+        self.nodes.push(node);
         (self.last_id, self.since_id) = if id != 0 { (id, 0) } else { (self.last_id, self.since_id + 1) };
         // (A node apart inside one read as one leaves the rest of that one unread.)
         let columns = note.and_then(|note| note.row).map_or([0; 2], |row| [row[1], row[2]]);
@@ -1004,15 +1117,9 @@ impl<'a> NodeBuilder<'a> {
         let (id, grid) = (hash((self.nodes[row].id, "cell", column)), [self.nodes[row].position.map_or(0, |of| of[0] - 1), track.place]);
         let given = own.map_or("", |note| self.words_of(note.name));
         let name = if given.is_empty() { words_in(self.tree, at, usize::MAX) } else { given.to_string() };
-        self.nodes.push(AccessNode {
-            grid: Some(grid),
-            caret: own.and_then(|note| note.caret),
-            focused: self.focused_cell == Some(at),
-            visible,
-            seen,
-            at,
-            ..AccessNode::plain(id, Role::Cell, name, rect, Some(row))
-        });
+        let mut node = AccessNode::plain(id, Role::Cell, name, rect, Some(row));
+        (node.grid, node.caret, node.focused, node.visible, node.seen, node.at) = (Some(grid), own.and_then(|note| note.caret), self.focused_cell == Some(at), visible, seen, at);
+        self.nodes.push(node);
         self.groups.push(Group { node: self.nodes.len() as u32 - 1, start: at, end: self.tree.specs[at as usize].end, next_column: 0, columns_end: 0 });
         Some(true)
     }
@@ -1029,7 +1136,9 @@ impl<'a> NodeBuilder<'a> {
             end = specs[end as usize].end;
         }
         let (id, within) = (hash((specs[at as usize].id, "tree")), self.groups.last().map(|group| group.node as usize));
-        self.nodes.push(AccessNode { visible, seen, at, ..AccessNode::plain(id, Role::Tree, String::new(), rect, within) });
+        let mut node = AccessNode::plain(id, Role::Tree, String::new(), rect, within);
+        (node.visible, node.seen, node.at) = (visible, seen, at);
+        self.nodes.push(node);
         self.groups.push(Group { node: self.nodes.len() as u32 - 1, start: at, end, next_column: 0, columns_end: 0 });
     }
 
@@ -1076,16 +1185,61 @@ impl<'a> NodeBuilder<'a> {
     /// A node's position in its set: a table row's among all its table's rows; else as told, or
     /// as its long-list row's.
     fn position_of(&mut self, note: Option<&Note>, at: u32) -> Option<[u32; 2]> {
-        let parent = self.groups.last().map(|group| &self.nodes[group.node as usize]);
-        let rows = parent.and_then(|table| table.grid.filter(|_| table.role == Role::Table)).map(|grid| grid[0]);
-        let told = match note.and_then(|note| note.row) {
-            Some([row, ..]) => Some([row + 1, rows.unwrap_or(row + 1)]),
-            None => note.and_then(|note| note.position),
+        let told = if TABLE_ACCESS.get().is_some() {
+            let parent = self.groups.last().map(|group| &self.nodes[group.node as usize]);
+            let rows = parent.and_then(|table| table.grid.filter(|_| table.role == Role::Table)).map(|grid| grid[0]);
+            match note.and_then(|note| note.row) {
+                Some([row, ..]) => Some([row + 1, rows.unwrap_or(row + 1)]),
+                None => note.and_then(|note| note.position),
+            }
+        } else {
+            note.and_then(|note| note.position)
         };
         let in_list = self.list_rows.get(self.rows_placed).filter(|(row, _)| *row <= at).map(|(_, of)| *of);
         self.rows_placed += in_list.is_some() as usize;
         told.or(in_list)
     }
+}
+
+/// Copies `src` into empty `dst` when non-empty.
+#[cold]
+#[inline(never)]
+fn set_str(dst: &mut String, src: &str) {
+    if !src.is_empty() {
+        dst.push_str(src);
+    }
+}
+
+/// Appends one copy of `place` per character in `text`.
+#[cold]
+#[inline(never)]
+fn push_copies(places: &mut Vec<Rect>, text: &str, place: Rect) {
+    for _ in text.chars() {
+        places.push(place);
+    }
+}
+
+/// Folds table track and told-selection state into `key`.
+fn hash_table_inputs(mut key: u64, tracks: &[Track], told: &[(u32, Vec<[u32; 2]>)]) -> u64 {
+    for track in tracks {
+        key = fold(key, track.place as u64 | (track.shows as u64) << 32);
+    }
+    for (table, rows) in told {
+        key = fold(key, *table as u64);
+        for &[from, to] in rows {
+            key = fold(key, (from as u64) << 32 | to as u64);
+        }
+    }
+    key
+}
+
+/// Folds a text box's misspelled ranges into `key`.
+fn hash_wrong_words(mut key: u64, at: u32, wrong: &[std::ops::Range<usize>]) -> u64 {
+    key = fold(key, at as u64);
+    for word in wrong {
+        key = fold(key, (word.start as u64) << 32 | word.end as u64);
+    }
+    key
 }
 
 /// The letters of text box `at`, lying at `r`, as `Painter::words` draws them: those it had
@@ -1099,38 +1253,47 @@ fn lay_letters(tree: &Tree, text: &mut dyn TextSystem, scale: f32, (at, r): (u32
     let wide = if side == Align::Start { asked } else { tree.text_width(at, scale).unwrap_or(asked) };
     let whole = [Line { start, end, width: wide }];
     let lines = if wrap { &tree.lines[place.lines.0 as usize..place.lines.1 as usize] } else { &whole[..] };
-    let sizes = [font.size, scale, inside.x, inside.y, inside.w, inside.h, place.line_height].map(f32::to_bits);
-    let key = hash((&tree.strings[start..end], font.face, sizes, side as u8, wrap));
-    let key = lines.iter().fold(key, |key, line| fold(fold(key, (line.start - start) as u64 | ((line.end - start) as u64) << 32), line.width.to_bits() as u64));
+    let mut key = fold(fold(hash(&tree.strings[start..end]), hash(font.face)), (side as u64) | ((wrap as u64) << 8));
+    for v in [font.size, scale, inside.x, inside.y, inside.w, inside.h, place.line_height] {
+        key = fold(key, v.to_bits() as u64);
+    }
+    for line in lines {
+        key = fold(fold(key, (line.start - start) as u64 | ((line.end - start) as u64) << 32), line.width.to_bits() as u64);
+    }
     if let Some(was) = was.filter(|was| was.key == key) {
         return Some(was.clone());
     }
     let (high, before) = (place.line_height.max(1.0), [0.0, 0.5, 1.0, 0.0][side as usize]);
     let top = inside.y + if wrap { 0.0 } else { ((inside.h - place.line_height) / 2.0).max(0.0) };
     let (mut letters, mut edges) = (Letters { key, lines: Vec::new(), places: Vec::new(), first_placed: 0, text: String::new() }, Vec::new());
+    if lines.first().is_none_or(|line| line.start > start) {
+        letters.lines.push(0);
+    }
     // (What a wrap leaves out, a line break or a space, lies at the end of the line before.)
     let (mut done, mut after) = (start, rect(inside.x, top, 0.0, high));
     for (row, line) in lines.iter().enumerate() {
         let y = top + row as f32 * high;
-        letters.places.extend(std::iter::repeat_n(after, tree.strings[done..line.start.max(done)].chars().count()));
+        push_copies(&mut letters.places, &tree.strings[done..line.start.max(done)], after);
         letters.lines.push(letters.places.len() as u32);
-        let paragraph = crate::text::Paragraph::of(&tree.strings[start..end], line.start - start..line.end - start);
+        let paragraph =
+            if cfg!(feature = "right-to-left") { crate::text::Paragraph::of(&tree.strings[start..end], line.start - start..line.end - start) } else { crate::text::Paragraph::whole(false) };
         let leftward = paragraph.right_to_left;
         let x = inside.x + ((inside.w - line.width).max(0.0) * if leftward { 1.0 - before } else { before }).round();
         text.places(&tree.strings[line.start..line.end], font, scale, paragraph, &mut edges);
-        letters.places.extend(edges.iter().map(|[left, right]| rect(x + left, y, right - left, high)));
+        for &[left, right] in &edges {
+            letters.places.push(rect(x + left, y, right - left, high));
+        }
         (after, done) = (rect(if leftward { x } else { x + line.width }, y, 0.0, high), line.end.max(done));
     }
-    letters.places.extend(std::iter::repeat_n(after, tree.strings[done..end].chars().count()));
-    if letters.lines.first() != Some(&0) {
-        letters.lines.insert(0, 0);
-    }
+    push_copies(&mut letters.places, &tree.strings[done..end], after);
     Some(Arc::new(letters))
 }
 
 /// Gives a node read by line and letter its letters, where it shows and its text is one box's:
 /// that box, the first in it holding all of its text (`boxes` start at the node's own). Those
 /// it had (`was`) where laid out alike. (Letters are of use only where they show.)
+#[cold]
+#[inline(never)]
 fn lay_node_letters(node: &mut AccessNode, boxes: &[AccessBox], tree: &Tree, text: &mut dyn TextSystem, scale: f32, was: Option<&Arc<Letters>>) {
     (node.letters, node.text_box, node.text_rect) = (None, 0, Rect::default());
     let (end, wanted) = (tree.specs[node.at as usize].end, node.text());
@@ -1172,7 +1335,6 @@ fn follow_letters(node: &mut AccessNode, boxes: &[AccessBox], tree: &Tree, text:
 }
 
 /// Gives each table its selected rows: as told (`told`, by box), else those of its rows told.
-#[inline(always)]
 fn select_rows(nodes: &mut [AccessNode], told: &[(u32, Vec<[u32; 2]>)]) {
     for table in 0..nodes.len() {
         if nodes[table].role != Role::Table {
@@ -1182,49 +1344,90 @@ fn select_rows(nodes: &mut [AccessNode], told: &[(u32, Vec<[u32; 2]>)]) {
             nodes[table].selected_rows.clone_from(rows);
             continue;
         }
-        let picked = nodes[table + 1..].iter().filter(|row| row.parent == Some(table) && row.role == Role::TableRow && row.on == Some(true));
-        let rows: Vec<[u32; 2]> = picked.filter_map(|row| row.position).map(|[nth, _]| [nth - 1, nth]).collect();
+        let mut rows = Vec::new();
+        for row in &nodes[table + 1..] {
+            if row.parent != Some(table) || row.role != Role::TableRow || row.on != Some(true) {
+                continue;
+            }
+            if let Some([nth, _]) = row.position {
+                rows.push([nth - 1, nth]);
+            }
+        }
         nodes[table].selected_rows = rows;
     }
 }
 
 /// Names each cell without text by its content's names.
-#[inline(always)]
 fn name_cells_by_content(nodes: &mut [AccessNode]) {
     for cell in 0..nodes.len() {
         if nodes[cell].role != Role::Cell || !nodes[cell].name.is_empty() {
             continue;
         }
-        let inner = nodes[cell + 1..].iter().take_while(|inner| inner.parent.is_some_and(|parent| parent >= cell));
-        let names: Vec<&str> = inner.filter(|inner| inner.parent == Some(cell) && !inner.name.is_empty()).map(|inner| inner.name.as_str()).collect();
-        nodes[cell].name = names.join(", ");
+        let mut name = String::new();
+        for inner in &nodes[cell + 1..] {
+            if !inner.parent.is_some_and(|parent| parent >= cell) {
+                break;
+            }
+            if inner.parent != Some(cell) || inner.name.is_empty() {
+                continue;
+            }
+            if !name.is_empty() {
+                name.push_str(", ");
+            }
+            name.push_str(&inner.name);
+        }
+        nodes[cell].name = name;
     }
+}
+
+/// Counts siblings of the same `parent` and `level` adjacent in `slice` (`rev` walks backward).
+fn count_tree_siblings(slice: &[AccessNode], parent: Option<usize>, level: u32, rev: bool) -> u32 {
+    let (mut count, len) = (0u32, slice.len());
+    for step in 0..len {
+        let other = &slice[if rev { len - 1 - step } else { step }];
+        if other.role != Role::TreeItem || other.parent != parent {
+            continue;
+        }
+        if other.level < level {
+            break;
+        }
+        count += u32::from(other.level == level);
+    }
+    count
 }
 
 /// Places each tree item that did not give its position (a hand-written one) among its
 /// siblings of the same depth under the same parent.
-#[inline(always)]
 fn place_tree_items(nodes: &mut [AccessNode]) {
     for item in 0..nodes.len() {
         if nodes[item].role != Role::TreeItem || nodes[item].position.is_some() {
             continue;
         }
         let (level, parent) = (nodes[item].level, nodes[item].parent);
-        let beside = |other: &&AccessNode| other.role == Role::TreeItem && other.parent == parent;
-        let before = nodes[..item].iter().rev().filter(beside).take_while(|other| other.level >= level).filter(|other| other.level == level).count();
-        let after = nodes[item + 1..].iter().filter(beside).take_while(|other| other.level >= level).filter(|other| other.level == level).count();
-        nodes[item].position = Some([before as u32 + 1, (before + after) as u32 + 1]);
+        let before = count_tree_siblings(&nodes[..item], parent, level, true);
+        let after = count_tree_siblings(&nodes[item + 1..], parent, level, false);
+        nodes[item].position = Some([before + 1, before + after + 1]);
     }
 }
 
 /// Places each radio button among its group's radio buttons.
-#[inline(always)]
 fn place_radio_buttons(nodes: &mut [AccessNode], rovers: &[Rover]) {
-    for one in nodes.iter_mut().filter(|one| one.role == Role::RadioButton && one.position.is_none()) {
+    for one in nodes.iter_mut() {
+        if one.role != Role::RadioButton || one.position.is_some() {
+            continue;
+        }
         let Some(group) = rovers.iter().find(|rover| rover.id == one.id && rover.selects).map(|rover| rover.group) else { continue };
-        let mut choices = rovers.iter().filter(|rover| rover.group == group);
-        let (count, nth) = (choices.clone().count(), choices.position(|rover| rover.id == one.id).unwrap_or(0));
-        one.position = Some([nth as u32 + 1, count as u32]);
+        let (mut count, mut nth) = (0u32, 0u32);
+        for rover in rovers {
+            if rover.group != group {
+                continue;
+            }
+            if rover.id == one.id {
+                nth = count;
+            }
+            count += 1;
+        }
+        one.position = Some([nth + 1, count]);
     }
 }
 
@@ -1273,14 +1476,17 @@ impl Ui {
     /// is on (checked, selected, expanded), and a name where its text does not say ("" leaves
     /// it to the text). Called right after the box is made.
     #[doc(alias("accessibility", "aria"))]
+    #[inline]
     pub fn tell(&mut self, of: &Response, role: Role, on: Option<bool>, name: &str) {
         self.keep_note(of, role, on, name, "");
     }
     /// The same for a text box: its purpose and its content.
+    #[inline]
     pub fn tell_text(&mut self, of: &Response, name: &str, value: &str) {
         self.keep_note(of, Role::TextBox, None, name, value);
     }
     /// The same for a combo box: its chosen item.
+    #[inline]
     pub fn tell_choice(&mut self, of: &Response, open: bool, chosen: &str) {
         self.keep_note(of, Role::ComboBox, Some(open), "", chosen);
     }
@@ -1365,6 +1571,9 @@ impl Ui {
     /// Adds to the last told element, a tree item: its depth (1 at the top), and whether its
     /// children show (none for an item without).
     pub fn tell_tree_item(&mut self, level: usize, open: Option<bool>) {
+        register_access_role(Role::TreeItem);
+        #[cfg(windows)]
+        crate::uia::register_role(Role::TreeItem, open);
         if let Some(note) = self.last_note_mut() {
             (note.level, note.expanded) = (level as u32, open);
         }
@@ -1408,6 +1617,9 @@ impl Ui {
     /// Says the next made box is a table row: its index of all rows from 0; the range of the
     /// table's columns in their list; and the table's own note's index.
     pub(crate) fn tell_row(&mut self, row: u32, [first, after]: [u32; 2], table: usize) {
+        register_access_role(Role::TableRow);
+        #[cfg(windows)]
+        crate::uia::register_role(Role::TableRow, None);
         let (at, end) = (self.tree.specs.len() as u32, self.noted.len() as u32);
         let note = Note { row: Some([row, first, after, table as u32]), ..Note::new(at, Role::TableRow, [end; 2], [end; 2], self.enabled) };
         self.notes.push(note);
@@ -1445,7 +1657,11 @@ impl Ui {
     }
     /// Retells box `of`, already told (as a text box, or by its name), as of `role` with a
     /// value, minimum and maximum. (A number box is a spin button.)
+    #[inline]
     pub(crate) fn retell_as_value(&mut self, of: &Response, role: Role, range: [f32; 3]) {
+        register_access_role(role);
+        #[cfg(windows)]
+        crate::uia::register_role(role, None);
         let Ui { notes, tree, listening, .. } = self;
         if let Some(note) = notes.iter_mut().rev().find(|note| *listening && tree.specs[note.at as usize].id == of.id) {
             (note.role, note.value_range) = (role, Some(range));
@@ -1475,7 +1691,15 @@ impl Ui {
         }
     }
     /// Notes box `of`'s role, state, name and value, while a screen reader listens.
+    #[inline]
     pub(crate) fn keep_note(&mut self, of: &Response, role: Role, on: Option<bool>, name: &str, value: &str) {
+        register_access_role(role);
+        #[cfg(windows)]
+        crate::uia::register_role(role, on);
+        self.push_note(of, role, on, name, value);
+    }
+    #[inline(never)]
+    fn push_note(&mut self, of: &Response, role: Role, on: Option<bool>, name: &str, value: &str) {
         let Some(at) = self.noted_box(of) else { return };
         let (name, value) = (push_text(&mut self.noted, name), push_text(&mut self.noted, value));
         self.notes.push(Note { on, ..Note::new(at, role, name, value, self.enabled) });
@@ -1496,6 +1720,8 @@ impl Ui {
 
     /// Updates the nodes after a run, while a screen reader listens. Where nothing they are
     /// built from changed, they are kept; where only boxes moved, they are moved.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn update_access_nodes(&mut self) {
         let key = self.inputs_hash();
         let mut cache = self.visible_boxes.access_cache.pop().unwrap_or_default();
@@ -1539,19 +1765,29 @@ impl Ui {
     fn inputs_hash(&self) -> u64 {
         let Ui { tree, visible_boxes: survey, focus, grids, tracks, rovers, access_rows: rows_told, notes, asks, layout_key, table_reading, scale, .. } = self;
         let mut key = fold(fold(fold(*layout_key, scale.to_bits() as u64), *focus), grids.keyed_box().map_or(u64::MAX, u64::from));
-        key = tree.specs.iter().fold(key, |key, spec| fold(key, spec.id));
-        key = survey.roots.get(survey.reader_root..).unwrap_or_default().iter().fold(key, |key, root| fold(key, *root as u64));
-        key = tracks.iter().fold(key, |key, track| fold(key, track.place as u64 | (track.shows as u64) << 32));
-        key = rovers.iter().fold(key, |key, rover| fold(fold(fold(key, rover.id), rover.group), rover.selects as u64));
-        key = rows_told.iter().fold(key, |key, (row, [nth, count])| fold(fold(key, *row as u64), (*nth as u64) << 32 | *count as u64));
-        for (table, rows) in &table_reading.told {
-            key = rows.iter().fold(fold(key, *table as u64), |key, [from, to]| fold(key, (*from as u64) << 32 | *to as u64));
+        for spec in &tree.specs {
+            key = fold(key, spec.id);
+        }
+        for &root in survey.roots.get(survey.reader_root..).unwrap_or_default() {
+            key = fold(key, root as u64);
+        }
+        if TABLE_ACCESS.get().is_some() {
+            key = hash_table_inputs(key, tracks, &table_reading.told);
+        }
+        if RADIO_ACCESS.get().is_some() {
+            for rover in rovers {
+                key = fold(fold(fold(key, rover.id), rover.group), rover.selects as u64);
+            }
+        }
+        for &(row, [nth, count]) in rows_told {
+            key = fold(fold(key, row as u64), (nth as u64) << 32 | count as u64);
         }
         // (Misspellings are found apart from the run: in every text box.)
         let Some(hooks) = asks.spelling.hooks() else { return key };
-        for note in notes.iter().filter(|note| note.role == Role::TextBox) {
-            let wrong = (hooks.wrong)(&asks.spelling, tree.specs[note.at as usize].id);
-            key = wrong.iter().fold(fold(key, note.at as u64), |key, word| fold(key, (word.start as u64) << 32 | word.end as u64));
+        for note in notes {
+            if note.role == Role::TextBox {
+                key = hash_wrong_words(key, note.at, &(hooks.wrong)(&asks.spelling, tree.specs[note.at as usize].id));
+            }
         }
         key
     }
@@ -1598,7 +1834,12 @@ impl Ui {
             ..
         } = self;
         sort_notes(notes);
-        let old: Vec<(Id, Arc<Letters>)> = nodes.iter().filter_map(|node| Some((node.id, node.letters.clone()?))).collect();
+        let mut old = Vec::new();
+        for node in nodes.iter() {
+            if let Some(letters) = &node.letters {
+                old.push((node.id, letters.clone()));
+            }
+        }
         nodes.clear();
         *visible = OnceCell::new();
         walk_access_boxes(survey, boxes, tree, notes, window);
@@ -1619,15 +1860,23 @@ impl Ui {
             since_id: 0,
         };
         boxes.iter().for_each(|&one| builder.add(one));
-        name_cells_by_content(nodes);
-        place_tree_items(nodes);
-        place_radio_buttons(nodes, rovers);
+        if let Some(table) = TABLE_ACCESS.get() {
+            (table.name_cells)(nodes);
+        }
+        if let Some(tree) = TREE_ACCESS.get() {
+            (tree.place)(nodes);
+        }
+        if let Some(place_radios) = RADIO_ACCESS.get() {
+            place_radios(nodes, rovers);
+        }
         lay_all_letters(nodes, &old, boxes, tree, text.as_mut(), *scale);
         // (Vertical text is drawn as shapes: it tells where its letters are itself.)
         if let Some(vertical) = crate::vertical_paragraph::VERTICAL.get() {
             (vertical.tell_letters)(writings, nodes, boxes);
         }
-        select_rows(nodes, &table_reading.told);
+        if let Some(table) = TABLE_ACCESS.get() {
+            (table.select_rows)(nodes, &table_reading.told);
+        }
         // (Documents are told whole by their own code: see `markdown_view::WHOLE`.)
         if let Some(tell) = crate::markdown_view::WHOLE.get() {
             tell(writings, nodes);

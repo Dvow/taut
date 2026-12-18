@@ -406,7 +406,7 @@ unsafe fn named(dc: isize, name: &str, weight: i32, italic: bool) -> Option<isiz
     let mut put = [0u16; 64];
     // SAFETY: as the caller promises; GDI writes at most the name buffer's length.
     unsafe {
-        let font = CreateFontW(-MEASURED, 0, 0, 0, weight, italic as u32, 0, 0, 1, 0, 0, 0, 0, wide(name).as_ptr());
+        let font = CreateFontW(-MEASURED, 0, 0, 0, weight, italic as u32, 0, 0, 1, 0, 0, 0, 0, crate::windows::wide(name).as_ptr());
         let before = SelectObject(dc, font);
         let long = GetTextFaceW(dc, put.len() as i32, put.as_mut_ptr()).clamp(0, put.len() as i32) as usize;
         if String::from_utf16_lossy(&put[..long]).trim_end_matches('\0').eq_ignore_ascii_case(name) {
@@ -807,12 +807,6 @@ struct Listed {
     script: [u16; 32],
 }
 
-/// Text as Windows reads it: NUL-terminated UTF-16.
-#[cfg(windows)]
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
-
 /// Text Windows wrote, up to its NUL.
 #[cfg(windows)]
 fn narrow(text: &[u16]) -> String {
@@ -852,7 +846,7 @@ unsafe extern "system" fn each(font: *const Listed, _: *const u8, kind: u32, lis
 /// A `HKEY_LOCAL_MACHINE` string value, as lines.
 #[cfg(windows)]
 fn registry(under: &str, name: &str) -> Option<Vec<String>> {
-    let (under, name, mut bytes) = (wide(under), wide(name), 0u32);
+    let (under, name, mut bytes) = (crate::windows::wide(under), crate::windows::wide(name), 0u32);
     // SAFETY: Windows is first asked the value's size, then writes it into a buffer that size.
     // (0x22: RRF_RT_REG_SZ | RRF_RT_REG_MULTI_SZ.)
     unsafe {
@@ -1108,7 +1102,7 @@ impl Learned {
         // font has replaced it there. Windows writes the chosen font's name into the buffer it
         // is told of.
         let font = unsafe {
-            let font = CreateFontW(-MEASURED, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide(name).as_ptr());
+            let font = CreateFontW(-MEASURED, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, crate::windows::wide(name).as_ptr());
             SelectObject(dc, font);
             GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr());
             font

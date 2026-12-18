@@ -722,16 +722,23 @@ impl Fonts {
         let measure = if self.in_forms(handle, font.face, text) { GetTextExtentExPointI } else { GetTextExtentExPointW };
         #[cfg(not(feature = "shaping"))]
         let measure = GetTextExtentExPointW;
-        self.each.resize(self.utf16.len(), 0);
         let mut size = POINT::default();
-        // SAFETY: both buffers are as long as the length passed.
+        let each = if stops.is_some() {
+            self.each.resize(self.utf16.len(), 0);
+            self.each.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+        // SAFETY: `each` is either null or as long as the length passed.
         unsafe {
             SelectObject(self.dc, handle);
-            measure(self.dc, self.utf16.as_ptr(), self.utf16.len() as i32, 0, std::ptr::null_mut(), self.each.as_mut_ptr(), &mut size);
+            measure(self.dc, self.utf16.as_ptr(), self.utf16.len() as i32, 0, std::ptr::null_mut(), each, &mut size);
         }
-        // Windows counts UTF-16 units; a character outside the BMP is two.
-        let ends = text.chars().scan(0, |unit, c| Some(std::mem::replace(unit, *unit + c.len_utf16()) + c.len_utf16() - 1));
-        stops.into_iter().for_each(|stops| stops.extend(ends.clone().map(|end| self.each[end] as f32 / scale)));
+        if let Some(stops) = stops {
+            // Windows counts UTF-16 units; a character outside the BMP is two.
+            let ends = text.chars().scan(0, |unit, c| Some(std::mem::replace(unit, *unit + c.len_utf16()) + c.len_utf16() - 1));
+            stops.extend(ends.map(|end| self.each[end] as f32 / scale));
+        }
         size.x as f32 / scale
     }
 
@@ -825,6 +832,9 @@ impl GdiText {
     /// Draws a line of text in one font with its top left at (`x`, `y`), within pixel rows
     /// `rows`.
     fn draw_one(&mut self, canvas: &mut Canvas, text: &str, [x, y]: [f32; 2], font: Font, color: Color, rows: [i32; 2]) {
+        if text.is_empty() || color.is_none() {
+            return;
+        }
         let scale = canvas.scale();
         let (handle, _) = self.fonts.font(font, scale);
         self.fonts.utf16.clear();
@@ -853,6 +863,9 @@ impl GdiText {
         let dc = self.strip.dc;
         let (origin, [left, top, right, bottom]) = (canvas.origin(), canvas.clip_pixels());
         let clip = [left, top.max(rows[0]), right, bottom.min(rows[1])];
+        if clip[0] >= clip[2] || clip[1] >= clip[3] {
+            return;
+        }
         let ink = color.0;
         #[cfg(feature = "gpu-draw")]
         let px = (font.size * canvas.scale()).round() as i32;
@@ -880,13 +893,29 @@ impl GdiText {
     }
 }
 
-/// A glyph rasterized once at one size: its coverage.
+/// A glyph rasterized once at one size: its coverage sits in `SystemText::cover`.
+#[derive(Clone, Copy)]
 struct Glyph {
-    width: usize,
+    start: u32,
+    width: u32,
+    height: u32,
     left: i32,
     top: i32,
     advance: i32,
-    cover: Vec<u8>,
+}
+
+/// Direct-indexed ASCII glyph slots (`0x20..0x7f`) for one `(Face, px)` pair: `u32::MAX` means
+/// not yet rasterized, else an index into `SystemText::glyphs`.
+struct AsciiGlyphs {
+    key: (Face, i32),
+    slots: [u32; 96],
+}
+
+/// Slot `0..96` for printable ASCII `0x20..0x7f`.
+#[inline(always)]
+fn ascii_slot(letter: char) -> Option<usize> {
+    let slot = (letter as u32).wrapping_sub(0x20);
+    (slot < 96).then_some(slot as usize)
 }
 
 /// Text for a [`Surface`](crate::Surface): Windows' fonts, each glyph rasterized once by
@@ -895,7 +924,10 @@ struct Glyph {
 /// needs.
 pub struct SystemText {
     fonts: Fonts,
-    glyphs: HashMap<Pictured, Glyph>,
+    glyphs: Vec<Glyph>,
+    cover: Vec<u8>,
+    other: HashMap<Pictured, u32>,
+    ascii: Vec<AsciiGlyphs>,
 }
 
 /// A glyph picture's key: face, size, character; and with `shaping`, the glyph of its language
@@ -909,41 +941,210 @@ impl SystemText {
     /// The system's text: Segoe UI, and the first monospaced font installed. Nothing where
     /// Windows gives no DC to measure and draw with (when the program holds all the GDI objects
     /// Windows allows).
+    #[cold]
     pub fn new() -> Option<Self> {
         // SAFETY: a memory DC of the program's own, for measuring and drawing letters.
         let dc = unsafe { CreateCompatibleDC(0) };
-        (dc != 0).then(|| SystemText { fonts: Fonts::new(dc), glyphs: HashMap::new() })
+        (dc != 0).then(|| SystemText { fonts: Fonts::new(dc), glyphs: Vec::new(), cover: Vec::new(), other: HashMap::new(), ascii: Vec::new() })
+    }
+
+    /// Drops all cached glyph pictures and lookup tables once the cache reaches `GLYPHS`.
+    #[cold]
+    fn clear_glyphs(&mut self) {
+        self.glyphs = Vec::new();
+        self.cover = Vec::new();
+        self.other = HashMap::new();
+        self.ascii = Vec::new();
+    }
+
+    /// The coverage slice for cached `glyph`.
+    #[inline(always)]
+    fn glyph_cover(&self, glyph: Glyph) -> &[u8] {
+        let (start, len) = (glyph.start as usize, (glyph.width * glyph.height) as usize);
+        &self.cover[start..start + len]
+    }
+
+    /// Rasterizes one glyph by character code or glyph id and stores it in `self.glyphs`.
+    #[cold]
+    fn raster(&mut self, font: Font, scale: f32, px: i32, code: u32, how: u32) -> u32 {
+        if self.glyphs.len() >= GLYPHS {
+            self.clear_glyphs();
+        }
+        let ((handle, _), dc) = (self.fonts.font(font, scale), self.fonts.dc);
+        // Upright, unscaled, 65 grey levels (`GGO_GRAY8_BITMAP`, 6), rows padded to four bytes.
+        let (mut m, upright) = (GLYPHMETRICS::default(), [0, 1, 0, 0, 0, 0, 0, 1]);
+        // SAFETY: Windows is first asked the glyph picture's size, then draws into a buffer
+        // that size.
+        let shades = unsafe {
+            SelectObject(dc, handle);
+            let size = GetGlyphOutlineW(dc, code, how, &mut m, 0, std::ptr::null_mut(), &upright);
+            let mut shades = vec![0u8; if size == u32::MAX { 0 } else { size as usize }];
+            GetGlyphOutlineW(dc, code, how, &mut m, shades.len() as u32, shades.as_mut_ptr(), &upright);
+            shades
+        };
+        let (width, row) = (m.wide as usize, (m.wide as usize + 3) & !3);
+        let start = self.cover.len() as u32;
+        self.cover.extend(shades.chunks(row.max(1)).take(m.high as usize).flat_map(|row| &row[..width]).map(|shade| (*shade as u32 * 255 / 64) as u8));
+        let len = self.cover.len() - start as usize;
+        let (w, h) = if len == 0 { (0, 0) } else { (width as u32, (len / width) as u32) };
+        // A glyph with no picture still advances the pen.
+        let advance = if shades.is_empty() && m.advance[0] == 0 { px / 3 } else { m.advance[0] as i32 };
+        let idx = self.glyphs.len() as u32;
+        self.glyphs.push(Glyph { start, width: w, height: h, left: m.origin.x, top: m.origin.y, advance });
+        idx
+    }
+
+    /// Finds or inserts the ASCII slot table for `(face, px)`.
+    fn ascii_table(&mut self, key: (Face, i32)) -> usize {
+        if let Some(at) = self.ascii.iter().rposition(|table| table.key == key) {
+            return at;
+        }
+        self.add_ascii_table(key)
+    }
+
+    #[cold]
+    fn add_ascii_table(&mut self, key: (Face, i32)) -> usize {
+        if self.ascii.len() >= 16 {
+            self.ascii.remove(0);
+        }
+        self.ascii.push(AsciiGlyphs { key, slots: [u32::MAX; 96] });
+        self.ascii.len() - 1
+    }
+
+    /// A printable ASCII glyph through the direct-indexed table.
+    fn ascii_glyph(&mut self, font: Font, scale: f32, px: i32, slot: usize, letter: char) -> Glyph {
+        let key = (font.face, px);
+        let table = self.ascii_table(key);
+        let idx = self.ascii[table].slots[slot];
+        if idx != u32::MAX {
+            return self.glyphs[idx as usize];
+        }
+        let idx = self.raster(font, scale, px, letter as u32, 6);
+        let table = self.ascii_table(key);
+        self.ascii[table].slots[slot] = idx;
+        self.glyphs[idx as usize]
+    }
+
+    /// Index of the ASCII table for `key` if every byte of `bytes` is printable ASCII and already
+    /// rasterized in it.
+    #[inline]
+    fn ascii_ready(&self, bytes: &[u8], key: (Face, i32)) -> Option<usize> {
+        let table = self.ascii.iter().rposition(|t| t.key == key)?;
+        let slots = &self.ascii[table].slots;
+        bytes.iter().all(|&b| b.wrapping_sub(0x20) < 96 && slots[(b - 0x20) as usize] != u32::MAX).then_some(table)
+    }
+
+    /// Ensures every printable ASCII byte in `bytes` is rasterized in the table for `(face, px)`.
+    #[cold]
+    fn fill_ascii(&mut self, bytes: &[u8], font: Font, scale: f32, px: i32) -> usize {
+        // Reserve room for up to 96 ASCII slots so the table stays valid across the whole string.
+        if self.glyphs.len() + 96 > GLYPHS {
+            self.clear_glyphs();
+        }
+        let table = self.ascii_table((font.face, px));
+        for &b in bytes {
+            let slot = (b - 0x20) as usize;
+            if self.ascii[table].slots[slot] == u32::MAX {
+                let idx = self.raster(font, scale, px, b as u32, 6);
+                self.ascii[table].slots[slot] = idx;
+            }
+        }
+        table
+    }
+
+    /// Draws printable ASCII `bytes` whose glyphs are already in `self.ascii[table]`.
+    fn draw_ascii(&self, canvas: &mut Canvas, bytes: &[u8], [mut pen, line]: [i32; 2], table: usize, color: Color) {
+        let ([cx0, cy0, cx1, cy1], slots) = (canvas.clip_pixels(), &self.ascii[table].slots);
+        let (glyphs, cover) = (&self.glyphs, &self.cover);
+        for &b in bytes {
+            let g = glyphs[slots[(b - 0x20) as usize] as usize];
+            let (gx, gy, w, h) = (pen + g.left, line - g.top, g.width as i32, g.height as i32);
+            pen += g.advance;
+            if w == 0 || gx >= cx1 || gx + w <= cx0 || gy >= cy1 || gy + h <= cy0 {
+                continue;
+            }
+            let (start, len) = (g.start as usize, (g.width * g.height) as usize);
+            canvas.cover(gx, gy, g.width as usize, &cover[start..start + len], color);
+        }
+    }
+
+    /// Cold path for `SystemText::draw`: fills missing ASCII glyphs or draws non-ASCII/shaped text.
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_miss(&mut self, canvas: &mut Canvas, text: &str, at: [i32; 2], font: Font, scale: f32, px: i32, color: Color, reach: [i32; 2], #[cfg(feature = "shaping")] forms: Option<Vec<[u16; 2]>>) {
+        #[cfg(feature = "shaping")]
+        let plain = forms.is_none();
+        #[cfg(not(feature = "shaping"))]
+        let plain = true;
+        if plain && text.bytes().all(|b| b.wrapping_sub(0x20) < 96) {
+            let table = self.fill_ascii(text.as_bytes(), font, scale, px);
+            return self.draw_ascii(canvas, text.as_bytes(), at, table, color);
+        }
+        #[cfg(feature = "shaping")]
+        self.draw_general(canvas, text, at, font, scale, color, reach, forms);
+        #[cfg(not(feature = "shaping"))]
+        self.draw_general(canvas, text, at, font, scale, color, reach);
+    }
+
+    /// Draws non-ASCII, control, or shaped text character by character.
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_general(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &str,
+        [mut pen, line]: [i32; 2],
+        font: Font,
+        scale: f32,
+        color: Color,
+        [ascent, descent]: [i32; 2],
+        #[cfg(feature = "shaping")] forms: Option<Vec<[u16; 2]>>,
+    ) {
+        #[cfg(feature = "shaping")]
+        let mut forms = forms.unwrap_or_default().into_iter();
+        for letter in text.chars() {
+            // A letter the face's font lacks comes from its fallback, kept within the line.
+            let face = Font { face: crate::system_fonts::face_for(font.face, letter), ..font };
+            #[cfg(feature = "shaping")]
+            let glyph = self.glyph(face, scale, letter, forms.next().map_or(0, |[own, form]| if form == own { 0 } else { form }));
+            #[cfg(not(feature = "shaping"))]
+            let glyph = self.glyph(face, scale, letter);
+            let cover = self.glyph_cover(glyph);
+            let (top, cover) = if face.face == font.face || !cfg!(feature = "fallback-fonts") {
+                (glyph.top, cover)
+            } else {
+                crate::system_fonts::within_line(glyph.top, glyph.width as usize, cover, [ascent, descent])
+            };
+            if glyph.width != 0 {
+                canvas.cover(pen + glyph.left, line - top, glyph.width as usize, cover, color);
+            }
+            pen += glyph.advance;
+        }
     }
 
     /// A character's glyph picture; with `shaping`, that of glyph `form` where not 0, or where
     /// `letter` is `'\0'` (any glyph by id).
-    fn glyph(&mut self, font: Font, scale: f32, letter: char, #[cfg(feature = "shaping")] form: u16) -> &Glyph {
-        let ((handle, _), px, dc) = (self.fonts.font(font, scale), (font.size * scale).round() as i32, self.fonts.dc);
+    fn glyph(&mut self, font: Font, scale: f32, letter: char, #[cfg(feature = "shaping")] form: u16) -> Glyph {
+        let px = (font.size * scale).round() as i32;
         // (A glyph is asked for by its id with `GGO_GLYPH_INDEX`, 0x80.)
         #[cfg(feature = "shaping")]
-        let by_id = form != 0 || letter == '\0';
-        #[cfg(feature = "shaping")]
-        let (key, code, how) = ((font.face, px, letter, form), if by_id { form as u32 } else { letter as u32 }, if by_id { 6 | 0x80 } else { 6 });
+        let (by_id, key) = (form != 0 || letter == '\0', (font.face, px, letter, form));
         #[cfg(not(feature = "shaping"))]
-        let (key, code, how) = ((font.face, px, letter), letter as u32, 6);
-        cached(&mut self.glyphs, GLYPHS, key, || {
-            // Upright, unscaled, 65 grey levels (`GGO_GRAY8_BITMAP`, 6), rows padded to four
-            // bytes.
-            let (mut m, upright) = (GLYPHMETRICS::default(), [0, 1, 0, 0, 0, 0, 0, 1]);
-            // SAFETY: Windows is first asked the glyph picture's size, then draws into a buffer
-            // that size.
-            let shades = unsafe {
-                SelectObject(dc, handle);
-                let size = GetGlyphOutlineW(dc, code, how, &mut m, 0, std::ptr::null_mut(), &upright);
-                let mut shades = vec![0u8; if size == u32::MAX { 0 } else { size as usize }];
-                GetGlyphOutlineW(dc, code, how, &mut m, shades.len() as u32, shades.as_mut_ptr(), &upright);
-                shades
-            };
-            let (width, row) = (m.wide as usize, (m.wide as usize + 3) & !3);
-            let cover = shades.chunks(row.max(1)).take(m.high as usize).flat_map(|row| &row[..width]).map(|shade| (*shade as u32 * 255 / 64) as u8).collect();
-            // A glyph with no picture still advances the pen.
-            Glyph { width, left: m.origin.x, top: m.origin.y, advance: if shades.is_empty() && m.advance[0] == 0 { px / 3 } else { m.advance[0] as i32 }, cover }
-        })
+        let (by_id, key) = (false, (font.face, px, letter));
+        let slot = if by_id { None } else { ascii_slot(letter) };
+        if let Some(slot) = slot {
+            return self.ascii_glyph(font, scale, px, slot, letter);
+        }
+        if let Some(&idx) = self.other.get(&key) {
+            return self.glyphs[idx as usize];
+        }
+        #[cfg(feature = "shaping")]
+        let (code, how) = if by_id { (form as u32, 6 | 0x80) } else { (letter as u32, 6) };
+        #[cfg(not(feature = "shaping"))]
+        let (code, how) = (letter as u32, 6);
+        let idx = self.raster(font, scale, px, code, how);
+        cached(&mut self.other, GLYPHS, key, || idx);
+        self.glyphs[idx as usize]
     }
 }
 
@@ -978,28 +1179,28 @@ impl TextSystem for SystemText {
     }
 
     fn draw(&mut self, canvas: &mut Canvas, text: &str, x: f32, y: f32, font: Font, color: Color) {
+        if text.is_empty() || color.is_none() {
+            return;
+        }
         let scale = canvas.scale();
+        let px = (font.size * scale).round() as i32;
         let metrics = self.fonts.font(font, scale).1;
         let [ascent, descent] = [metrics.ascent, metrics.descent].map(|reach| (reach * scale).round() as i32);
-        let (mut pen, line) = ((x * scale).round() as i32, (y * scale).round() as i32 + ascent);
+        let at = [(x * scale).round() as i32, (y * scale).round() as i32 + ascent];
         // (The language's forms, where the line takes some: each in the face's own font.)
         #[cfg(feature = "shaping")]
-        let mut forms = self.fonts.forms.glyphs(font.face, text).unwrap_or_default().into_iter();
-        for letter in text.chars() {
-            // A letter the face's font lacks comes from its fallback, kept within the line.
-            let face = Font { face: crate::system_fonts::face_for(font.face, letter), ..font };
-            #[cfg(feature = "shaping")]
-            let glyph = self.glyph(face, scale, letter, forms.next().map_or(0, |[own, form]| if form == own { 0 } else { form }));
-            #[cfg(not(feature = "shaping"))]
-            let glyph = self.glyph(face, scale, letter);
-            let (top, cover) = if face.face == font.face || !cfg!(feature = "fallback-fonts") {
-                (glyph.top, &glyph.cover[..])
-            } else {
-                crate::system_fonts::within_line(glyph.top, glyph.width, &glyph.cover, [ascent, descent])
-            };
-            canvas.cover(pen + glyph.left, line - top, glyph.width, cover, color);
-            pen += glyph.advance;
+        let forms = self.fonts.forms.glyphs(font.face, text);
+        #[cfg(feature = "shaping")]
+        let plain = forms.is_none();
+        #[cfg(not(feature = "shaping"))]
+        let plain = true;
+        if plain && let Some(table) = self.ascii_ready(text.as_bytes(), (font.face, px)) {
+            return self.draw_ascii(canvas, text.as_bytes(), at, table, color);
         }
+        #[cfg(feature = "shaping")]
+        self.draw_miss(canvas, text, at, font, scale, px, color, [ascent, descent], forms);
+        #[cfg(not(feature = "shaping"))]
+        self.draw_miss(canvas, text, at, font, scale, px, color, [ascent, descent]);
     }
 
     #[cfg(feature = "shaping")]
@@ -1008,7 +1209,8 @@ impl TextSystem for SystemText {
         let Some(face) = self.fonts.shaped_in(font, scale, (letter, own)) else { return false };
         for (id, [right, down]) in glyphs {
             let glyph = self.glyph(face, scale, '\0', *id);
-            canvas.cover(x + right.round() as i32 + glyph.left, line + down.round() as i32 - glyph.top, glyph.width, &glyph.cover, color);
+            let cover = self.glyph_cover(glyph);
+            canvas.cover(x + right.round() as i32 + glyph.left, line + down.round() as i32 - glyph.top, glyph.width as usize, cover, color);
         }
         true
     }
@@ -1247,6 +1449,7 @@ struct SeeThrough {
 
 impl SeeThrough {
     /// A picture with nothing in it yet.
+    #[cold]
     fn new() -> SeeThrough {
         // SAFETY: a memory DC of the program's own, to hold the picture.
         SeeThrough { dc: unsafe { CreateCompatibleDC(0) }, bitmap: 0, pixels: std::ptr::null_mut(), size: [0; 2] }
@@ -1254,6 +1457,7 @@ impl SeeThrough {
 
     /// Makes the picture `size` pixels if it is not already. Says whether it was remade: then
     /// it is empty and the whole window must be drawn into it.
+    #[cold]
     fn fit(&mut self, size: [i32; 2]) -> bool {
         if size == self.size || size[0] <= 0 || size[1] <= 0 {
             return false;
@@ -1275,6 +1479,7 @@ impl SeeThrough {
 
     /// Redraws the part of an interface in `area` into the picture, on a clear background
     /// (cleared first). (Nothing is drawn while there is no picture.)
+    #[cold]
     fn draw(&mut self, ui: &mut Ui, area: Rect, scale: f32) {
         if self.pixels.is_null() {
             return;
@@ -1291,6 +1496,7 @@ impl SeeThrough {
     /// Has Windows show the window from the picture, `dirty` being what changed: blended over
     /// what is behind by per-pixel alpha (`AC_SRC_ALPHA` and `ULW_ALPHA`, 2). Says whether
     /// Windows did.
+    #[cold]
     fn show(&self, hwnd: HANDLE, dirty: RECT) -> bool {
         let (big, from, blend) = (POINT { x: self.size[0], y: self.size[1] }, POINT::default(), [0, 0, 255, 1]);
         let how = Layered { size: size_of::<Layered>() as u32, screen: 0, at: std::ptr::null(), big: &big, picture: self.dc, from: &from, key: 0, blend: &blend, flags: 2, dirty: &dirty };
@@ -3592,15 +3798,19 @@ impl Clipboard for SystemClipboard {
         put(&[(13, bytes)]);
     }
     /// Pictures and files, once an interface asked for one: see `PicturesAndFiles`.
+    #[cold]
     fn picture(&mut self) -> Option<(usize, Vec<u32>)> {
         (PICTURES_AND_FILES.get()?.picture)(self)
     }
+    #[cold]
     fn set_picture(&mut self, width: usize, pixels: &[u32]) {
         PICTURES_AND_FILES.get().map_or((), |its| (its.set_picture)(self, width, pixels))
     }
+    #[cold]
     fn files(&mut self) -> Vec<PathBuf> {
         PICTURES_AND_FILES.get().map_or(Vec::new(), |its| (its.files)(self))
     }
+    #[cold]
     fn set_files(&mut self, files: &[PathBuf]) {
         PICTURES_AND_FILES.get().map_or((), |its| (its.set_files)(self, files))
     }
@@ -4120,6 +4330,45 @@ pub(crate) mod tests {
         }
         assert!(text.glyphs.len() <= GLYPHS, "{} pictures of letters kept", text.glyphs.len());
         assert_eq!(text.measure("Wide", Font::new(14.0), 1.0, None), first);
+    }
+
+    #[test]
+    fn system_text_ascii_fast_path_matches_general_draw() {
+        let mut fast = SystemText::new().unwrap();
+        let mut slow = SystemText::new().unwrap();
+        let fonts = [Font::new(11.5), Font::new(13.0), Font::new(13.0).bold(), Font::new(13.0).mono(), Font::new(13.0).italic()];
+        let samples = ["", "   ", "Notes", "Save all", "a note with a name", "Open", "Edit", "0123456789 !@#$%^&*()~"];
+        let clips = [None, Some(rect(18.0, 6.0, 80.0, 14.0)), Some(rect(0.0, 0.0, 10.0, 6.0))];
+        for &scale in &[1.0f32, 1.5] {
+            for &font in &fonts {
+                for &color in &[Color::WHITE, Color(0x808b_93ff)] {
+                    for &clip in &clips {
+                        for &sample in &samples {
+                            for pass in 0..2 {
+                                let (w, h) = (260, 48);
+                                let mut got = vec![0xff10_2030u32; w * h];
+                                let mut want = vec![0xff10_2030u32; w * h];
+                                let mut cg = Canvas::new(&mut got, w, h, (0, 0), scale);
+                                let mut cw = Canvas::new(&mut want, w, h, (0, 0), scale);
+                                if let Some(r) = clip {
+                                    cg.clip(r);
+                                    cw.clip(r);
+                                }
+                                fast.draw(&mut cg, sample, -4.0, 4.0, font, color);
+                                let metrics = slow.fonts.font(font, scale).1;
+                                let [ascent, descent] = [metrics.ascent, metrics.descent].map(|reach| (reach * scale).round() as i32);
+                                let at = [(-4.0 * scale).round() as i32, (4.0 * scale).round() as i32 + ascent];
+                                #[cfg(feature = "shaping")]
+                                slow.draw_general(&mut cw, sample, at, font, scale, color, [ascent, descent], None);
+                                #[cfg(not(feature = "shaping"))]
+                                slow.draw_general(&mut cw, sample, at, font, scale, color, [ascent, descent]);
+                                assert_eq!(got, want, "pass={pass} scale={scale} font={font:?} sample={sample:?} clip={clip:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

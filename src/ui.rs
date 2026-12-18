@@ -251,6 +251,8 @@ pub(crate) struct Open {
     pub at: u32,
     /// How many children it has so far.
     pub children: u32,
+    /// `fold(ID_INIT, specs[at].id)`: half-hashed parent id for child ids.
+    pub id_seed: u64,
     /// Closing it closes its parent too: the layer under a dialog's own box.
     pub with_parent: bool,
     /// The index of the layer it lies in.
@@ -555,9 +557,6 @@ pub struct Ui {
     /// it does, nothing is written, only compared.
     pub(crate) text_said: usize,
     pub(crate) same_text: bool,
-    /// The id last asked for ahead of its box: its parent, index, and id. (So the box, when it
-    /// comes, does not recompute it.)
-    pub(crate) ahead: Cell<(u32, u32, Id)>,
     /// Last run's boxes: kept only in debug builds, to check the hashes above.
     #[cfg(debug_assertions)]
     old_specs: Vec<Spec>,
@@ -663,6 +662,8 @@ pub struct Ui {
     pub(crate) reachable: Vec<(u32, Id, u32)>,
     reached: Vec<(u32, Id, u32)>,
     keyed: Vec<bool>,
+    /// Cached index into `reached` for `stop_of`: O(1) while focus stays at the same stop.
+    focus_slot: Cell<usize>,
     /// Found while describing: the scroll boxes, and the box being typed into.
     pub(crate) scrollers: Vec<u32>,
     pub(crate) typed_in: Option<u32>,
@@ -718,7 +719,10 @@ pub struct Ui {
     pub(crate) bar: Vec<(Id, Rect)>,
     pub(crate) scrolls: ById<[f32; 2]>,
     pub(crate) gutters: ById<Gutter>,
-    tweens: ById<Tween>,
+    /// Active `Ui::animate` tweens, kept behind a type-erased pointer so a program without
+    /// animations carries no code to build or drop them.
+    tweens: Option<Box<dyn std::any::Any>>,
+    tweens_retain: Option<fn(&mut dyn std::any::Any)>,
     /// The text being edited.
     pub(crate) edit: Edit,
     /// For the one non-text box being typed into: which box, and the typed text. And a scratch
@@ -831,15 +835,20 @@ impl Ui {
     /// [`LocalClipboard`](crate::LocalClipboard) do.)
     #[cfg_attr(not(feature = "translations"), allow(clippy::let_and_return))]
     pub fn new(text: Box<dyn TextSystem>, clipboard: Box<dyn Clipboard>) -> Self {
+        const EDIT_WORDS: [&str; 7] = ["Cut", "Copy", "Paste", "Select all", "Add to dictionary", "Ignore", "Copy link"];
+        const CODE_WORDS: [&str; 11] = ["Find", "Replace with", "Match case", "Whole word", "Replace", "Replace all", "Go to line", "of", "Next", "Previous", "Close"];
+        const NUMBER_WORDS: [&str; 3] = ["Not a number", "At least", "At most"];
+        let text = crate::bidi::ordered(crate::emoji::in_colour(text));
+        let asks = Default::default();
         #[cfg_attr(not(feature = "translations"), allow(unused_mut))]
         let mut ui = Ui {
             theme: Theme::dark(),
-            edit_words: ["Cut", "Copy", "Paste", "Select all", "Add to dictionary", "Ignore", "Copy link"],
+            edit_words: EDIT_WORDS,
             frame_words: Default::default(),
             frame: Default::default(),
             search_word: "Search",
-            code_words: ["Find", "Replace with", "Match case", "Whole word", "Replace", "Replace all", "Go to line", "of", "Next", "Previous", "Close"],
-            number_words: ["Not a number", "At least", "At most"],
+            code_words: CODE_WORDS,
+            number_words: NUMBER_WORDS,
             locale: None,
             widget_words: Default::default(),
             narrowed: Default::default(),
@@ -854,7 +863,6 @@ impl Ui {
             visible_boxes_key: 0,
             text_said: 0,
             same_text: false,
-            ahead: Cell::new((NONE, 0, 0)),
             #[cfg(debug_assertions)]
             old_specs: Vec::new(),
             stale: true,
@@ -889,7 +897,7 @@ impl Ui {
             hidden: false,
             preferences: Default::default(),
             window_state: Default::default(),
-            text: crate::bidi::ordered(crate::emoji::in_colour(text)),
+            text,
             clipboard,
             scale: 1.0,
             size: Size::default(),
@@ -900,6 +908,7 @@ impl Ui {
             reachable: Vec::new(),
             reached: Vec::new(),
             keyed: Vec::new(),
+            focus_slot: Cell::new(usize::MAX),
             scrollers: Vec::new(),
             typed_in: None,
             pointer_shown: false,
@@ -928,7 +937,8 @@ impl Ui {
             bar: Vec::new(),
             scrolls: ById::default(),
             gutters: ById::default(),
-            tweens: ById::default(),
+            tweens: None,
+            tweens_retain: None,
             edit: Edit::default(),
             entry: (0, String::new()),
             scratch: String::new(),
@@ -974,7 +984,7 @@ impl Ui {
             reader_sets: None,
             announced: Vec::new(),
             edit_room: [0.0; 2],
-            asks: Default::default(),
+            asks,
             system_files: false,
             file_ask: None,
             file_asked: false,
@@ -1294,8 +1304,8 @@ impl Ui {
         // (Which way Tab moved focus holds through all the run's passes: focus the app moved in
         // one reaches a box described before the move, in the next.)
         (self.stretched_to, self.arrowed, self.input.tabbed) = (0, 0, None);
-        if !self.tweens.is_empty() {
-            self.tweens.retain(|_, tween| std::mem::take(&mut tween.asked));
+        if let (Some(tweens), Some(retain)) = (&mut self.tweens, self.tweens_retain) {
+            retain(tweens.as_mut());
         }
         // Requests for a box never described in the run are dropped.
         self.asks.settled();
@@ -1320,7 +1330,6 @@ impl Ui {
         std::mem::swap(&mut self.tree.specs, &mut self.old_specs);
         self.tree.clear();
         self.text_said = 0;
-        self.ahead.set((NONE, 0, 0));
         // Last run's answer is not this run's.
         self.asked = Response::default();
         self.layers.clear();
@@ -1373,6 +1382,7 @@ impl Ui {
     fn root(&mut self, spec: Spec, anchor: Anchor, blocks: bool) {
         let (at, layer) = (self.tree.specs.len() as u32, self.layers.len() as u32);
         self.layout_key = fold(self.layout_key, spec.frame.sum());
+        let id_seed = fold(crate::el::ID_INIT, spec.id);
         self.tree.specs.push(spec);
         self.layers.push(Layer { root: at, anchor, blocks, keys: blocks, depth: 0, height: OVER | layer as u64, rank: 0 });
         #[cfg(debug_assertions)]
@@ -1380,6 +1390,7 @@ impl Ui {
         self.open.push(Open {
             at,
             children: 0,
+            id_seed,
             with_parent: false,
             layer,
             columns: [NONE; 2],
@@ -1826,7 +1837,18 @@ impl Ui {
 
     /// The box index of `id` if focus can reach it now, else `None`.
     fn stop_of(&self, id: Id) -> Option<u32> {
-        self.stops().find(|(stop, _)| *stop == id).map(|(_, at)| at)
+        if id == 0 {
+            return None;
+        }
+        if let Some(&(layer, stop, at)) = self.reached.get(self.focus_slot.get())
+            && stop == id
+            && self.keyed[layer as usize]
+        {
+            return Some(at);
+        }
+        let (slot, (_, _, at)) = self.reached.iter().enumerate().find(|(_, (layer, stop, _))| *stop == id && self.keyed[*layer as usize])?;
+        self.focus_slot.set(slot);
+        Some(*at)
     }
 
     /// The boxes focus can be on now, in Tab order, each with its index: those in the topmost
@@ -2180,7 +2202,7 @@ impl Ui {
 /// a while.
 impl Ui {
     /// The id of the layer being described: its root's.
-    fn layer_id(&self) -> Id {
+    pub(crate) fn layer_id(&self) -> Id {
         let layer = self.open.last().and_then(|open| self.layers.get(open.layer as usize));
         layer.map_or(0, |layer| self.tree.specs[layer.root as usize].id)
     }
@@ -2270,14 +2292,24 @@ impl Ui {
     /// where told when asked again. (With reduced motion, it is there at once.)
     #[doc(alias("animation"))]
     pub fn animate(&mut self, id: Id, target: f32, over: Duration) -> f32 {
+        fn retain_tweens(any: &mut dyn std::any::Any) {
+            if let Some(tweens) = any.downcast_mut::<ById<Tween>>() {
+                tweens.retain(|_, tween| std::mem::take(&mut tween.asked));
+            }
+        }
         // (A NaN or infinite target, or reduced motion: it is there at once, and any transition
         // is forgotten.)
         if !target.is_finite() || self.preferences.current.reduced_motion {
-            self.tweens.remove(&id);
+            if let Some(tweens) = self.tweens.as_deref_mut().and_then(|any| any.downcast_mut::<ById<Tween>>()) {
+                tweens.remove(&id);
+            }
             return target;
         }
         let now = self.now;
-        let tween = self.tweens.entry(id).or_insert(Tween { from: target, to: target, since: now, asked: true });
+        self.tweens_retain = Some(retain_tweens);
+        let any = self.tweens.get_or_insert_with(|| Box::new(ById::<Tween>::default()));
+        let Some(tweens) = any.downcast_mut::<ById<Tween>>() else { return target };
+        let tween = tweens.entry(id).or_insert(Tween { from: target, to: target, since: now, asked: true });
         if tween.to != target {
             *tween = Tween { from: tween.at(now, over), to: target, since: now, asked: true };
         }

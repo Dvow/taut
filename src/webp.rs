@@ -207,74 +207,156 @@ fn picture(bits: &mut Bits, [wide, high]: [usize; 2]) -> Option<Vec<u32>> {
 /// Undoes one transform of a picture `high` pixels high.
 fn undo((kind, wide, with, power): &Change, mut pixels: Vec<u32>, high: usize) -> Vec<u32> {
     let (wide, power) = (*wide, *power);
-    // The block setting for a pixel, from the sub-image.
-    let treated = |at: usize| with[((at / wide) >> power) * wide.div_ceil(1 << power) + ((at % wide) >> power)];
     match kind {
-        0 => unguess(&mut pixels, wide, |at| treated(at) >> 8 & 15),
-        // Red and blue were stored less a multiple of green, and blue less one of red too: the
-        // block gives the signed multipliers.
-        1 => {
-            for (at, pixel) in pixels.iter_mut().enumerate() {
-                let (by, part) = (treated(at), |of: u32, value: u32| ((of as i8 as i32 * value as i8 as i32) >> 5) as u32);
-                let red = (*pixel >> 16).wrapping_add(part(by, *pixel >> 8)) & 255;
-                let blue = pixel.wrapping_add(part(by >> 8, *pixel >> 8)).wrapping_add(part(by >> 16, red)) & 255;
-                *pixel = *pixel & 0xff00_ff00 | red << 16 | blue;
-            }
-        }
+        0 => unguess_blocks(&mut pixels, wide, high, with, power),
+        1 => undo_color(&mut pixels, wide, with, power),
         2 => pixels.iter_mut().for_each(|pixel| *pixel = sum(*pixel, (*pixel >> 8 & 255) * 0x1_0001)),
-        // The indices are in each pixel's green: so many bits per packed pixel. (An index past
-        // the palette is transparent.)
-        _ => {
-            let (bits, narrow) = (8 >> power, wide.div_ceil(1 << power));
-            let number = |at: usize| pixels[at / wide * narrow + ((at % wide) >> power)] >> 8 >> (bits * ((at % wide) & ((1 << power) - 1))) & ((1 << bits) - 1);
-            pixels = (0..wide * high).map(|at| with.get(number(at) as usize).copied().unwrap_or(0)).collect();
-        }
+        _ => pixels = undo_palette(&pixels, wide, high, with, power),
     }
     pixels
 }
 
+/// Undoes the lossless colour transform per block-row so multipliers are loaded once per block.
+fn undo_color(pixels: &mut [u32], wide: usize, with: &[u32], power: u32) {
+    let (step, stride) = (1usize << power, wide.div_ceil(1 << power));
+    for (y, row) in pixels.chunks_exact_mut(wide).enumerate() {
+        let block_row = &with[(y >> power) * stride..];
+        for (bx, span) in row.chunks_mut(step).enumerate() {
+            let by = block_row[bx];
+            let (g2r, g2b, r2b) = (by as i8 as i32, (by >> 8) as i8 as i32, (by >> 16) as i8 as i32);
+            for pixel in span {
+                let g = (*pixel >> 8) as i8 as i32;
+                let red = ((*pixel >> 16) as u8 as i32 + ((g2r * g) >> 5)) & 255;
+                let blue = (*pixel as u8 as i32 + ((g2b * g) >> 5) + ((r2b * red as u8 as i8 as i32) >> 5)) & 255;
+                *pixel = *pixel & 0xff00_ff00 | (red as u32) << 16 | blue as u32;
+            }
+        }
+    }
+}
+
+/// Unpacks palette indices into full pixels (one per pixel, or several packed into green).
+fn undo_palette(pixels: &[u32], wide: usize, high: usize, with: &[u32], power: u32) -> Vec<u32> {
+    if power == 0 {
+        return pixels.iter().map(|&pixel| with.get((pixel >> 8 & 255) as usize).copied().unwrap_or(0)).collect();
+    }
+    let (bits, mask, per, narrow) = (8 >> power, (1u32 << (8 >> power)) - 1, 1usize << power, wide.div_ceil(1 << power));
+    let mut out = vec![0u32; wide * high];
+    for (dst_row, src_row) in out.chunks_exact_mut(wide).zip(pixels.chunks_exact(narrow)) {
+        for (dst_chunk, &packed) in dst_row.chunks_mut(per).zip(src_row) {
+            let mut indices = packed >> 8;
+            for dst in dst_chunk {
+                *dst = with.get((indices & mask) as usize).copied().unwrap_or(0);
+                indices >>= bits;
+            }
+        }
+    }
+    out
+}
+
 /// Two pixels added channel by channel (wrapping mod 256).
+#[inline(always)]
 fn sum(one: u32, other: u32) -> u32 {
     ((one & 0xff00_ff00).wrapping_add(other & 0xff00_ff00) & 0xff00_ff00) | (((one & 0x00ff_00ff) + (other & 0x00ff_00ff)) & 0x00ff_00ff)
+}
+
+/// Channel-wise average of two pixels.
+#[inline(always)]
+fn half_px(one: u32, other: u32) -> u32 {
+    (((one ^ other) & 0xfefe_fefe) >> 1) + (one & other)
+}
+
+/// Select predictor: whichever of `left` and `above` is nearer to `left + above - corner`.
+#[inline(always)]
+fn predict_select(left: u32, above: u32, corner: u32) -> u32 {
+    let diff = |a: u32, b: u32| {
+        let [a0, a1, a2, a3] = a.to_le_bytes();
+        let [b0, b1, b2, b3] = b.to_le_bytes();
+        a0.abs_diff(b0) as u32 + a1.abs_diff(b1) as u32 + a2.abs_diff(b2) as u32 + a3.abs_diff(b3) as u32
+    };
+    if diff(above, corner) < diff(left, corner) { left } else { above }
+}
+
+/// Clamp-add-subtract-full predictor across all four channels.
+#[inline(always)]
+fn predict_clamp_full(left: u32, above: u32, corner: u32) -> u32 {
+    let [l0, l1, l2, l3] = left.to_le_bytes();
+    let [a0, a1, a2, a3] = above.to_le_bytes();
+    let [c0, c1, c2, c3] = corner.to_le_bytes();
+    let ch = |l: u8, a: u8, c: u8| (l as i32 + a as i32 - c as i32).clamp(0, 255) as u8;
+    u32::from_le_bytes([ch(l0, a0, c0), ch(l1, a1, c1), ch(l2, a2, c2), ch(l3, a3, c3)])
+}
+
+/// Clamp-add-subtract-half predictor across all four channels.
+#[inline(always)]
+fn predict_clamp_half(left: u32, above: u32, corner: u32) -> u32 {
+    let [m0, m1, m2, m3] = half_px(left, above).to_le_bytes();
+    let [c0, c1, c2, c3] = corner.to_le_bytes();
+    let ch = |m: u8, c: u8| (m as i32 + (m as i32 - c as i32) / 2).clamp(0, 255) as u8;
+    u32::from_le_bytes([ch(m0, c0), ch(m1, c1), ch(m2, c2), ch(m3, c3)])
+}
+
+/// Undoes one predictor mode over a horizontal span `start..end` within a row (where `start >= wide + 1`).
+fn unguess_span(pixels: &mut [u32], wide: usize, start: usize, end: usize, rule: u32) {
+    match rule {
+        0 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], 0xff00_0000)),
+        1 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], pixels[at - 1])),
+        2 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], pixels[at - wide])),
+        3 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], pixels[at - wide + 1])),
+        4 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], pixels[at - wide - 1])),
+        5 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], half_px(half_px(pixels[at - 1], pixels[at - wide + 1]), pixels[at - wide]))),
+        6 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], half_px(pixels[at - 1], pixels[at - wide - 1]))),
+        7 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], half_px(pixels[at - 1], pixels[at - wide]))),
+        8 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], half_px(pixels[at - wide - 1], pixels[at - wide]))),
+        9 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], half_px(pixels[at - wide], pixels[at - wide + 1]))),
+        10 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], half_px(half_px(pixels[at - 1], pixels[at - wide - 1]), half_px(pixels[at - wide], pixels[at - wide + 1])))),
+        11 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], predict_select(pixels[at - 1], pixels[at - wide], pixels[at - wide - 1]))),
+        12 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], predict_clamp_full(pixels[at - 1], pixels[at - wide], pixels[at - wide - 1]))),
+        13 => (start..end).for_each(|at| pixels[at] = sum(pixels[at], predict_clamp_half(pixels[at - 1], pixels[at - wide], pixels[at - wide - 1]))),
+        _ => (start..end).for_each(|at| pixels[at] = sum(pixels[at], 0xff00_0000)),
+    }
+}
+
+/// Undoes block-wise prediction: dispatches the mode once per block-row span instead of per pixel.
+fn unguess_blocks(pixels: &mut [u32], wide: usize, high: usize, with: &[u32], power: u32) {
+    if pixels.is_empty() {
+        return;
+    }
+    pixels[0] = sum(pixels[0], 0xff00_0000);
+    for x in 1..wide {
+        pixels[x] = sum(pixels[x], pixels[x - 1]);
+    }
+    let stride = wide.div_ceil(1 << power);
+    for y in 1..high {
+        let row = y * wide;
+        pixels[row] = sum(pixels[row], pixels[row - wide]);
+        let (block_row, mut x) = ((y >> power) * stride, 1usize);
+        while x < wide {
+            let rule = with[block_row + (x >> power)] >> 8 & 15;
+            let end = (((x >> power) + 1) << power).min(wide);
+            unguess_span(pixels, wide, row + x, row + end, rule);
+            x = end;
+        }
+    }
 }
 
 /// Undoes prediction: each pixel was stored as its difference from one of fourteen predictors,
 /// which `rule` gives per position. The neighbours are left, above, above-left and above-right;
 /// the first row has only left, the first column only above (the very first pixel is predicted
 /// as black).
+#[cfg(test)]
 fn unguess(pixels: &mut [u32], wide: usize, rule: impl Fn(usize) -> u32) {
-    // Channel-wise average of two pixels; and each channel clamped to 0..255.
-    let half = |one: u32, other: u32| (((one ^ other) & 0xfefe_fefe) >> 1) + (one & other);
-    let each = |value: &dyn Fn(u32) -> i32| (0..4).fold(0, |pixel, part| pixel | (value(part * 8).clamp(0, 255) as u32) << (part * 8));
-    for at in 0..pixels.len() {
-        let before = |back: usize| pixels[at - back];
-        let part = |pixel: u32, shift: u32| (pixel >> shift & 255) as i32;
-        // (Manhattan distance of a pixel from "left + above - above-left".)
-        let far = |from: u32| (0..4).map(|shift| (part(from, shift * 8) - part(before(wide + 1), shift * 8)).abs()).sum::<i32>();
-        let guess = match (at, at % wide, if at < wide { 1 } else { rule(at) }) {
-            (0, ..) => 0xff00_0000,
-            (_, 0, _) => before(wide),
-            (_, _, 0) => 0xff00_0000,
-            (_, _, 1) => before(1),
-            (_, _, 2) => before(wide),
-            (_, _, 3) => before(wide - 1),
-            (_, _, 4) => before(wide + 1),
-            (_, _, 5) => half(half(before(1), before(wide - 1)), before(wide)),
-            (_, _, 6) => half(before(1), before(wide + 1)),
-            (_, _, 7) => half(before(1), before(wide)),
-            (_, _, 8) => half(before(wide + 1), before(wide)),
-            (_, _, 9) => half(before(wide), before(wide - 1)),
-            (_, _, 10) => half(half(before(1), before(wide + 1)), half(before(wide), before(wide - 1))),
-            // Select: whichever of left and above is nearer to "left + above - above-left",
-            // over all four channels.
-            (_, _, 11) if far(before(wide)) < far(before(1)) => before(1),
-            (_, _, 11) => before(wide),
-            // Clamp-add-subtract-full; and clamp-add-subtract-half.
-            (_, _, 12) => each(&|shift| part(before(1), shift) + part(before(wide), shift) - part(before(wide + 1), shift)),
-            (_, _, 13) => each(&|shift| part(half(before(1), before(wide)), shift) + (part(half(before(1), before(wide)), shift) - part(before(wide + 1), shift)) / 2),
-            _ => 0xff00_0000,
-        };
-        pixels[at] = sum(pixels[at], guess);
+    if pixels.is_empty() {
+        return;
+    }
+    pixels[0] = sum(pixels[0], 0xff00_0000);
+    for x in 1..wide {
+        pixels[x] = sum(pixels[x], pixels[x - 1]);
+    }
+    for row in (wide..pixels.len()).step_by(wide) {
+        pixels[row] = sum(pixels[row], pixels[row - wide]);
+        for at in row + 1..row + wide {
+            unguess_span(pixels, wide, at, at + 1, rule(at));
+        }
     }
 }
 
@@ -408,9 +490,15 @@ fn pixels(bits: &mut Bits, [wide, high]: [usize; 2], groups: &[[Code; 5]], (whic
         return None;
     }
     let (mut pixels, mut store, mut at, mut kept) = (vec![0u32; wide * high], vec![0u32; (1 << stored) * (stored > 0) as usize], 0, 0);
+    let block_w = wide.div_ceil(1 << block);
+    let mut codes = groups.first()?;
+    let mut next_block = if which.is_empty() { usize::MAX } else { 0 };
     while at < pixels.len() {
-        let of_block = if which.is_empty() { 0 } else { which[((at / wide) >> block) * wide.div_ceil(1 << block) + ((at % wide) >> block)] >> 8 & 0xffff };
-        let codes = groups.get(of_block as usize)?;
+        if at >= next_block {
+            let (x, y) = (at % wide, at / wide);
+            codes = groups.get((which[(y >> block) * block_w + (x >> block)] >> 8 & 0xffff) as usize)?;
+            next_block = y * wide + (((x >> block) + 1) << block).min(wide);
+        }
         bits.fill()?;
         let green = codes[0].read(bits)?;
         // Every pixel so far goes into the cache, at a slot hashed from its colour, before a
@@ -433,7 +521,7 @@ fn pixels(bits: &mut Bits, [wide, high]: [usize; 2], groups: &[[Code; 5]], (whic
                 // (The nearest positions are coded by place, not by distance.)
                 let back = NEAR.get(far - 1).map_or(far.saturating_sub(120), |near| ((near >> 4) as usize * wide + 8).saturating_sub((near & 15) as usize).max(1));
                 (back <= at && long <= pixels.len() - at).then_some(())?;
-                (at..at + long).for_each(|to| pixels[to] = pixels[to - back]);
+                copy_back(&mut pixels, at, back, long);
                 at += long;
             }
             _ => {
@@ -445,55 +533,133 @@ fn pixels(bits: &mut Bits, [wide, high]: [usize; 2], groups: &[[Code; 5]], (whic
     Some(pixels)
 }
 
+/// Copies `long` pixels from `at - back` to `at`, using `fill` or `copy_within` when safe.
+#[inline(always)]
+fn copy_back(pixels: &mut [u32], at: usize, back: usize, long: usize) {
+    if back == 1 {
+        let pixel = pixels[at - 1];
+        pixels[at..at + long].fill(pixel);
+    } else if back >= long {
+        pixels.copy_within(at - back..at - back + long, at);
+    } else {
+        (at..at + long).for_each(|to| pixels[to] = pixels[to - back]);
+    }
+}
+
+/// Combined renormalization table for `range = wide - 1` in `0..255`: low byte is the shift
+/// `up` needed to bring `range + 1` into `128..256`, high byte is the shifted `new_range`. One
+/// `u16` load replaces both shift computation and variable shift on `range`.
+const RENORM: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0;
+    while i < 255 {
+        let up = if i < 127 { ((i + 1) as u32).leading_zeros() as u16 - 24 } else { 0 };
+        let next = (((i + 1) << up) - 1) as u16;
+        table[i] = (next << 8) | up;
+        i += 1;
+    }
+    table
+};
+
+/// Pulls up to four more bytes into the low 32 bits of `value` (requires `bits <= 24`, restores
+/// `bits >= 32`). With right-aligned `value`, all active bits fit in the low 32 bits so shifting
+/// left by 32 is a constant shift with no loss on valid streams.
+#[cold]
+#[inline(never)]
+fn refill32(data: &[u8], mut at: usize, value: u64, bits: i32) -> (usize, u64, i32) {
+    let word = if let Some(chunk) = data.get(at..).and_then(|rest| rest.first_chunk::<4>()) {
+        at += 4;
+        u32::from_be_bytes(*chunk) as u64
+    } else if at < data.len() {
+        let mut buf = [0u8; 4];
+        let take = (data.len() - at).min(4);
+        buf[..take].copy_from_slice(&data[at..at + take]);
+        at += take;
+        u32::from_be_bytes(buf) as u64
+    } else {
+        0
+    };
+    (at, (value << 32) | word, bits + 32)
+}
+
 /// The boolean decoder of lossy data: each bit was stored in as little room as its probability
-/// allows, so it is read with the probability of 0 (out of 256). Bits come from a value the
-/// bytes keep refining, and the width of the range it can still lie in.
+/// allows, so it is read with the probability of 0 (out of 256). Bits sit right-aligned in a
+/// 64-bit accumulator (`value >> bits` is the top comparison byte), so renormalization only
+/// decrements `bits` and never shifts `value`. `range` stores `wide - 1` (127..=254).
+#[derive(Clone, Copy)]
 struct BoolDecoder<'a> {
     data: &'a [u8],
-    /// The next byte not yet in the value.
+    /// The next byte not yet in `value`.
     at: usize,
-    number: u32,
-    /// The range width: 128 to 255.
-    wide: u32,
-    /// Bits shifted out of the value since the last whole byte came in.
-    used: u32,
+    value: u64,
+    /// `wide - 1`: 127 to 254.
+    range: u32,
+    /// Buffered bits below the top comparison byte (0..=56).
+    bits: i32,
 }
 
 impl<'a> BoolDecoder<'a> {
     fn of(data: &'a [u8]) -> BoolDecoder<'a> {
-        let first = |at: usize| data.get(at).copied().unwrap_or(0) as u32;
-        BoolDecoder { data, at: 2, number: first(0) << 8 | first(1), wide: 255, used: 0 }
+        let mut buf = [0u8; 8];
+        let take = data.len().min(7);
+        buf[1..1 + take].copy_from_slice(&data[..take]);
+        BoolDecoder { data, at: take, value: u64::from_be_bytes(buf), range: 254, bits: 48 }
     }
-    /// A bit whose probability of 0 is `no` in 256. (Past the end the bytes are zeros, as in
-    /// every reader: a truncated file gives grey from there on, and nothing stops.)
+    /// Ensures at least 25 buffered bits (enough for three `yes_fast` calls plus one `half_fast`).
+    #[inline(always)]
+    fn ensure(&mut self) {
+        if self.bits <= 24 {
+            (self.at, self.value, self.bits) = refill32(self.data, self.at, self.value, self.bits);
+        }
+    }
+    /// Reads one bit without checking refill (caller guarantees `self.bits >= 7`).
+    #[inline(always)]
+    fn yes_fast(&mut self, no: u32) -> bool {
+        let split = (self.range * no) >> 8;
+        let big = ((split + 1) as u64) << self.bits;
+        let yes = self.value >= big;
+        let (raw, value) = if yes { (self.range - 1 - split, self.value - big) } else { (split, self.value) };
+        let entry = RENORM[raw as u8 as usize];
+        (self.range, self.value, self.bits) = ((entry >> 8) as u32, value, self.bits - (entry & 255) as i32);
+        yes
+    }
+    /// Reads one even-odds bit (`no == 128`) without checking refill (caller guarantees
+    /// `self.bits >= 1`).
+    #[inline(always)]
+    fn half_fast(&mut self) -> bool {
+        let split = self.range >> 1;
+        let big = ((split + 1) as u64) << self.bits;
+        let yes = self.value >= big;
+        let (raw, value) = if yes { (self.range - 1 - split, self.value - big) } else { (split, self.value) };
+        let up = (raw < 127) as i32;
+        self.range = if raw < 127 { (raw << 1) | 1 } else { raw };
+        (self.value, self.bits) = (value, self.bits - up);
+        yes
+    }
+    /// A bit whose probability of 0 is `no` in 256.
     #[inline(always)]
     fn yes(&mut self, no: u32) -> bool {
-        let split = 1 + (((self.wide - 1) * no) >> 8);
-        let yes = self.number >= split << 8;
-        (self.wide, self.number) = if yes { (self.wide - split, self.number - (split << 8)) } else { (split, self.number) };
-        // The range is renormalized to at least 128 and the value shifted with it, a new byte
-        // coming in every eight bits.
-        let up = self.wide.leading_zeros() - 24;
-        (self.wide, self.number, self.used) = (self.wide << up, self.number << up, self.used + up);
-        if self.used >= 8 {
-            self.used -= 8;
-            self.number |= (self.data.get(self.at).copied().unwrap_or(0) as u32) << self.used;
-            self.at += 1;
-        }
-        yes
+        self.ensure();
+        self.yes_fast(no)
+    }
+    /// An even-odds bit (`no == 128`).
+    #[inline(always)]
+    fn half(&mut self) -> bool {
+        self.ensure();
+        self.half_fast()
     }
     /// An unsigned number of so many bits, each even odds, most significant first.
     fn bits(&mut self, count: u32) -> i32 {
-        (0..count).fold(0, |number, _| number << 1 | self.yes(128) as i32)
+        (0..count).fold(0, |number, _| number << 1 | self.half() as i32)
     }
     /// A number present only if a flag bit says so (else 0), of so many bits, with a sign bit
     /// after.
     fn maybe(&mut self, count: u32) -> i32 {
-        if !self.yes(128) {
+        if !self.half() {
             return 0;
         }
         let number = self.bits(count);
-        if self.yes(128) { -number } else { number }
+        if self.half() { -number } else { number }
     }
 }
 
@@ -505,8 +671,8 @@ struct Lossy<'a> {
     planes: [Vec<u8>; 3],
     /// The partitions holding the coefficients: each macroblock row reads from one.
     parts: Vec<BoolDecoder<'a>>,
-    /// The coefficient probabilities.
-    spelling: [u8; 1056],
+    /// The coefficient probabilities: 4 block types × 8 bands × 3 contexts × 11 tree bits.
+    spelling: [[[[u8; 11]; 3]; 8]; 4],
     /// The probability that a macroblock skips its coefficients, where that is coded per block.
     skipped: Option<u32>,
     /// The segment id tree probabilities; none where segments are off.
@@ -544,24 +710,11 @@ struct Around {
 }
 
 /// The zigzag order of a block's sixteen coefficients, lowest frequency first.
-const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
-/// Which of eight bands each position lies in. (One more, for the position past the last.)
-const STRETCH: [usize; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
+const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+/// Which of eight bands each position lies in.
+const STRETCH: [u8; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
 /// The probabilities of the extra bits of large coefficients, from 11, 19, 35 and 67 up.
 const LARGE: [&[u8]; 4] = [&[173, 148, 140], &[176, 155, 140, 135], &[180, 157, 141, 134, 130], &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]];
-/// How eight of the ten 4×4 intra modes fill a block, pixel by pixel, from the edge pixels left
-/// and above (see `Lossy::small`): below 16, the edge pixel at that index averaged with its two
-/// neighbours; 16 more, the average of it and the one before.
-const SLANTS: [[u8; 16]; 8] = [
-    [6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9, 6, 7, 8, 9],
-    [4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1],
-    [7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12, 10, 11, 12, 13],
-    [5, 6, 7, 8, 4, 5, 6, 7, 3, 4, 5, 6, 2, 3, 4, 5],
-    [0x15, 0x16, 0x17, 0x18, 5, 6, 7, 8, 4, 0x15, 0x16, 0x17, 3, 5, 6, 7],
-    [0x16, 0x17, 0x18, 0x19, 7, 8, 9, 10, 0x17, 0x18, 0x19, 11, 8, 9, 10, 12],
-    [0x14, 5, 6, 7, 0x13, 4, 0x14, 5, 0x12, 3, 0x13, 4, 0x11, 2, 0x12, 3],
-    [0x13, 3, 0x12, 2, 0x12, 2, 0x11, 1, 0x11, 1, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10],
-];
 
 /// Decodes a lossy chunk, and its alpha where the file has some. `room` is the file's length.
 fn lossy(chunk: &[u8], solid: Option<&[u8]>, room: usize) -> Option<(usize, Vec<u32>)> {
@@ -638,13 +791,14 @@ impl<'a> Lossy<'a> {
         });
         // (The refresh-entropy bit.) Then the coefficient probability updates.
         header.bits(1);
-        let mut spelling = USUAL;
-        for (likely, changed) in spelling.iter_mut().zip(CHANGED) {
+        let mut flat = USUAL;
+        for (likely, changed) in flat.iter_mut().zip(CHANGED) {
             if header.yes(changed as u32) {
                 *likely = header.bits(8) as u8;
             }
         }
-        let skipped = header.yes(128).then(|| header.bits(8) as u32);
+        let spelling = std::array::from_fn(|t| std::array::from_fn(|b| std::array::from_fn(|c| std::array::from_fn(|k| flat[((t * 8 + b) * 3 + c) * 11 + k]))));
+        let skipped = header.half().then(|| header.bits(8) as u32);
         let planes = [vec![0; across * down * 256], vec![0; across * down * 64], vec![0; across * down * 64]];
         Some(Lossy { across, down, planes, parts, spelling, skipped, kinds, steps, smooth, nudge: [more[0], more[4]], sharp, plain })
     }
@@ -654,13 +808,15 @@ impl<'a> Lossy<'a> {
     fn blocks(&mut self, header: &mut BoolDecoder) -> Vec<Smoothed> {
         let (ways_above, full_above) = (vec![0; self.across * 4], vec![[false; 9]; self.across]);
         let mut around = Around { ways_above, ways_left: [0; 4], full_above, full_left: [false; 9] };
-        let mut smoothed = Vec::new();
-        for at in 0..self.across * self.down {
-            if at % self.across == 0 {
-                (around.ways_left, around.full_left) = ([0; 4], [false; 9]);
+        let mut smoothed = Vec::with_capacity(self.across * self.down);
+        let mut h = *header;
+        for y in 0..self.down {
+            (around.ways_left, around.full_left) = ([0; 4], [false; 9]);
+            for x in 0..self.across {
+                smoothed.push(self.block(&mut h, [x, y], &mut around));
             }
-            smoothed.push(self.block(header, [at % self.across, at / self.across], &mut around));
         }
+        *header = h;
         smoothed
     }
 
@@ -678,12 +834,14 @@ impl<'a> Lossy<'a> {
         // equivalents for that.)
         let (whole, mut ways) = (header.yes(145), [0u8; 16]);
         if whole {
-            ways = [if header.yes(156) { 3 - 2 * header.yes(128) as u8 } else { 2 * header.yes(163) as u8 }; 16];
-        }
-        for part in (0..16).filter(|_| !whole) {
-            let above = if part < 4 { around.ways_above[x * 4 + part] } else { ways[part - 4] };
-            let left = if part % 4 == 0 { around.ways_left[part / 4] } else { ways[part - 1] };
-            ways[part] = way(header, &WAYS[(above as usize * 10 + left as usize) * 9..][..9]);
+            ways = [if header.yes(156) { 3 - 2 * header.half() as u8 } else { 2 * header.yes(163) as u8 }; 16];
+        } else {
+            for part in 0..16 {
+                let above = if part < 4 { around.ways_above[x * 4 + part] } else { ways[part - 4] };
+                let left = if part & 3 == 0 { around.ways_left[part >> 2] } else { ways[part - 1] };
+                let off = (above as usize * 10 + left as usize) * 9;
+                ways[part] = way(header, WAYS[off..off + 9].first_chunk::<9>().unwrap());
+            }
         }
         around.ways_above[x * 4..x * 4 + 4].copy_from_slice(&ways[12..]);
         around.ways_left = [ways[3], ways[7], ways[11], ways[15]];
@@ -696,34 +854,25 @@ impl<'a> Lossy<'a> {
         } else {
             3
         };
-        // Its twenty-four 4×4 blocks of coefficients: sixteen luma, four per chroma. A block
-        // marked as skipped has none, and counts so for those after; one with none unmarked is
-        // not filtered inside.
-        let mut numbers = [0i32; 24 * 16];
-        let any = !skipped && self.numbers(y & (self.parts.len() - 1), kind, whole, [x, 0], around, &mut numbers);
-        if skipped {
+        let (full, half) = (self.across * 16, self.across * 8);
+        if whole {
+            large::<16>(&mut self.planes[0], full, [x * 16, y * 16], ways[0]);
+        }
+        large::<8>(&mut self.planes[1], half, [x * 8, y * 8], colour);
+        large::<8>(&mut self.planes[2], half, [x * 8, y * 8], colour);
+        let any = if skipped {
+            if !whole {
+                for (part, &mode) in ways.iter().enumerate() {
+                    small(&mut self.planes[0], full, self.across, [x * 16 + (part & 3) * 4, y * 16 + (part >> 2) * 4], [x, y], mode);
+                }
+            }
             around.full_above[x][..8].fill(false);
             around.full_left[..8].fill(false);
             (around.full_above[x][8], around.full_left[8]) = (around.full_above[x][8] && !whole, around.full_left[8] && !whole);
-        }
-        // The prediction, plus the residue: luma, then each chroma.
-        if whole {
-            self.large(0, [x * 16, y * 16], ways[0]);
-        }
-        for part in 0..16 {
-            let corner = [x * 16 + part % 4 * 4, y * 16 + part / 4 * 4];
-            if !whole {
-                self.small(corner, [x, y], ways[part]);
-            }
-            self.add(0, corner, &numbers[part * 16..][..16]);
-        }
-        for part in 16..24 {
-            let (plane, corner) = (1 + (part - 16) / 4, [x * 8 + part % 2 * 4, y * 8 + part % 4 / 2 * 4]);
-            if part % 4 == 0 {
-                self.large(plane, [x * 8, y * 8], colour);
-            }
-            self.add(plane, corner, &numbers[part * 16..][..16]);
-        }
+            false
+        } else {
+            self.decode_coeffs(y & (self.parts.len() - 1), kind, whole, [x, y], &ways, around)
+        };
         // The filter level: as its segment says, with the delta for a 4×4-predicted block; the
         // interior limit lowered by sharpness.
         let strong = (self.smooth[kind] + self.nudge[0] + if whole { 0 } else { self.nudge[1] }).clamp(0, 63);
@@ -732,172 +881,392 @@ impl<'a> Lossy<'a> {
         Smoothed { across: if strong == 0 { 0 } else { 2 * strong + beside }, beside, own, inside: !whole || any }
     }
 
-    /// Reads a macroblock's coefficients from one partition. Each 4×4 block is coded in the
-    /// context of whether the blocks above and left were all zero. Says whether any coefficient
-    /// is non-zero.
-    fn numbers(&mut self, part: usize, kind: usize, whole: bool, [x, _]: [usize; 2], around: &mut Around, numbers: &mut [i32; 384]) -> bool {
+    /// Reads a macroblock's coefficients from one partition and adds each 4×4 residue straight
+    /// into the planes, skipping empty blocks inline and taking DC-only / 2×2 IDCT shortcuts.
+    fn decode_coeffs(&mut self, part: usize, kind: usize, whole: bool, [x, y]: [usize; 2], ways: &[u8; 16], around: &mut Around) -> bool {
         let (decoder, steps, above, left) = (&mut self.parts[part], self.steps[kind], &mut around.full_above[x], &mut around.full_left);
-        // A whole-predicted block has its sixteen DC values in a Y2 block of their own, first,
-        // spread by the inverse WHT.
-        if whole {
-            let mut averages = [0i32; 16];
-            let last = spelled(decoder, &self.spelling, [1, above[8] as usize + left[8] as usize, 0], steps[1], &mut averages);
-            (above[8], left[8]) = (last > 0, last > 0);
-            spread(&averages).iter().enumerate().for_each(|(block, average)| numbers[block * 16] = *average);
-        }
-        // Then luma and each chroma: each block's place among the nine context columns and rows
-        // kept of the neighbours.
-        for block in 0..24 {
-            let (column, row) = if block < 16 { (block % 4, block / 4) } else { (4 + (block - 16) / 4 * 2 + block % 2, 4 + (block - 16) / 4 * 2 + block % 4 / 2) };
-            let (tables, first) = if block >= 16 {
-                (2, 0)
-            } else if whole {
-                (0, 1)
-            } else {
-                (3, 0)
-            };
-            let last = spelled(decoder, &self.spelling, [tables, above[column] as usize + left[row] as usize, first], steps[(block >= 16) as usize * 2], &mut numbers[block * 16..][..16]);
-            (above[column], left[row]) = (last > first, last > first);
-        }
-        numbers.iter().any(|number| *number != 0)
-    }
-
-    /// Predicts a whole block of a plane (16×16 luma, 8×8 chroma) at `left`, `top`, from the
-    /// row above and the column left: DC, their mean (0); TrueMotion, above + left - corner
-    /// (1); vertical (2); horizontal (3). Beyond the picture's edge, above is 127 and left 129.
-    fn large(&mut self, plane: usize, [left, top]: [usize; 2], way: u8) {
-        let (side, wide, pixels) = (if plane == 0 { 16 } else { 8 }, self.across * if plane == 0 { 16 } else { 8 }, &mut self.planes[plane]);
-        let above: [i32; 16] = std::array::from_fn(|x| if top == 0 { 127 } else { pixels[(top - 1) * wide + left + x.min(side - 1)] as i32 });
-        let beside: [i32; 16] = std::array::from_fn(|y| if left == 0 { 129 } else { pixels[(top + y.min(side - 1)) * wide + left - 1] as i32 });
-        let corner = if top == 0 {
-            127
-        } else if left == 0 {
-            129
+        let (full, half, across) = (self.across * 16, self.across * 8, self.across);
+        let mut any = if whole {
+            decode_luma_i16(decoder, &self.spelling[1], &self.spelling[0], [steps[1], steps[0]], &mut self.planes[0], full, [x * 16, y * 16], above, left)
         } else {
-            pixels[(top - 1) * wide + left - 1] as i32
+            decode_luma_i4(decoder, &self.spelling[3], steps[0], &mut self.planes[0], full, across, [x, y], ways, above, left)
         };
-        // (The mean of what exists: of both, of one, or 128 for neither.)
-        let sums = [above[..side].iter().sum::<i32>() * (top > 0) as i32, beside[..side].iter().sum::<i32>() * (left > 0) as i32];
-        let mean = match (top > 0) as i32 + (left > 0) as i32 {
-            2 => (sums[0] + sums[1] + side as i32) / (2 * side as i32),
-            1 => (sums[0] + sums[1] + side as i32 / 2) / side as i32,
-            _ => 128,
-        };
-        for at in 0..side * side {
-            let (x, y) = (at % side, at / side);
-            let guess = match way {
-                0 => mean,
-                1 => above[x] + beside[y] - corner,
-                2 => above[x],
-                _ => beside[y],
-            };
-            pixels[(top + y) * wide + left + x] = guess.clamp(0, 255) as u8;
-        }
+        let (u_plane, v_plane) = self.planes[1..].split_at_mut(1);
+        any |= decode_chroma(decoder, &self.spelling[2], steps[2], &mut u_plane[0], &mut v_plane[0], half, [x * 8, y * 8], above, left);
+        any
     }
 
-    /// Predicts a 4×4 luma block at `left`, `top`, in macroblock `block`, one of ten modes:
-    /// from the four pixels left, the corner, the four above, and the four after those.
-    fn small(&mut self, [left, top]: [usize; 2], [x, y]: [usize; 2], way: u8) {
-        let (wide, across, pixels) = (self.across * 16, self.across, &mut self.planes[0]);
-        let at = |x: usize, y: usize| pixels[y * wide + x] as i32;
-        // The four above-right pixels of a macroblock's last column are always those above the
-        // macroblock (the next one's above, or the last of its own repeated), never of the
-        // block to the right, not yet decoded.
-        let after = |more: usize| match (left % 16 == 12, x + 1 == across) {
-            (true, _) if y == 0 => 127,
-            (true, true) => at(left + 3, y * 16 - 1),
-            (true, false) => at(left + 4 + more, y * 16 - 1),
-            _ if top == 0 => 127,
-            _ => at(left + 4 + more, top - 1),
-        };
-        // The edge pixels, from the lowest left through the corner to the last above; with the
-        // first and last repeated.
-        let edge: [i32; 15] = std::array::from_fn(|place| match place {
-            0..5 if left == 0 => 129,
-            0..5 => at(left - 1, top + 4 - place.max(1)),
-            5 if top == 0 => 127,
-            5 if left == 0 => 129,
-            5 => at(left - 1, top - 1),
-            6..10 if top == 0 => 127,
-            6..10 => at(left + place - 6, top - 1),
-            _ => after(place.min(13) - 10),
-        });
-        let mean = (edge[1..5].iter().sum::<i32>() + edge[6..10].iter().sum::<i32>() + 4) >> 3;
-        let slants = &SLANTS[way.clamp(2, 9) as usize - 2];
-        for place in 0..16 {
-            let guess = match way {
-                0 => mean,
-                1 => edge[4 - place / 4] + edge[6 + place % 4] - edge[5],
-                _ => slanted(&edge, slants[place] as usize),
-            };
-            pixels[(top + place / 4) * wide + left + place % 4] = guess.clamp(0, 255) as u8;
-        }
-    }
-
-    /// Adds to a 4×4 block of a plane what its sixteen coefficients stand for: the inverse DCT.
-    fn add(&mut self, plane: usize, [left, top]: [usize; 2], numbers: &[i32]) {
-        if numbers.iter().all(|number| *number == 0) {
-            return;
-        }
-        let (wide, pixels) = (self.across * if plane == 0 { 16 } else { 8 }, &mut self.planes[plane]);
-        // One pass down the columns, one along the rows, each four values to four. (A damaged
-        // file may hold values larger than any picture has: the result does not matter, only
-        // that it does not stop.)
-        let turn = |[first, second, third, fourth]: [i32; 4]| {
-            let times = |number: i32, by: i32| number.wrapping_mul(by) >> 16;
-            let (sum, less) = (first + third, first - third);
-            let (cross, straight) = (times(second, 35468) - (fourth + times(fourth, 20091)), second + times(second, 20091) + times(fourth, 35468));
-            [sum + straight, less + cross, less - cross, sum - straight]
-        };
-        let columns: [[i32; 4]; 4] = std::array::from_fn(|x| turn([numbers[x], numbers[4 + x], numbers[8 + x], numbers[12 + x]]));
-        for y in 0..4 {
-            let row = turn([columns[0][y], columns[1][y], columns[2][y], columns[3][y]]);
-            for (pixel, more) in pixels[(top + y) * wide + left..][..4].iter_mut().zip(row) {
-                *pixel = (*pixel as i32 + ((more + 4) >> 3)).clamp(0, 255) as u8;
-            }
-        }
-    }
-
-    /// Loop-filters block edges, left hard by prediction and residue: per macroblock its left
-    /// edge, inner vertical edges, top edge, and inner horizontal edges.
+    /// Loop-filters block edges, plane by plane for cache locality: per macroblock its left edge,
+    /// inner vertical edges, top edge, and inner horizontal edges.
     fn smooth(&mut self, smoothed: &[Smoothed]) {
-        for (at, block) in smoothed.iter().enumerate().filter(|(_, block)| block.across > 0) {
-            // Luma, chroma at half size; the simple filter does luma only.
-            for (plane, side) in [(0, 16), (1, 8), (2, 8)].into_iter().take(if self.plain { 1 } else { 3 }) {
-                self.smooth_one(block, [plane, side], [at % self.across, at / self.across]);
-            }
+        if self.plain {
+            return smooth_plane::<16, true>(&mut self.planes[0], self.across, self.down, smoothed);
         }
-    }
-
-    /// Filters the edges of block `x`, `y` in one plane, blocks `side` pixels square.
-    fn smooth_one(&mut self, block: &Smoothed, [plane, side]: [usize; 2], [x, y]: [usize; 2]) {
-        let (wide, reach, pixels) = (self.across * side, if self.plain { 0 } else { 1 }, &mut self.planes[plane]);
-        let corner = y * side * wide + x * side;
-        // Macroblock edges are filtered harder, and deeper, than inner ones.
-        for (step, along, between) in [(1, wide, x > 0), (wide, 1, y > 0)] {
-            if between {
-                edge(pixels, [corner, step, along, side], [2 * (block.across + 4) + 1, block.beside, block.own], 3 * reach);
-            }
-            for inside in (4..side).step_by(4).filter(|_| block.inside) {
-                edge(pixels, [corner + inside * step, step, along, side], [2 * block.across + 1, block.beside, block.own], 2 * reach);
-            }
-        }
+        smooth_plane::<16, false>(&mut self.planes[0], self.across, self.down, smoothed);
+        smooth_plane::<8, false>(&mut self.planes[1], self.across, self.down, smoothed);
+        smooth_plane::<8, false>(&mut self.planes[2], self.across, self.down, smoothed);
     }
 
     /// The picture in colour, `size[0]` by `size[1]`: luma with both chroma planes upsampled
     /// (see `upsample`), row by row.
     fn colours(&self, [wide, high]: [usize; 2]) -> Vec<u32> {
         let (full, half) = (self.across * 16, self.across * 8);
-        let (mut pixels, mut blue, mut red) = (vec![0; wide * high], vec![0; wide], vec![0; wide]);
+        let (mut pixels, mut blue, mut red) = (vec![0u32; wide * high], vec![0u8; wide], vec![0u8; wide]);
         for (y, row) in pixels.chunks_exact_mut(wide).enumerate() {
             let [near, far] = nearest(y, high).map(|y| y * half);
             upsample([&self.planes[1][near..][..half], &self.planes[1][far..][..half]], &mut blue);
             upsample([&self.planes[2][near..][..half], &self.planes[2][far..][..half]], &mut red);
-            for (((pixel, bright), blue), red) in row.iter_mut().zip(&self.planes[0][y * full..][..wide]).zip(&blue).zip(&red) {
-                *pixel = rgb(*bright as i32, *blue, *red);
-            }
+            yuv_to_argb(row, &self.planes[0][y * full..][..wide], &blue, &red);
         }
         pixels
+    }
+}
+
+/// Decodes Y2 and all sixteen luma 4×4 blocks of a whole-predicted (`i16`) macroblock, keeping
+/// the boolean decoder in registers across all 17 blocks.
+#[allow(clippy::too_many_arguments)]
+fn decode_luma_i16(
+    decoder: &mut BoolDecoder,
+    y2_bands: &[[[u8; 11]; 3]; 8],
+    y_bands: &[[[u8; 11]; 3]; 8],
+    [y2_steps, y_steps]: [[i32; 2]; 2],
+    y_plane: &mut [u8],
+    full: usize,
+    [x0, y0]: [usize; 2],
+    above: &mut [bool; 9],
+    left: &mut [bool; 9],
+) -> bool {
+    let (mut d, mut buf, mut dcs, mut any) = (*decoder, [0i16; 16], [0i16; 16], false);
+    let (has_y2, last_y2) = spelled::<0>(&mut d, y2_bands, above[8] as usize + left[8] as usize, y2_steps, &mut buf);
+    (above[8], left[8]) = (has_y2, has_y2);
+    if last_y2 > 0 {
+        dcs = spread(&buf);
+        any = dcs.iter().any(|dc| *dc != 0);
+    }
+    for (block, &dc) in dcs.iter().enumerate() {
+        let (col, row) = (block & 3, block >> 2);
+        let corner = [x0 + col * 4, y0 + row * 4];
+        let (has, last_nz) = spelled::<1>(&mut d, y_bands, above[col] as usize + left[row] as usize, y_steps, &mut buf);
+        (above[col], left[row]) = (has, has);
+        any |= last_nz > 0;
+        apply_block(y_plane, full, corner, true, dc, last_nz, &mut buf);
+    }
+    *decoder = d;
+    any
+}
+
+/// Predicts, decodes and adds the sixteen luma 4×4 blocks of a per-4×4-predicted (`i4`) macroblock,
+/// keeping the boolean decoder in registers across all 16 blocks.
+#[allow(clippy::too_many_arguments)]
+fn decode_luma_i4(
+    decoder: &mut BoolDecoder,
+    bands: &[[[u8; 11]; 3]; 8],
+    steps: [i32; 2],
+    y_plane: &mut [u8],
+    full: usize,
+    across: usize,
+    [x, y]: [usize; 2],
+    ways: &[u8; 16],
+    above: &mut [bool; 9],
+    left: &mut [bool; 9],
+) -> bool {
+    let (mut d, mut buf, mut any) = (*decoder, [0i16; 16], false);
+    for (block, &mode) in ways.iter().enumerate() {
+        let (col, row) = (block & 3, block >> 2);
+        let corner = [x * 16 + col * 4, y * 16 + row * 4];
+        small(y_plane, full, across, corner, [x, y], mode);
+        let (has, last_nz) = spelled::<0>(&mut d, bands, above[col] as usize + left[row] as usize, steps, &mut buf);
+        (above[col], left[row]) = (has, has);
+        any |= last_nz > 0;
+        apply_block(y_plane, full, corner, false, 0, last_nz, &mut buf);
+    }
+    *decoder = d;
+    any
+}
+
+/// Decodes and adds all eight chroma 4×4 blocks (4 U, 4 V), keeping the boolean decoder in
+/// registers across all 8 blocks.
+#[allow(clippy::too_many_arguments)]
+fn decode_chroma(
+    decoder: &mut BoolDecoder,
+    bands: &[[[u8; 11]; 3]; 8],
+    steps: [i32; 2],
+    u_plane: &mut [u8],
+    v_plane: &mut [u8],
+    half: usize,
+    [x0, y0]: [usize; 2],
+    above: &mut [bool; 9],
+    left: &mut [bool; 9],
+) -> bool {
+    let (mut d, mut buf, mut any) = (*decoder, [0i16; 16], false);
+    for (idx, c_plane) in [u_plane, v_plane].into_iter().enumerate() {
+        let base = 4 + idx * 2;
+        for block in 0..4 {
+            let (col, row) = (base + (block & 1), base + (block >> 1));
+            let corner = [x0 + (block & 1) * 4, y0 + (block >> 1) * 4];
+            let (has, last_nz) = spelled::<0>(&mut d, bands, above[col] as usize + left[row] as usize, steps, &mut buf);
+            (above[col], left[row]) = (has, has);
+            any |= last_nz > 0;
+            apply_block(c_plane, half, corner, false, 0, last_nz, &mut buf);
+        }
+    }
+    *decoder = d;
+    any
+}
+
+/// Applies one decoded 4×4 block of coefficients to `pixels`, skipping empty blocks and taking
+/// the DC-only or 2×2-upper-left shortcut whenever higher coefficients are zero.
+#[inline(always)]
+fn apply_block(pixels: &mut [u8], stride: usize, corner: [usize; 2], whole: bool, y2_dc: i16, last_nz: usize, buf: &mut [i16; 16]) {
+    match last_nz {
+        0 if whole && y2_dc != 0 => add_dc(pixels, stride, corner, y2_dc),
+        0 => {}
+        1 => add_dc(pixels, stride, corner, if whole { y2_dc } else { buf[0] }),
+        _ => {
+            if whole {
+                buf[0] = y2_dc;
+            }
+            if last_nz <= 3 { add_2x2(pixels, stride, corner, buf) } else { add_4x4(pixels, stride, corner, buf) }
+        }
+    }
+}
+
+/// Predicts a whole block of a plane (16×16 luma, 8×8 chroma) at `left`, `top`, from the row
+/// above and the column left: DC (0), TrueMotion (1), vertical (2), horizontal (3). Beyond the
+/// picture's edge, above is 127 and left 129.
+fn large<const SIDE: usize>(pixels: &mut [u8], stride: usize, [left, top]: [usize; 2], way: u8) {
+    match way {
+        0 => {
+            let mut sum = 0i32;
+            if top > 0 {
+                sum += pixels[(top - 1) * stride + left..][..SIDE].iter().map(|&v| v as i32).sum::<i32>();
+            }
+            if left > 0 {
+                sum += (0..SIDE).map(|y| pixels[(top + y) * stride + left - 1] as i32).sum::<i32>();
+            }
+            let mean = match (top > 0) as i32 + (left > 0) as i32 {
+                2 => ((sum + SIDE as i32) / (2 * SIDE as i32)) as u8,
+                1 => ((sum + SIDE as i32 / 2) / SIDE as i32) as u8,
+                _ => 128,
+            };
+            for y in 0..SIDE {
+                pixels[(top + y) * stride + left..][..SIDE].fill(mean);
+            }
+        }
+        1 => {
+            let mut above = [127i16; SIDE];
+            if top > 0 {
+                for (dst, &src) in above.iter_mut().zip(&pixels[(top - 1) * stride + left..][..SIDE]) {
+                    *dst = src as i16;
+                }
+            }
+            let corner = if top == 0 {
+                127
+            } else if left == 0 {
+                129
+            } else {
+                pixels[(top - 1) * stride + left - 1] as i16
+            };
+            for y in 0..SIDE {
+                let base = if left == 0 { 129 } else { pixels[(top + y) * stride + left - 1] as i16 } - corner;
+                let row = &mut pixels[(top + y) * stride + left..][..SIDE];
+                for x in 0..SIDE {
+                    row[x] = (above[x] + base).clamp(0, 255) as u8;
+                }
+            }
+        }
+        2 => {
+            let mut above = [127u8; SIDE];
+            if top > 0 {
+                above.copy_from_slice(&pixels[(top - 1) * stride + left..][..SIDE]);
+            }
+            for y in 0..SIDE {
+                pixels[(top + y) * stride + left..][..SIDE].copy_from_slice(&above);
+            }
+        }
+        _ => {
+            for y in 0..SIDE {
+                let val = if left == 0 { 129 } else { pixels[(top + y) * stride + left - 1] };
+                pixels[(top + y) * stride + left..][..SIDE].fill(val);
+            }
+        }
+    }
+}
+
+/// Predicts a 4×4 luma block at `left`, `top`, in macroblock `x`, `y`, in one of ten modes:
+/// from the four pixels left, the corner, the four above, and the four above-right.
+fn small(pixels: &mut [u8], stride: usize, across: usize, [left, top]: [usize; 2], [x, y]: [usize; 2], way: u8) {
+    let mut edge = [127i32; 15];
+    if left == 0 {
+        edge[..5].fill(129);
+    } else {
+        let base = top * stride + left - 1;
+        edge[4] = pixels[base] as i32;
+        edge[3] = pixels[base + stride] as i32;
+        edge[2] = pixels[base + 2 * stride] as i32;
+        edge[1] = pixels[base + 3 * stride] as i32;
+        edge[0] = edge[1];
+    }
+    if top > 0 {
+        let above = (top - 1) * stride + left;
+        edge[5] = if left == 0 { 129 } else { pixels[above - 1] as i32 };
+        for i in 0..4 {
+            edge[6 + i] = pixels[above + i] as i32;
+        }
+    }
+    if matches!(way, 2 | 4 | 7) {
+        if left & 15 == 12 {
+            if y > 0 {
+                let row = (y * 16 - 1) * stride + left;
+                let last = pixels[row + 3] as i32;
+                for i in 0..4 {
+                    edge[10 + i] = if x + 1 == across { last } else { pixels[row + 4 + i] as i32 };
+                }
+            }
+        } else if top > 0 {
+            let row = (top - 1) * stride + left + 4;
+            for i in 0..4 {
+                edge[10 + i] = pixels[row + i] as i32;
+            }
+        }
+        edge[14] = edge[13];
+    }
+    let avg2 = |i: usize| ((edge[i] + edge[i + 1] + 1) >> 1) as u8;
+    let avg3 = |i: usize| ((edge[i - 1] + 2 * edge[i] + edge[i + 1] + 2) >> 2) as u8;
+    let out: [[u8; 4]; 4] = match way {
+        0 => [[((edge[1] + edge[2] + edge[3] + edge[4] + edge[6] + edge[7] + edge[8] + edge[9] + 4) >> 3) as u8; 4]; 4],
+        1 => [
+            [
+                (edge[4] + edge[6] - edge[5]).clamp(0, 255) as u8,
+                (edge[4] + edge[7] - edge[5]).clamp(0, 255) as u8,
+                (edge[4] + edge[8] - edge[5]).clamp(0, 255) as u8,
+                (edge[4] + edge[9] - edge[5]).clamp(0, 255) as u8,
+            ],
+            [
+                (edge[3] + edge[6] - edge[5]).clamp(0, 255) as u8,
+                (edge[3] + edge[7] - edge[5]).clamp(0, 255) as u8,
+                (edge[3] + edge[8] - edge[5]).clamp(0, 255) as u8,
+                (edge[3] + edge[9] - edge[5]).clamp(0, 255) as u8,
+            ],
+            [
+                (edge[2] + edge[6] - edge[5]).clamp(0, 255) as u8,
+                (edge[2] + edge[7] - edge[5]).clamp(0, 255) as u8,
+                (edge[2] + edge[8] - edge[5]).clamp(0, 255) as u8,
+                (edge[2] + edge[9] - edge[5]).clamp(0, 255) as u8,
+            ],
+            [
+                (edge[1] + edge[6] - edge[5]).clamp(0, 255) as u8,
+                (edge[1] + edge[7] - edge[5]).clamp(0, 255) as u8,
+                (edge[1] + edge[8] - edge[5]).clamp(0, 255) as u8,
+                (edge[1] + edge[9] - edge[5]).clamp(0, 255) as u8,
+            ],
+        ],
+        2 => [[avg3(6), avg3(7), avg3(8), avg3(9)]; 4],
+        3 => [[avg3(4); 4], [avg3(3); 4], [avg3(2); 4], [avg3(1); 4]],
+        4 => {
+            let [a, b, c, d, e, f, g] = [avg3(7), avg3(8), avg3(9), avg3(10), avg3(11), avg3(12), avg3(13)];
+            [[a, b, c, d], [b, c, d, e], [c, d, e, f], [d, e, f, g]]
+        }
+        5 => {
+            let [a, b, c, d, e, f, g] = [avg3(2), avg3(3), avg3(4), avg3(5), avg3(6), avg3(7), avg3(8)];
+            [[d, e, f, g], [c, d, e, f], [b, c, d, e], [a, b, c, d]]
+        }
+        6 => {
+            let ([a, b, c, d], [e, f, g, h, i, j]) = ([avg2(5), avg2(6), avg2(7), avg2(8)], [avg3(3), avg3(4), avg3(5), avg3(6), avg3(7), avg3(8)]);
+            [[a, b, c, d], [g, h, i, j], [f, a, b, c], [e, g, h, i]]
+        }
+        7 => {
+            let ([a, b, c, d], [e, f, g, h, i, j]) = ([avg2(6), avg2(7), avg2(8), avg2(9)], [avg3(7), avg3(8), avg3(9), avg3(10), avg3(11), avg3(12)]);
+            [[a, b, c, d], [e, f, g, h], [b, c, d, i], [f, g, h, j]]
+        }
+        8 => {
+            let ([a, b, c, d], [e, f, g, h, i, j]) = ([avg2(1), avg2(2), avg2(3), avg2(4)], [avg3(2), avg3(3), avg3(4), avg3(5), avg3(6), avg3(7)]);
+            [[d, h, i, j], [c, g, d, h], [b, f, c, g], [a, e, b, f]]
+        }
+        _ => {
+            let ([a, b, c, d], [e, f, g]) = ([avg2(0), avg2(1), avg2(2), avg2(3)], [avg3(1), avg3(2), avg3(3)]);
+            [[d, g, c, f], [c, f, b, e], [b, e, a, a], [a, a, a, a]]
+        }
+    };
+    if stride < 4 {
+        return;
+    }
+    let base = top * stride + left;
+    let slice = &mut pixels[base..base + 3 * stride + 4];
+    for (r, row) in out.into_iter().enumerate() {
+        slice[r * stride..][..4].copy_from_slice(&row);
+    }
+}
+
+/// Adds a DC-only 4×4 residue (every AC coefficient is zero) directly to a 4×4 block.
+#[inline(always)]
+fn add_dc(pixels: &mut [u8], stride: usize, [left, top]: [usize; 2], dc: i16) {
+    let delta = (dc as i32 + 4) >> 3;
+    if delta == 0 || stride < 4 {
+        return;
+    }
+    let base = top * stride + left;
+    let slice = &mut pixels[base..base + 3 * stride + 4];
+    for y in 0..4 {
+        let row = &mut slice[y * stride..][..4];
+        for px in row {
+            *px = (*px as i32 + delta).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Adds a 4×4 inverse DCT residue when only coefficients `{0, 1, 4}` (`last_nz <= 3`) are
+/// non-zero: columns 2 and 3 and rows 2 and 3 of the input are all zero.
+#[inline(always)]
+fn add_2x2(pixels: &mut [u8], stride: usize, [left, top]: [usize; 2], numbers: &[i16; 16]) {
+    if stride < 4 {
+        return;
+    }
+    let times = |number: i32, by: i32| number.wrapping_mul(by) >> 16;
+    let (c00, c01, c10) = (numbers[0] as i32, numbers[1] as i32, numbers[4] as i32);
+    let (s0, cr0) = (c10 + times(c10, 20091), times(c10, 35468));
+    let col0 = [c00 + s0, c00 + cr0, c00 - cr0, c00 - s0];
+    let (s1, cr1) = (c01 + times(c01, 20091), times(c01, 35468));
+    let base = top * stride + left;
+    let slice = &mut pixels[base..base + 3 * stride + 4];
+    for (y, &v0) in col0.iter().enumerate() {
+        let dst = &mut slice[y * stride..][..4];
+        dst[0] = (dst[0] as i32 + ((v0 + s1 + 4) >> 3)).clamp(0, 255) as u8;
+        dst[1] = (dst[1] as i32 + ((v0 + cr1 + 4) >> 3)).clamp(0, 255) as u8;
+        dst[2] = (dst[2] as i32 + ((v0 - cr1 + 4) >> 3)).clamp(0, 255) as u8;
+        dst[3] = (dst[3] as i32 + ((v0 - s1 + 4) >> 3)).clamp(0, 255) as u8;
+    }
+}
+
+/// Adds a full 4×4 inverse DCT residue to a 4×4 block.
+fn add_4x4(pixels: &mut [u8], stride: usize, [left, top]: [usize; 2], numbers: &[i16; 16]) {
+    if stride < 4 {
+        return;
+    }
+    let times = |number: i32, by: i32| number.wrapping_mul(by) >> 16;
+    let mut cols = [[0i32; 4]; 4];
+    for x in 0..4 {
+        let (a, b, c, d) = (numbers[x] as i32, numbers[4 + x] as i32, numbers[8 + x] as i32, numbers[12 + x] as i32);
+        let (sum, less) = (a + c, a - c);
+        let cross = times(b, 35468) - (d + times(d, 20091));
+        let straight = b + times(b, 20091) + times(d, 35468);
+        cols[0][x] = sum + straight;
+        cols[1][x] = less + cross;
+        cols[2][x] = less - cross;
+        cols[3][x] = sum - straight;
+    }
+    let base = top * stride + left;
+    let slice = &mut pixels[base..base + 3 * stride + 4];
+    for (y, row) in cols.into_iter().enumerate() {
+        let (a, b, c, d) = (row[0], row[1], row[2], row[3]);
+        let (sum, less) = (a + c, a - c);
+        let cross = times(b, 35468) - (d + times(d, 20091));
+        let straight = b + times(b, 20091) + times(d, 35468);
+        let out = [sum + straight, less + cross, less - cross, sum - straight];
+        let dst = &mut slice[y * stride..][..4];
+        for x in 0..4 {
+            dst[x] = (dst[x] as i32 + ((out[x] + 4) >> 3)).clamp(0, 255) as u8;
+        }
     }
 }
 
@@ -910,19 +1279,47 @@ fn nearest(at: usize, count: usize) -> [usize; 2] {
 /// One row of a chroma plane at full width, from its nearest stored row and the next nearest:
 /// each pixel three parts the nearest stored sample and one the next, across and down, as
 /// libwebp's "fancy" upsampling rounds it.
-fn upsample([near, far]: [&[u8]; 2], row: &mut [i32]) {
-    let last = row.len().div_ceil(2) - 1;
-    let mix = |at: usize, next: usize| {
-        let [own, beside, below, across] = [near[at], near[next], far[at], far[next]].map(i32::from);
-        (((own + beside + below + across + 8 + 2 * (beside + below)) >> 3) + own) >> 1
-    };
-    // The first pixel is the first sample's; then each pair lies between two samples.
-    row[0] = mix(0, 0);
-    for (at, pair) in row[1..].chunks_mut(2).enumerate() {
-        pair[0] = mix(at, (at + 1).min(last));
-        if let Some(second) = pair.get_mut(1) {
-            *second = mix(at + 1, at);
+fn upsample([near, far]: [&[u8]; 2], row: &mut [u8]) {
+    let pairs = (row.len() - 1) / 2;
+    row[0] = ((3 * near[0] as u16 + far[0] as u16 + 2) >> 2) as u8;
+    let (n0, n1, f0, f1) = (&near[..pairs], &near[1..pairs + 1], &far[..pairs], &far[1..pairs + 1]);
+    let dst = row[1..1 + pairs * 2].as_chunks_mut::<2>().0;
+    for i in 0..pairs {
+        let (d0, d1) = (3 * n0[i] as u16 + f0[i] as u16, 3 * n1[i] as u16 + f1[i] as u16);
+        dst[i] = [((3 * d0 + d1 + 8) >> 4) as u8, ((d0 + 3 * d1 + 8) >> 4) as u8];
+    }
+    if row.len().is_multiple_of(2) {
+        row[row.len() - 1] = ((3 * near[pairs] as u16 + far[pairs] as u16 + 2) >> 2) as u8;
+    }
+}
+
+/// Converts one row of luma and upsampled chroma to `0xFFRRGGBB` in BT.601's exact integer steps
+/// as libwebp takes them, splitting each 16-bit multiplier `C = q * 256 + r` so baseline SSE2
+/// uses native 8-wide 16-bit multiplies (`pmullw`) instead of emulated 32-bit multiplies.
+fn yuv_to_argb(out: &mut [u32], luma: &[u8], blue: &[u8], red: &[u8]) {
+    let (out_c, out_r) = out.as_chunks_mut::<8>();
+    let (y_c, y_r) = luma.as_chunks::<8>();
+    let (u_c, u_r) = blue.as_chunks::<8>();
+    let (v_c, v_r) = red.as_chunks::<8>();
+    for (((dst, ys), us), vs) in out_c.iter_mut().zip(y_c).zip(u_c).zip(v_c) {
+        let (mut r_out, mut g_out, mut b_out) = ([0u8; 8], [0u8; 8], [0u8; 8]);
+        for i in 0..8 {
+            let (y, u, v) = (ys[i] as u16, us[i] as u16, vs[i] as u16);
+            let lit = (y * 74 + ((y * 133) >> 8)) as i16;
+            let rv = (v * 102 + ((v * 37) >> 8)) as i16 - 14234;
+            let gu = (u * 25 + ((u * 19) >> 8)) as i16;
+            let gv = (v * 52 + (v >> 5)) as i16;
+            let bu = (u * 129 + ((u * 26) >> 8)).wrapping_sub(17685) as i16;
+            r_out[i] = ((lit + rv) >> 6).clamp(0, 255) as u8;
+            g_out[i] = ((lit + (8708 - gu) - gv) >> 6).clamp(0, 255) as u8;
+            b_out[i] = (lit.saturating_add(bu) >> 6).clamp(0, 255) as u8;
         }
+        for i in 0..8 {
+            dst[i] = 0xff00_0000 | (r_out[i] as u32) << 16 | (g_out[i] as u32) << 8 | b_out[i] as u32;
+        }
+    }
+    for i in 0..out_r.len() {
+        out_r[i] = rgb(y_r[i] as i32, u_r[i] as i32, v_r[i] as i32);
     }
 }
 
@@ -934,123 +1331,339 @@ fn rgb(bright: i32, blue: i32, red: i32) -> u32 {
     0xff00_0000 | held(r) << 16 | held(g) << 8 | held(b)
 }
 
-/// A pixel of a slanted 4×4 mode (see `SLANTS`): an edge pixel averaged with its two
-/// neighbours, or from 16 on, the mean of one and the next.
-fn slanted(edge: &[i32; 15], slant: usize) -> i32 {
-    let at = slant & 15;
-    match slant >= 16 {
-        true => (edge[at] + edge[at + 1] + 1) >> 1,
-        false => (edge[at.max(1) - 1] + 2 * edge[at] + edge[at + 1] + 2) >> 2,
-    }
-}
-
 /// Reads a 4×4 intra mode, up to nine bits: `likely` gives each one's probability of 0.
-fn way(decoder: &mut BoolDecoder, likely: &[u8]) -> u8 {
-    let mut no = |question: usize| !decoder.yes(likely[question] as u32);
-    match () {
-        _ if no(0) => 0,
-        _ if no(1) => 1,
-        _ if no(2) => 2,
-        _ if no(3) => {
-            if no(4) {
-                3
-            } else if no(5) {
-                5
-            } else {
-                6
-            }
-        }
-        _ if no(6) => 4,
-        _ if no(7) => 7,
-        _ if no(8) => 8,
-        _ => 9,
+#[inline(always)]
+fn way(decoder: &mut BoolDecoder, likely: &[u8; 9]) -> u8 {
+    decoder.ensure();
+    if !decoder.yes_fast(likely[0] as u32) {
+        return 0;
     }
+    if !decoder.yes_fast(likely[1] as u32) {
+        return 1;
+    }
+    if !decoder.yes_fast(likely[2] as u32) {
+        return 2;
+    }
+    decoder.ensure();
+    if !decoder.yes_fast(likely[3] as u32) {
+        return if !decoder.yes_fast(likely[4] as u32) {
+            3
+        } else if !decoder.yes_fast(likely[5] as u32) {
+            5
+        } else {
+            6
+        };
+    }
+    if !decoder.yes_fast(likely[6] as u32) {
+        return 4;
+    }
+    if !decoder.yes_fast(likely[7] as u32) {
+        return 7;
+    }
+    if !decoder.yes(likely[8] as u32) { 8 } else { 9 }
 }
 
-/// Reads a 4×4 block's coefficients from position `first` on, into `numbers`, each dequantized
-/// (`steps`: DC and AC). Probabilities go by block type (`tables`), band, and the previous
-/// coefficient (zero, one, more); for the first, by `around` (how many of the two neighbours
-/// were non-zero). Returns the position after the last non-zero coefficient.
-fn spelled(decoder: &mut BoolDecoder, spelling: &[u8; 1056], [tables, around, first]: [usize; 3], steps: [i32; 2], numbers: &mut [i32]) -> usize {
-    // Eight bands of three contexts of eleven probabilities.
-    let bands = &spelling.as_chunks::<11>().0[tables * 24..][..24];
-    let likely = |place: usize, before: usize| &bands[STRETCH[place] * 3 + before];
-    let (mut place, mut no) = (first, likely(first, around));
-    while place < 16 {
-        // Is there another non-zero coefficient? And how many zeros before it?
-        if !decoder.yes(no[0] as u32) {
-            return place;
-        }
-        while !decoder.yes(no[1] as u32) {
+/// Reads a 4×4 block's coefficients from position `FIRST` on, into `numbers`, each dequantized
+/// (`steps`: DC and AC). Inline EOB fast path avoids calling into the full loop for empty blocks.
+#[inline(always)]
+fn spelled<const FIRST: usize>(decoder: &mut BoolDecoder, bands: &[[[u8; 11]; 3]; 8], around: usize, steps: [i32; 2], numbers: &mut [i16; 16]) -> (bool, usize) {
+    let no = &bands[FIRST][around];
+    decoder.ensure();
+    if !decoder.yes_fast(no[0] as u32) {
+        return (false, 0);
+    }
+    (true, spelled_nz::<FIRST>(decoder, bands, no, steps, numbers))
+}
+
+/// Decodes a non-empty 4×4 block after its initial EOB bit was already confirmed true. Inlined
+/// into each macroblock decoder so `BoolDecoder` stays in registers across all blocks of a macroblock.
+#[inline(always)]
+fn spelled_nz<'a, const FIRST: usize>(d: &mut BoolDecoder, bands: &'a [[[u8; 11]; 3]; 8], mut no: &'a [u8; 11], steps: [i32; 2], numbers: &mut [i16; 16]) -> usize {
+    *numbers = [0; 16];
+    let (mut place, mut last_nz) = (FIRST, 0usize);
+    loop {
+        while !d.yes_fast(no[1] as u32) {
             place += 1;
             if place == 16 {
-                return 16;
+                return last_nz;
             }
-            no = likely(place, 0);
+            d.ensure();
+            no = &bands[(STRETCH[place & 15] & 7) as usize][0];
         }
-        // One, or more: up to ten directly, beyond that a base plus extra bits.
-        let size = match () {
-            _ if !decoder.yes(no[2] as u32) => 1,
-            _ if !decoder.yes(no[3] as u32) => {
-                let more = decoder.yes(no[4] as u32);
-                2 + more as i32 + (more && decoder.yes(no[5] as u32)) as i32
-            }
-            _ if !decoder.yes(no[6] as u32) => {
-                let more = decoder.yes(no[7] as u32);
-                let (first, second) = (decoder.yes(if more { 165 } else { 159 }) as i32, (more && decoder.yes(145)) as i32);
-                5 + first + more as i32 * (2 + first + second)
-            }
-            _ => {
-                let range = 2 * decoder.yes(no[8] as u32) as usize;
-                let range = range + decoder.yes(no[9 + range / 2] as u32) as usize;
-                LARGE[range].iter().fold(0, |more, likely| 2 * more + decoder.yes(*likely as u32) as i32) + 3 + (8 << range)
-            }
-        };
-        no = likely(place + 1, if size == 1 { 1 } else { 2 });
-        // (Kept in sixteen bits, as every reader does: a damaged file's larger value wraps.)
-        numbers[ZIGZAG[place]] = (if decoder.yes(128) { -size } else { size } * steps[(place > 0) as usize]) as i16 as i32;
+        d.ensure();
+        let (size, next_ctx) = if !d.yes_fast(no[2] as u32) { (1, 1) } else { (large_coeff(d, no), 2) };
+        let step = if FIRST == 1 || place > 0 { steps[1] } else { steps[0] };
+        let mag = if size == 1 { step } else { size * step };
+        let val = (if d.half_fast() { -mag } else { mag }) as i16;
+        numbers[(ZIGZAG[place & 15] & 15) as usize] = val;
+        if val != 0 {
+            last_nz = place + 1;
+        }
         place += 1;
+        if place == 16 {
+            return last_nz;
+        }
+        no = &bands[(STRETCH[place & 15] & 7) as usize][next_ctx];
+        if !d.yes_fast(no[0] as u32) {
+            return last_nz;
+        }
     }
-    16
+}
+
+/// Decodes a coefficient magnitude `>= 2` (caller guarantees `decoder.bits >= 18`; restores
+/// `decoder.bits >= 18` on return).
+#[inline(always)]
+fn large_coeff(decoder: &mut BoolDecoder, no: &[u8; 11]) -> i32 {
+    if !decoder.yes_fast(no[3] as u32) {
+        let more = decoder.yes_fast(no[4] as u32);
+        decoder.ensure();
+        return 2 + more as i32 + (more && decoder.yes_fast(no[5] as u32)) as i32;
+    }
+    let big = decoder.yes_fast(no[6] as u32);
+    decoder.ensure();
+    if !big {
+        let more = decoder.yes_fast(no[7] as u32);
+        let first = decoder.yes_fast(if more { 165 } else { 159 }) as i32;
+        let second = (more && decoder.yes_fast(145)) as i32;
+        decoder.ensure();
+        return 5 + first + more as i32 * (2 + first + second);
+    }
+    let (size, next) = large_cat(*decoder, no);
+    *decoder = next;
+    size
+}
+
+/// Decodes a rare large coefficient (`>= 11`, categories 3..6) out of line so the hot loop stays
+/// compact while `BoolDecoder` stays in registers by value.
+#[cold]
+#[inline(never)]
+fn large_cat<'a>(mut decoder: BoolDecoder<'a>, no: &[u8; 11]) -> (i32, BoolDecoder<'a>) {
+    let range = 2 * decoder.yes_fast(no[8] as u32) as usize;
+    let range = range + decoder.yes_fast(no[9 + range / 2] as u32) as usize;
+    let size = LARGE[range].iter().fold(0, |more, &likely| 2 * more + decoder.yes(likely as u32) as i32) + 3 + (8 << range);
+    (size, decoder)
 }
 
 /// The inverse WHT: a macroblock's sixteen DC values from its Y2 coefficients, by sums and
 /// differences down the columns and along the rows.
-fn spread(numbers: &[i32; 16]) -> [i32; 16] {
+fn spread(numbers: &[i16; 16]) -> [i16; 16] {
     let turn = |[first, second, third, fourth]: [i32; 4]| [first + fourth + second + third, second - third + first - fourth, first + fourth - second - third, first - fourth - second + third];
-    let columns: [[i32; 4]; 4] = std::array::from_fn(|x| turn([numbers[x], numbers[4 + x], numbers[8 + x], numbers[12 + x]]));
+    let columns: [[i32; 4]; 4] = std::array::from_fn(|x| turn([numbers[x] as i32, numbers[4 + x] as i32, numbers[8 + x] as i32, numbers[12 + x] as i32]));
     let rows: [[i32; 4]; 4] = std::array::from_fn(|y| turn([columns[0][y], columns[1][y], columns[2][y], columns[3][y]]));
-    std::array::from_fn(|at| ((rows[at / 4][at % 4] + 3) >> 3) as i16 as i32)
+    std::array::from_fn(|at| ((rows[at >> 2][at & 3] + 3) >> 3) as i16)
 }
 
-/// Filters the pixels across one block edge. The first pixel after the edge is at `at`, pixels
-/// across it lie `step` apart, and the edge runs `along` from one to the next, `count` times.
-/// `[across, beside, own]` are the edge limit, the interior limit, and the high edge variance
-/// threshold above which the edge is kept sharper. `reach` is how many pixels each side may
-/// change: three, two, or only the two at the edge (the simple filter).
-fn edge(pixels: &mut [u8], [at, step, along, count]: [usize; 4], [across, beside, own]: [i32; 3], reach: usize) {
-    for at in (0..count).map(|place| at + place * along) {
-        // The pixels across the edge, four each side; and their differences.
-        let near: [i32; 8] = std::array::from_fn(|place| if reach == 0 && !(2..6).contains(&place) { 0 } else { pixels[at + place * step - 4 * step] as i32 });
-        let apart = |one: usize, other: usize| (near[one] - near[other]).abs();
-        let flat = reach == 0 || [(0, 1), (1, 2), (2, 3), (7, 6), (6, 5), (5, 4)].iter().all(|(one, other)| apart(*one, *other) <= beside);
-        if 4 * apart(3, 4) + apart(2, 5) > across || !flat {
-            continue;
-        }
-        let sharp = reach == 0 || apart(2, 3) > own || apart(5, 4) > own;
-        // How far the two edge pixels move toward each other, and from that the ones behind
-        // them.
-        let step_up = 3 * (near[4] - near[3]) + if sharp || reach == 3 { (near[2] - near[5]).clamp(-128, 127) } else { 0 };
-        let moves = match (sharp, reach) {
-            (true, _) => [0, 0, ((step_up + 3) >> 3).clamp(-16, 15), ((step_up + 4) >> 3).clamp(-16, 15), 0, 0],
-            (false, 3) => [9, 18, 27, 27, 18, 9].map(|part| (part * step_up.clamp(-128, 127) + 63) >> 7),
-            _ => {
-                let (first, second) = (((step_up + 4) >> 3).clamp(-16, 15), ((step_up + 3) >> 3).clamp(-16, 15));
-                [0, (first + 1) >> 1, second, first, (first + 1) >> 1, 0]
+/// Loop filter over one whole plane (`SIDE` is 16 for luma, 8 for chroma; `PLAIN` selects the
+/// simple luma-only filter).
+fn smooth_plane<const SIDE: usize, const PLAIN: bool>(pixels: &mut [u8], across: usize, down: usize, smoothed: &[Smoothed]) {
+    let stride = across * SIDE;
+    for (y, row) in smoothed.chunks_exact(across).take(down).enumerate() {
+        for (x, &block) in row.iter().enumerate() {
+            if block.across <= 0 {
+                continue;
             }
-        };
-        for (place, by) in moves.into_iter().enumerate().filter(|(_, by)| *by != 0) {
-            pixels[at + place * step - 3 * step] = (near[place + 1] + if place < 3 { by } else { -by }).clamp(0, 255) as u8;
+            let corner = y * SIDE * stride + x * SIDE;
+            let (mb, sub) = ([2 * (block.across + 4) + 1, block.beside, block.own], [2 * block.across + 1, block.beside, block.own]);
+            let v_sub = |px: &mut [u8], at| if PLAIN { filter_v_simple(px, stride, at, sub[0]) } else { filter_v::<SIDE, false>(px, stride, at, sub) };
+            let h_sub = |px: &mut [u8], at| if PLAIN { filter_h_simple(px, stride, at, sub[0]) } else { filter_h::<SIDE, false>(px, stride, at, sub) };
+            if x > 0 {
+                if PLAIN { filter_v_simple(pixels, stride, corner, mb[0]) } else { filter_v::<SIDE, true>(pixels, stride, corner, mb) }
+            }
+            if block.inside {
+                (4..SIDE).step_by(4).for_each(|i| v_sub(pixels, corner + i));
+            }
+            if y > 0 {
+                if PLAIN { filter_h_simple(pixels, stride, corner, mb[0]) } else { filter_h::<SIDE, true>(pixels, stride, corner, mb) }
+            }
+            if block.inside {
+                (4..SIDE).step_by(4).for_each(|i| h_sub(pixels, corner + i * stride));
+            }
+        }
+    }
+}
+
+/// Branchless, single-pass vectorizable macroblock edge filter on `N` parallel lanes (reach = 3).
+#[inline(always)]
+fn filter_core_mb<const N: usize>(lanes: &mut [[u8; N]; 8], [across, beside, own]: [i16; 3]) {
+    let (beside_u, own_u) = (beside as u8, own as u8);
+    for i in 0..N {
+        let (p3, p2, p1, p0, q0, q1, q2, q3) = (lanes[0][i], lanes[1][i], lanes[2][i], lanes[3][i], lanes[4][i], lanes[5][i], lanes[6][i], lanes[7][i]);
+        let flat = p3.abs_diff(p2).max(p2.abs_diff(p1)).max(p1.abs_diff(p0)).max(q3.abs_diff(q2)).max(q2.abs_diff(q1)).max(q1.abs_diff(q0)) <= beside_u;
+        let mask = flat && 4 * p0.abs_diff(q0) as i16 + p1.abs_diff(q1) as i16 <= across;
+        let sharp = p1.abs_diff(p0).max(q1.abs_diff(q0)) > own_u;
+        let (a2, a1, a0, b0, b1, b2) = (p2 as i16, p1 as i16, p0 as i16, q0 as i16, q1 as i16, q2 as i16);
+        let step_up = 3 * (b0 - a0) + (a1 - b1).clamp(-128, 127);
+        let w = step_up.clamp(-128, 127);
+        let (s_p0, s_q0) = (((step_up + 3) >> 3).clamp(-16, 15), ((step_up + 4) >> 3).clamp(-16, 15));
+        let (d2, d1, d0_p, d0_q) = if sharp { (0, 0, s_p0, s_q0) } else { ((9 * w + 63) >> 7, (18 * w + 63) >> 7, (27 * w + 63) >> 7, (27 * w + 63) >> 7) };
+        let (d2, d1, d0_p, d0_q) = if mask { (d2, d1, d0_p, d0_q) } else { (0, 0, 0, 0) };
+        lanes[1][i] = (a2 + d2).clamp(0, 255) as u8;
+        lanes[2][i] = (a1 + d1).clamp(0, 255) as u8;
+        lanes[3][i] = (a0 + d0_p).clamp(0, 255) as u8;
+        lanes[4][i] = (b0 - d0_q).clamp(0, 255) as u8;
+        lanes[5][i] = (b1 - d1).clamp(0, 255) as u8;
+        lanes[6][i] = (b2 - d2).clamp(0, 255) as u8;
+    }
+}
+
+/// Branchless, single-pass vectorizable subblock edge filter on `N` parallel lanes (reach = 2).
+#[inline(always)]
+fn filter_core_sub<const N: usize>(lanes: &mut [[u8; N]; 8], [across, beside, own]: [i16; 3]) {
+    let (beside_u, own_u) = (beside as u8, own as u8);
+    for i in 0..N {
+        let (p3, p2, p1, p0, q0, q1, q2, q3) = (lanes[0][i], lanes[1][i], lanes[2][i], lanes[3][i], lanes[4][i], lanes[5][i], lanes[6][i], lanes[7][i]);
+        let flat = p3.abs_diff(p2).max(p2.abs_diff(p1)).max(p1.abs_diff(p0)).max(q3.abs_diff(q2)).max(q2.abs_diff(q1)).max(q1.abs_diff(q0)) <= beside_u;
+        let mask = flat && 4 * p0.abs_diff(q0) as i16 + p1.abs_diff(q1) as i16 <= across;
+        let sharp = p1.abs_diff(p0).max(q1.abs_diff(q0)) > own_u;
+        let (a1, a0, b0, b1) = (p1 as i16, p0 as i16, q0 as i16, q1 as i16);
+        let step_up = 3 * (b0 - a0) + if sharp { (a1 - b1).clamp(-128, 127) } else { 0 };
+        let (first, second) = (((step_up + 4) >> 3).clamp(-16, 15), ((step_up + 3) >> 3).clamp(-16, 15));
+        let outer = if sharp { 0 } else { (first + 1) >> 1 };
+        let (d1, d0_p, d0_q) = if mask { (outer, second, first) } else { (0, 0, 0) };
+        lanes[2][i] = (a1 + d1).clamp(0, 255) as u8;
+        lanes[3][i] = (a0 + d0_p).clamp(0, 255) as u8;
+        lanes[4][i] = (b0 - d0_q).clamp(0, 255) as u8;
+        lanes[5][i] = (b1 - d1).clamp(0, 255) as u8;
+    }
+}
+
+/// Branchless, single-pass vectorizable simple edge filter on `N` parallel lanes (reach = 0).
+#[inline(always)]
+fn filter_core_simple<const N: usize>(lanes: &mut [[u8; N]; 4], across: i16) {
+    for i in 0..N {
+        let (p1, p0, q0, q1) = (lanes[0][i], lanes[1][i], lanes[2][i], lanes[3][i]);
+        let mask = 4 * p0.abs_diff(q0) as i16 + p1.abs_diff(q1) as i16 <= across;
+        let (a1, a0, b0, b1) = (p1 as i16, p0 as i16, q0 as i16, q1 as i16);
+        let step_up = 3 * (b0 - a0) + (a1 - b1).clamp(-128, 127);
+        let (d_p, d_q) = if mask { (((step_up + 3) >> 3).clamp(-16, 15), ((step_up + 4) >> 3).clamp(-16, 15)) } else { (0, 0) };
+        lanes[1][i] = (a0 + d_p).clamp(0, 255) as u8;
+        lanes[2][i] = (b0 - d_q).clamp(0, 255) as u8;
+    }
+}
+
+/// In-register SWAR 8×8 byte matrix transpose (its own inverse): turns eight 8-byte vertical edge
+/// rows into eight 8-lane vectors so the horizontal SIMD filter runs branchlessly on vertical edges.
+#[inline(always)]
+fn transpose8x8(rows: [[u8; 8]; 8]) -> [[u8; 8]; 8] {
+    let r = rows.map(u64::from_le_bytes);
+    let m1 = 0x00ff_00ff_00ff_00ffu64;
+    let (a0, a1) = ((r[0] & m1) | ((r[1] & m1) << 8), ((r[0] >> 8) & m1) | (r[1] & !m1));
+    let (a2, a3) = ((r[2] & m1) | ((r[3] & m1) << 8), ((r[2] >> 8) & m1) | (r[3] & !m1));
+    let (a4, a5) = ((r[4] & m1) | ((r[5] & m1) << 8), ((r[4] >> 8) & m1) | (r[5] & !m1));
+    let (a6, a7) = ((r[6] & m1) | ((r[7] & m1) << 8), ((r[6] >> 8) & m1) | (r[7] & !m1));
+    let m2 = 0x0000_ffff_0000_ffffu64;
+    let (b0, b2) = ((a0 & m2) | ((a2 & m2) << 16), ((a0 >> 16) & m2) | (a2 & !m2));
+    let (b1, b3) = ((a1 & m2) | ((a3 & m2) << 16), ((a1 >> 16) & m2) | (a3 & !m2));
+    let (b4, b6) = ((a4 & m2) | ((a6 & m2) << 16), ((a4 >> 16) & m2) | (a6 & !m2));
+    let (b5, b7) = ((a5 & m2) | ((a7 & m2) << 16), ((a5 >> 16) & m2) | (a7 & !m2));
+    let m3 = 0x0000_0000_ffff_ffffu64;
+    [(b0 & m3) | (b4 << 32), (b1 & m3) | (b5 << 32), (b2 & m3) | (b6 << 32), (b3 & m3) | (b7 << 32), (b0 >> 32) | (b4 & !m3), (b1 >> 32) | (b5 & !m3), (b2 >> 32) | (b6 & !m3), (b3 >> 32) | (b7 & !m3)]
+        .map(u64::to_le_bytes)
+}
+
+/// Horizontal macroblock (`MB = true`) or subblock (`MB = false`) edge filter on `N` contiguous
+/// columns.
+#[inline(always)]
+fn filter_h<const N: usize, const MB: bool>(pixels: &mut [u8], stride: usize, at: usize, limits: [i32; 3]) {
+    if stride < N {
+        return;
+    }
+    let base = at - 4 * stride;
+    let win = &mut pixels[base..base + 7 * stride + N];
+    let mut lanes = [[0u8; N]; 8];
+    for (r, lane) in lanes.iter_mut().enumerate() {
+        lane.copy_from_slice(&win[r * stride..][..N]);
+    }
+    let lim = limits.map(|v| v as i16);
+    if MB {
+        filter_core_mb(&mut lanes, lim);
+    } else {
+        filter_core_sub(&mut lanes, lim);
+    }
+    for r in if MB { 1..7 } else { 2..6 } {
+        win[r * stride..][..N].copy_from_slice(&lanes[r]);
+    }
+}
+
+/// Horizontal simple edge filter on 16 contiguous luma columns.
+#[inline(always)]
+fn filter_h_simple(pixels: &mut [u8], stride: usize, at: usize, across: i32) {
+    if stride < 16 {
+        return;
+    }
+    let base = at - 2 * stride;
+    let win = &mut pixels[base..base + 3 * stride + 16];
+    let mut lanes = [[0u8; 16]; 4];
+    for (r, lane) in lanes.iter_mut().enumerate() {
+        lane.copy_from_slice(&win[r * stride..][..16]);
+    }
+    filter_core_simple(&mut lanes, across as i16);
+    win[stride..][..16].copy_from_slice(&lanes[1]);
+    win[2 * stride..][..16].copy_from_slice(&lanes[2]);
+}
+
+/// Vertical macroblock (`MB = true`) or subblock (`MB = false`) edge filter on eight rows using
+/// in-register 8×8 transpose + SIMD core.
+#[inline(always)]
+fn filter_v8<const MB: bool>(pixels: &mut [u8], stride: usize, at: usize, limits: [i16; 3]) {
+    if stride < 8 {
+        return;
+    }
+    let win = &mut pixels[at - 4..at - 4 + 7 * stride + 8];
+    let mut rows = [[0u8; 8]; 8];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.copy_from_slice(&win[i * stride..][..8]);
+    }
+    let mut lanes = transpose8x8(rows);
+    if MB {
+        filter_core_mb(&mut lanes, limits);
+    } else {
+        filter_core_sub(&mut lanes, limits);
+    }
+    for (i, row) in transpose8x8(lanes).iter().enumerate() {
+        win[i * stride..][..8].copy_from_slice(row);
+    }
+}
+
+/// Vertical macroblock (`MB = true`) or subblock (`MB = false`) edge filter over `N` rows (8 for
+/// chroma, 16 as two 8-row halves for luma).
+#[inline(always)]
+fn filter_v<const N: usize, const MB: bool>(pixels: &mut [u8], stride: usize, at: usize, limits: [i32; 3]) {
+    let lim = limits.map(|v| v as i16);
+    filter_v8::<MB>(pixels, stride, at, lim);
+    if N == 16 {
+        filter_v8::<MB>(pixels, stride, at + 8 * stride, lim);
+    }
+}
+
+/// Vertical simple edge filter over 16 luma rows (two 8-row halves transposed in registers).
+#[inline(always)]
+fn filter_v_simple(pixels: &mut [u8], stride: usize, at: usize, across: i32) {
+    if stride < 4 {
+        return;
+    }
+    let m1 = 0x00ff_00ff_00ff_00ffu64;
+    let m2 = 0x0000_ffff_0000_ffffu64;
+    for half in 0..2 {
+        let win = &mut pixels[at - 2 + half * 8 * stride..at - 2 + (half * 8 + 7) * stride + 4];
+        let mut r = [0u64; 8];
+        for (i, dst) in r.iter_mut().enumerate() {
+            let s = &win[i * stride..][..4];
+            *dst = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u64;
+        }
+        let (a0, a1) = ((r[0] & m1) | ((r[1] & m1) << 8), ((r[0] >> 8) & m1) | (r[1] & !m1));
+        let (a2, a3) = ((r[2] & m1) | ((r[3] & m1) << 8), ((r[2] >> 8) & m1) | (r[3] & !m1));
+        let (a4, a5) = ((r[4] & m1) | ((r[5] & m1) << 8), ((r[4] >> 8) & m1) | (r[5] & !m1));
+        let (a6, a7) = ((r[6] & m1) | ((r[7] & m1) << 8), ((r[6] >> 8) & m1) | (r[7] & !m1));
+        let (b0, b2) = ((a0 & m2) | ((a2 & m2) << 16), ((a0 >> 16) & m2) | (a2 & !m2));
+        let (b1, b3) = ((a1 & m2) | ((a3 & m2) << 16), ((a1 >> 16) & m2) | (a3 & !m2));
+        let (b4, b6) = ((a4 & m2) | ((a6 & m2) << 16), ((a4 >> 16) & m2) | (a6 & !m2));
+        let (b5, b7) = ((a5 & m2) | ((a7 & m2) << 16), ((a5 >> 16) & m2) | (a7 & !m2));
+        let mut lanes = [b0 | (b4 << 32), b1 | (b5 << 32), b2 | (b6 << 32), b3 | (b7 << 32)].map(u64::to_le_bytes);
+        filter_core_simple(&mut lanes, across as i16);
+        for i in 0..8 {
+            let s = &mut win[i * stride + 1..][..2];
+            (s[0], s[1]) = (lanes[1][i], lanes[2][i]);
         }
     }
 }
@@ -1065,13 +1678,21 @@ fn solidity(chunk: &[u8], [wide, high]: [usize; 2]) -> Option<Vec<u8>> {
         1 => picture(&mut Bits::of(rest), [wide, high])?.iter().map(|pixel| (pixel >> 8) as u8).collect(),
         _ => return None,
     };
-    for at in (1..wide * high).filter(|_| header >> 2 & 3 != 0) {
-        let before = |back: usize| solid[at - back] as i32;
-        solid[at] = solid[at].wrapping_add(match (header >> 2 & 3, at < wide, at % wide == 0) {
-            (_, true, _) | (1, _, false) => before(1),
-            (_, _, true) | (2, ..) => before(wide),
-            _ => (before(1) + before(wide) - before(wide + 1)).clamp(0, 255),
-        } as u8);
+    let filter = header >> 2 & 3;
+    if filter == 0 || solid.is_empty() {
+        return Some(solid);
+    }
+    for x in 1..wide {
+        solid[x] = solid[x].wrapping_add(solid[x - 1]);
+    }
+    for y in 1..high {
+        let (prev, curr) = solid[(y - 1) * wide..(y + 1) * wide].split_at_mut(wide);
+        curr[0] = curr[0].wrapping_add(prev[0]);
+        match filter {
+            1 => (1..wide).for_each(|x| curr[x] = curr[x].wrapping_add(curr[x - 1])),
+            2 => (1..wide).for_each(|x| curr[x] = curr[x].wrapping_add(prev[x])),
+            _ => (1..wide).for_each(|x| curr[x] = curr[x].wrapping_add((curr[x - 1] as i32 + prev[x] as i32 - prev[x - 1] as i32).clamp(0, 255) as u8)),
+        }
     }
     Some(solid)
 }

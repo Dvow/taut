@@ -149,8 +149,7 @@ pub(crate) fn bar(tree: &Tree, at: u32, r: Rect, axis: usize) -> Option<(Rect, f
     // scrolled past, and as more to scroll.
     let (room, end, offset, left_out) = (tree.available(at, axis), tree.scroll_end(at, axis), tree.specs[at as usize].offset[axis], tree.shift(at, axis));
     let short = if tree.has_bar(at, 1 - axis) { BAR } else { 0.0 };
-    let strip = [rect(r.x, r.bottom() - BAR, r.w - short, BAR), rect(r.right() - BAR, r.y, BAR, r.h - short)][axis];
-    let (from, run) = [(strip.x, strip.w), (strip.y, strip.h)][axis];
+    let (strip, from, run) = if axis == 0 { (rect(r.x, r.bottom() - BAR, r.w - short, BAR), r.x, r.w - short) } else { (rect(r.right() - BAR, r.y, BAR, r.h - short), r.y, r.h - short) };
     let long = (run * room / (room + end + left_out)).max(24.0).min(run);
     Some((strip, from + (run - long) * (offset + left_out) / (end + left_out), long))
 }
@@ -453,12 +452,27 @@ impl Painter<'_> {
 
     /// A box kept in view shows in all of its parent's view, not just where the parent's
     /// scrolled content shows: the canvas is clipped to that until the box is left.
+    #[cold]
+    #[inline(never)]
     fn widen(&mut self, at: u32, canvas: &mut Canvas) {
         let (up, held) = (self.tree.specs[at as usize].frame.parent, canvas.clip_pixels());
         // The last clip put away is the parent's.
         canvas.restore_clip(self.clips.last().copied().unwrap_or(held));
         canvas.clip(self.tree.view(up, self.tree.rect_of(up)));
         self.clips.push(held);
+    }
+
+    /// Draws scroll bars for box `at` at `r`.
+    #[cold]
+    #[inline(never)]
+    fn paint_bars(&self, at: u32, r: Rect, canvas: &mut Canvas) {
+        let id = self.tree.specs[at as usize].id;
+        for axis in 0..2 {
+            let Some((strip, from, long)) = bar(self.tree, at, r, axis) else { continue };
+            let color = if self.bar == bar_id(id, axis) { self.theme.text_faint } else { self.theme.line_strong };
+            let part = if axis == 0 { rect(from + 2.0, strip.y + 2.0, long - 4.0, 6.0) } else { rect(strip.x + 2.0, from + 2.0, 6.0, long - 4.0) };
+            canvas.rounded(part, 3.0, color);
+        }
     }
 
     /// What lies over a box's content: its scroll bars and focus ring. (And the clip sticky
@@ -477,12 +491,7 @@ impl Painter<'_> {
             clipped = true;
         }
         if spec.frame.scroll != [false; 2] || step.at == PAGE {
-            for axis in 0..2 {
-                let Some((strip, from, long)) = bar(self.tree, step.at, r, axis) else { continue };
-                let color = if self.bar == bar_id(spec.id, axis) { self.theme.text_faint } else { self.theme.line_strong };
-                let part = [rect(from + 2.0, strip.y + 2.0, long - 4.0, 6.0), rect(strip.x + 2.0, from + 2.0, 6.0, long - 4.0)][axis];
-                canvas.rounded(part, 3.0, color);
-            }
+            self.paint_bars(step.at, r, canvas);
         }
         // On a box filled with the accent, the ring takes the colour of text on it, to be seen.
         if self.focus != 0 && spec.id == self.focus {
@@ -557,50 +566,69 @@ impl Painter<'_> {
         let vis = if held.is_some() { visible_bounds(canvas) } else { vis };
         match spec.content {
             Content::None | Content::Gradient { .. } => {}
-            Content::Stripes { color, .. } => self.shows.stripes.map_or((), |stripes| stripes(self.tree, at, r, color, canvas)),
             // (Text too small to read, where a pan-zoom view shrinks it, shows as bars.)
             Content::Text { font, .. } => match self.shows.stand_in {
                 Some(stand_in) if font.size < LEGIBLE => stand_in(self, at, inside, canvas),
                 _ => self.words(at, inside, vis, wavy, canvas),
             },
-            // A picture the app let go draws nothing.
-            Content::Picture { picture, keep } => {
-                let scale = canvas.scale();
-                let to = self.pictures.get(picture).map_or(inside, |stored| fit_aspect(inside, [stored.width as f32, (stored.pixels.len() / stored.width.max(1)) as f32], keep));
-                // (A video's frame left on the GPU is drawn from there where the GPU records this
-                // paint and can.)
-                #[cfg(all(feature = "video", feature = "gpu-draw", not(target_family = "wasm")))]
-                let lay = self.shows.picture.filter(|_| !self.pictures.get(picture).and_then(|stored| stored.frame.as_ref()).is_some_and(|frame| canvas.video_frame(frame, to, spec.radius)));
-                #[cfg(not(all(feature = "video", feature = "gpu-draw", not(target_family = "wasm"))))]
-                let lay = self.shows.picture;
-                let shown = lay.zip(self.pictures.get_mut(picture)).map(|(lay, stored)| (lay, stored.shown(to.w * scale, to.h * scale)));
-                shown.map_or((), |(lay, (pixels, width))| lay(canvas, pixels, width, to, spec.radius))
-            }
-            Content::Drawing { drawing, color, keep } => {
-                let to = self.drawings.get(drawing).map_or(inside, |kept| fit_aspect(inside, kept.size(), keep));
-                self.shows.drawing.zip(self.drawings.get_mut(drawing)).map_or((), |(show, kept)| show(kept, to, color, canvas))
-            }
-            Content::Animation { animation, frame, keep } => {
-                let to = self.animations.get(animation).map_or(inside, |anim| fit_aspect(inside, anim.size().map(|side| side as f32), keep));
-                let shown = self.shows.animation.zip(self.animations.get_mut(animation)).map(|(shown, anim)| shown(anim, frame as usize));
-                shown.zip(self.shows.picture).map_or((), |((pixels, width), lay)| lay(canvas, pixels, width, to, spec.radius))
-            }
-            // A box with a solid fill, square corners and no border gets its scene drawn on
-            // that colour and copied as is; any other has it blended over the box.
-            Content::Scene { scene } => {
-                let plain = spec.fill.a() == 255 && spec.radius == 0.0 && spec.border_width == 0.0;
-                self.scenes.show(scene, inside, plain.then_some(spec.fill), canvas)
-            }
             Content::Icon { icon, color } => self.icon(icon, color, inside, r, canvas),
-            // The app's own shape, clipped to its box.
-            Content::Shape { shape } => {
-                let draw = self.shows.shape.map(|draw| move |canvas: &mut Canvas| draw(&self.shapes[shape as usize], canvas, pt(inside.x, inside.y)));
-                draw.map_or((), |draw| canvas.with_clip(r, draw))
-            }
+            _ => self.content_other(at, inside, r, canvas),
         }
         if let Some(before) = held {
             canvas.restore_clip(before);
         }
+    }
+
+    /// Non-text, non-icon content: stripes, pictures, drawings, animations, scenes, and shapes.
+    #[cold]
+    #[inline(never)]
+    fn content_other(&mut self, at: u32, inside: Rect, r: Rect, canvas: &mut Canvas) {
+        let spec = &self.tree.specs[at as usize];
+        match spec.content {
+            Content::Stripes { color, .. } => self.shows.stripes.map_or((), |stripes| stripes(self.tree, at, r, color, canvas)),
+            Content::Picture { picture, keep } => self.draw_picture(picture, keep, inside, spec.radius, canvas),
+            Content::Drawing { drawing, color, keep } => self.draw_drawing(drawing, color, keep, inside, canvas),
+            Content::Animation { animation, frame, keep } => self.draw_animation(animation, frame, keep, inside, spec.radius, canvas),
+            // A box with a solid fill, square corners and no border gets its scene drawn on
+            // that colour and copied as is; any other has it blended over the box.
+            Content::Scene { scene } => self.scenes.show(scene, inside, (spec.fill.a() == 255 && spec.radius == 0.0 && spec.border_width == 0.0).then_some(spec.fill), canvas),
+            // The app's own shape, clipped to its box.
+            Content::Shape { shape } => self.draw_shape(shape, inside, r, canvas),
+            _ => {}
+        }
+    }
+
+    fn draw_picture(&mut self, picture: u32, keep: bool, inside: Rect, radius: f32, canvas: &mut Canvas) {
+        let Some(stored) = self.pictures.get_mut(picture) else { return };
+        let (scale, to) = (canvas.scale(), fit_aspect(inside, [stored.width as f32, (stored.pixels.len() / stored.width.max(1)) as f32], keep));
+        // (A video's frame left on the GPU is drawn from there where the GPU records this
+        // paint and can.)
+        #[cfg(all(feature = "video", feature = "gpu-draw", not(target_family = "wasm")))]
+        if stored.frame.as_ref().is_some_and(|frame| canvas.video_frame(frame, to, radius)) {
+            return;
+        }
+        let Some(lay) = self.shows.picture else { return };
+        let (pixels, width) = stored.shown(to.w * scale, to.h * scale);
+        lay(canvas, pixels, width, to, radius);
+    }
+
+    fn draw_drawing(&mut self, drawing: u32, color: Color, keep: bool, inside: Rect, canvas: &mut Canvas) {
+        let (Some(show), Some(kept)) = (self.shows.drawing, self.drawings.get_mut(drawing)) else { return };
+        show(kept, fit_aspect(inside, kept.size(), keep), color, canvas);
+    }
+
+    fn draw_animation(&mut self, animation: u32, frame: u32, keep: bool, inside: Rect, radius: f32, canvas: &mut Canvas) {
+        let (Some(shown), Some(lay), Some(anim)) = (self.shows.animation, self.shows.picture, self.animations.get_mut(animation)) else { return };
+        let to = fit_aspect(inside, anim.size().map(|side| side as f32), keep);
+        let (pixels, width) = shown(anim, frame as usize);
+        lay(canvas, pixels, width, to, radius);
+    }
+
+    fn draw_shape(&self, shape: u32, inside: Rect, r: Rect, canvas: &mut Canvas) {
+        let Some(draw) = self.shows.shape else { return };
+        let before = canvas.clip(r);
+        draw(&self.shapes[shape as usize], canvas, pt(inside.x, inside.y));
+        canvas.restore_clip(before);
     }
 
     /// An icon at `inside` in a colour, clipped to its box at `r`. Rasterized once per size
@@ -608,6 +636,7 @@ impl Painter<'_> {
     /// stroked). It is a square as wide as `inside` on whole pixels: in a box shorter than
     /// wide, or at a scale putting its corner and width half way between pixels, a pixel could
     /// lie past the box, where changes are not tracked; so none does.
+    #[inline(never)]
     fn icon(&mut self, at: u32, color: Color, inside: Rect, r: Rect, canvas: &mut Canvas) {
         let (icon, scale, Some(draw_mask)) = (self.icons[at as usize], canvas.scale(), self.shows.icon) else { return };
         let px = (inside.w * scale).round().max(1.0) as u32;
@@ -643,6 +672,7 @@ impl Painter<'_> {
     }
 
     /// Wrapped, unedited, undecorated text: only the lines touching `vis` are drawn.
+    #[inline(never)]
     fn words_wrapped(&mut self, at: u32, inside: Rect, vis: [f32; 4], canvas: &mut Canvas) {
         let (tree, place) = (self.tree, &self.tree.places[at as usize]);
         let Content::Text { start, end, font, color, side, .. } = tree.specs[at as usize].content else { return };
@@ -665,6 +695,8 @@ impl Painter<'_> {
     }
 
     /// Text with selection, cursor, decoration, or single-line ellipsis clipping.
+    #[cold]
+    #[inline(never)]
     fn words_styled(&mut self, at: u32, inside: Rect, vis: [f32; 4], scale: f32, canvas: &mut Canvas) {
         let tree = self.tree;
         let (spec, place) = (&tree.specs[at as usize], &tree.places[at as usize]);

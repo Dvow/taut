@@ -5,7 +5,7 @@
 //! The buffer need not be the whole window. A canvas knows where its buffer sits in the window,
 //! so a tall window can be drawn through a short buffer, strip by strip, and memory does not
 //! grow with the window.
-use crate::color::{Blend, Color, div255};
+use crate::color::{Blend, Color};
 use crate::geom::{Point, Rect, pt, rect};
 use crate::path::Path;
 use crate::union_fill::UnionFill;
@@ -181,13 +181,13 @@ impl<'a> Canvas<'a> {
         if fade == 0 {
             return kept.truncate(from);
         }
-        let (stride, w_src, w_dst) = (self.width as usize, fade as u32, 255 - fade as u32);
+        let stride = self.width as usize;
         let mut at = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
         for under in kept[from..].chunks_exact(wide) {
             let row = &mut self.pixels[at..at + wide];
             match fade {
                 255 => row.copy_from_slice(under),
-                _ => blend_between(row, under, w_dst, w_src),
+                _ => row.iter_mut().zip(under).for_each(|(d, &s)| *d = between(*d, s, fade as u32)),
             }
             at += stride;
         }
@@ -223,14 +223,14 @@ impl<'a> Canvas<'a> {
         if left >= right || top >= bottom || fade == 255 {
             return;
         }
-        let (span, stride, w_dst) = ((right - left) as usize, self.width as usize, fade as u32);
+        let (span, stride) = ((right - left) as usize, self.width as usize);
         let mut dst = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
         let mut src = (top - area[1]) as usize * wide + (left - area[0]) as usize;
         for _ in top..bottom {
             let (row, drawn) = (&mut self.pixels[dst..dst + span], &layer[src..src + span]);
             match fade {
                 0 => row.copy_from_slice(drawn),
-                _ => blend_between(row, drawn, w_dst, solid),
+                _ => row.iter_mut().zip(drawn).for_each(|(d, &s)| *d = between(*d, s, solid)),
             }
             dst += stride;
             src += wide;
@@ -251,7 +251,7 @@ impl<'a> Canvas<'a> {
         if let Some(list) = self.list.as_deref_mut() {
             return list.failed = true;
         }
-        spread(self.pixels, color.over(0, 255));
+        self.pixels.fill(color.over(0, 255));
     }
     /// Clears the clip rect to transparent.
     pub fn erase(&mut self) {
@@ -263,33 +263,40 @@ impl<'a> Canvas<'a> {
         if left >= right || top >= bottom {
             return;
         }
+        let (stride, mut span, mut rows) = (self.width as usize, (right - left) as usize, (bottom - top) as usize);
         if left == self.origin.0 && right == self.origin.0 + self.width {
-            let from = ((top - self.origin.1) * self.width) as usize;
-            let to = ((bottom - self.origin.1) * self.width) as usize;
-            return spread(&mut self.pixels[from..to], 0);
+            (span, rows) = (span * rows, 1);
         }
-        let (stride, span) = (self.width as usize, (right - left) as usize);
         let mut at = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
-        for _ in top..bottom {
-            spread(&mut self.pixels[at..at + span], 0);
+        for _ in 0..rows {
+            self.pixels[at..at + span].fill(0);
             at += stride;
         }
     }
 
     /// Fills or blends a pixel-aligned rectangle already within the clip.
-    #[inline(always)]
+    #[inline(never)]
     fn fill_box(&mut self, [left, top, right, bottom]: [i32; 4], blend: Blend) {
         if left >= right || top >= bottom {
             return;
         }
+        let (stride, mut span, mut rows) = (self.width as usize, (right - left) as usize, (bottom - top) as usize);
         if left == self.origin.0 && right == self.origin.0 + self.width {
-            let from = ((top - self.origin.1) * self.width) as usize;
-            let to = ((bottom - self.origin.1) * self.width) as usize;
-            return blend.span(&mut self.pixels[from..to]);
+            (span, rows) = (span * rows, 1);
         }
-        let (stride, span, rows) = (self.width as usize, (right - left) as usize, (bottom - top) as usize);
-        let at = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
-        fill_rows(self.pixels, at, stride, span, rows, blend);
+        let mut at = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
+        if blend.is_solid() {
+            let fill = blend.fill();
+            for _ in 0..rows {
+                self.pixels[at..at + span].fill(fill);
+                at += stride;
+            }
+            return;
+        }
+        for _ in 0..rows {
+            blend.span(&mut self.pixels[at..at + span]);
+            at += stride;
+        }
     }
 
     /// A square-cornered rectangle. Its edges snap to whole pixels, so it is crisp. (Most of
@@ -361,11 +368,11 @@ impl<'a> Canvas<'a> {
             let box_px = [(x0 - reach) as i32, (x1 + reach) as i32, (y0 - reach) as i32, (y1 + reach) as i32];
             return SHADOWS.with(|cache| {
                 let mut slot = cache.borrow_mut();
-                let mask = slot.get_or_insert_with(|| Box::new(ShadowCache::new())).get(radius, reach, side);
-                self.shadow_corner_band(&mask.top, box_px, xs, top..mid_top, side, [radius, reach, 0.0], blend);
+                let [top_mask, bot_mask] = slot.get_or_insert_with(MaskCache::boxed).get(radius, reach, |m| fill_shadow_corner(m, radius, reach, side));
+                self.shadow_corner_band(top_mask, box_px, xs, top..mid_top, side, [radius, reach, 0.0], blend);
                 self.shadow_mid(mid_top..split_y, xs, [x_lo, x_hi, radius, reach], blend);
                 self.shadow_band(split_y..mid_bot, xs, edges, params, blend);
-                self.shadow_corner_band(&mask.bot, box_px, xs, mid_bot..bottom, side, [radius, reach, 1.0], blend);
+                self.shadow_corner_band(bot_mask, box_px, xs, mid_bot..bottom, side, [radius, reach, 1.0], blend);
             });
         }
         if mid_top < split_y && left_n <= 64 && far_n <= 64 {
@@ -403,16 +410,11 @@ impl<'a> Canvas<'a> {
             let (near, rest) = self.pixels[at..at + span].split_at_mut(left_n);
             let (mid, far) = rest.split_at_mut(mid_n);
             match solid {
-                true => (blend.mask_solid(near, &crow[nl..nr]), blend.mask_solid_rev(far, &crow[fl..fr])),
-                false => (blend.mask_alpha(near, &crow[nl..nr]), blend.mask_alpha_rev(far, &crow[fl..fr])),
+                true => (blend.mask::<true, false>(near, &crow[nl..nr]), blend.mask::<true, true>(far, &crow[fl..fr])),
+                false => (blend.mask::<false, false>(near, &crow[nl..nr]), blend.mask::<false, true>(far, &crow[fl..fr])),
             };
             if !mid.is_empty() {
-                let dy = side as f32 - (cy as f32 + 0.5);
-                let away = (dy * dy).sqrt() - radius;
-                let near = if away > -1.0 { (1.0 - away / reach).clamp(0.0, 1.0) } else { below };
-                let cov = (near * near * 255.0) as u32;
-                let a = if solid { cov } else { div255(blend.alpha() * cov) };
-                blend.span_alpha(mid, a);
+                blend.span_alpha(mid, blend.effective(shadow_cov(side as f32 - (cy as f32 + 0.5), radius, reach, below)));
             }
             at += stride;
         }
@@ -443,11 +445,7 @@ impl<'a> Canvas<'a> {
             shadow_edge(far, mid_r, [x_lo, x_hi], dy2, [radius, reach, limit, inner_lim, below], blend);
             if !mid.is_empty() && dy2 < limit {
                 // Under the box nothing shows anyway; below its lower edge the shadow is darkest.
-                let away = dy2.sqrt() - radius;
-                let near = if away > -1.0 { (1.0 - away / reach).clamp(0.0, 1.0) } else { below };
-                let cov = (near * near * 255.0) as u32;
-                let a = if blend.is_solid() { cov } else { div255(blend.alpha() * cov) };
-                blend.span_alpha(mid, a);
+                blend.span_alpha(mid, blend.effective(shadow_cov(dy, radius, reach, below)));
             }
             at += stride;
         }
@@ -462,16 +460,14 @@ impl<'a> Canvas<'a> {
         let (mut lbuf, mut rbuf) = ([0u8; 64], [0u8; 64]);
         let (lo, ln) = shadow_profile(&mut lbuf, left, left_n, [x_lo, x_hi], [radius, reach], blend);
         let (ro, rn) = shadow_profile(&mut rbuf, mid_r, far_n, [x_lo, x_hi], [radius, reach], blend);
-        let mid_away = 0.0f32.sqrt() - radius;
-        let mid_cov = if mid_away > -1.0 { ((1.0 - mid_away / reach).clamp(0.0, 1.0).powi(2) * 255.0) as u32 } else { 0 };
-        let mid_a = if blend.is_solid() { mid_cov } else { div255(blend.alpha() * mid_cov) };
+        let mid_a = blend.effective(shadow_cov(0.0, radius, reach, 0.0));
         let (stride, solid) = (self.width as usize, blend.is_solid());
         let (l_off, r_off, m_off) = (lo, left_n + mid_n + ro, left_n);
         let (lmask, rmask) = (&lbuf[lo..lo + ln], &rbuf[ro..ro + rn]);
         let mut at = ((rows.start - self.origin.1) * self.width + (left - self.origin.0)) as usize;
         for _ in rows {
             match solid {
-                true => (blend.mask_solid(&mut self.pixels[at + l_off..at + l_off + ln], lmask), blend.mask_solid(&mut self.pixels[at + r_off..at + r_off + rn], rmask)),
+                true => (blend.mask::<true, false>(&mut self.pixels[at + l_off..at + l_off + ln], lmask), blend.mask::<true, false>(&mut self.pixels[at + r_off..at + r_off + rn], rmask)),
                 false => (blend.mask_scaled(&mut self.pixels[at + l_off..at + l_off + ln], lmask), blend.mask_scaled(&mut self.pixels[at + r_off..at + r_off + rn], rmask)),
             };
             if mid_n > 0 && mid_a != 0 {
@@ -543,13 +539,16 @@ impl<'a> Canvas<'a> {
     fn ring_corners(&mut self, bounds: [f32; 4], ints: [i32; 4], view: [i32; 6], radius: f32, thick: f32, ends: i32, blend: Blend) {
         let ([x0, y0, x1, y1], [ix0, iy0, ix1, iy1], [left, top, right, bottom, mid_top, mid_bot]) = (bounds, ints, view);
         let (from, hollow) = ((ix0 + ends).clamp(left, right), thick.is_finite());
-        let (to, hy0, hy1) = ((ix1 - ends).clamp(from, right), y0 + thick, y1 - thick);
+        let (to, edge) = ((ix1 - ends).clamp(from, right), if hollow { thick.min(16_777_216.0) as i32 } else { 0 });
         let (xs, ys) = ([left, from, to, right], [top, mid_top, mid_bot, bottom]);
-        if left >= from && to >= right {
-            // Only the straight middle between corners is visible: no corner mask needed.
-            return self.ring_corner_mids([from, to], ys, hollow, [hy0, hy1], blend);
-        }
         let bound_max = x0.abs().max(y0.abs()).max(x1.abs()).max(y1.abs());
+        if bound_max <= 16_777_216.0 && left >= from && to >= right {
+            // Only the straight middle between corners is visible: no corner mask needed.
+            let top_end = if hollow { (iy0 + edge).clamp(top, mid_top) } else { mid_top };
+            let bot_start = if hollow { (iy1 - edge).clamp(mid_bot, bottom) } else { mid_bot };
+            self.fill_box([from, top, to, top_end], blend);
+            return self.fill_box([from, bot_start, to, bottom], blend);
+        }
         if ends > 16 || bound_max > 16_777_216.0 || ix1 - ix0 < 2 * ends {
             return self.ring_corners_slow(bounds, xs, ys, radius, thick, blend);
         }
@@ -558,77 +557,48 @@ impl<'a> Canvas<'a> {
         if iy1 - iy0 >= 2 * ends && (radius * 2.0).fract() == 0.0 && bound_max <= 4_194_304.0 {
             return CORNERS.with(|cache| {
                 let mut slot = cache.borrow_mut();
-                let mask = slot.get_or_insert_with(|| Box::new(CornerCache::new())).get(radius, thick, ends as usize);
-                self.lay_corner_band(mask, ints, xs, top..mid_top, ends as usize, hollow, [hy0, hy1], blend);
-                self.lay_corner_band(mask, ints, xs, mid_bot..bottom, ends as usize, hollow, [hy0, hy1], blend);
+                let mask = slot.get_or_insert_with(MaskCache::boxed).get(radius, thick, |m| fill_origin_corner(m, radius, thick, ends as usize));
+                self.lay_corner_bands(mask, ints, xs, ys, ends as usize, edge, blend);
             });
         }
         let mut mask = [0u8; 256];
         fill_local_corner(&mut mask, bounds, [ix0, iy0], radius, thick, ends);
-        self.lay_corner_band(&mask, ints, xs, top..mid_top, ends as usize, hollow, [hy0, hy1], blend);
-        self.lay_corner_band(&mask, ints, xs, mid_bot..bottom, ends as usize, hollow, [hy0, hy1], blend);
+        self.lay_corner_bands(&mask, ints, xs, ys, ends as usize, edge, blend);
     }
 
-    /// Draws only the straight middle span in the top and bottom corner bands.
-    fn ring_corner_mids(&mut self, [from, to]: [i32; 2], [top, mid_top, mid_bot, bottom]: [i32; 4], hollow: bool, [hy0, hy1]: [f32; 2], blend: Blend) {
-        if !hollow {
-            self.fill_box([from, top, to, mid_top], blend);
-            self.fill_box([from, mid_bot, to, bottom], blend);
-            return;
-        }
-        for y in (top..mid_top).chain(mid_bot..bottom) {
-            let py = y as f32 + 0.5;
-            if py < hy0 || py > hy1 {
-                blend.span(self.row(y, from, to));
-            }
-        }
-    }
-
-    /// Draws one corner band (`rows`) from a precomputed `ends`x`ends` quarter-corner mask.
+    /// Draws both corner bands from a precomputed `ends`x`ends` quarter-corner mask.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn lay_corner_band(
-        &mut self,
-        mask: &[u8; 256],
-        [x0, y0, x1, y1]: [i32; 4],
-        [left, from, to, right]: [i32; 4],
-        rows: std::ops::Range<i32>,
-        ends: usize,
-        hollow: bool,
-        [hy0, hy1]: [f32; 2],
-        blend: Blend,
-    ) {
+    fn lay_corner_bands(&mut self, mask: &[u8; 256], [x0, y0, x1, y1]: [i32; 4], [left, from, to, right]: [i32; 4], [top, mid_top, mid_bot, bottom]: [i32; 4], ends: usize, edge: i32, blend: Blend) {
         let (nl, nr) = ((left - x0).min(ends as i32) as usize, (from - x0).min(ends as i32) as usize);
         let (fl, fr) = ((x1 - right).min(ends as i32) as usize, (x1 - to).min(ends as i32) as usize);
         let (near_n, mid_n) = ((from - left) as usize, (to - from) as usize);
-        let (stride, span) = (self.width as usize, (right - left) as usize);
-        let mut at = ((rows.start - self.origin.1) * self.width + (left - self.origin.0)) as usize;
-        for y in rows {
+        for y in (top..mid_top).chain(mid_bot..bottom) {
             let cy = (y - y0).min(y1 - 1 - y) as usize;
             let crow = &mask[cy * ends..cy * ends + ends];
-            let (near, rest) = self.pixels[at..at + span].split_at_mut(near_n);
+            let (near, rest) = self.row(y, left, right).split_at_mut(near_n);
             let (mid, far) = rest.split_at_mut(mid_n);
-            blend.mask_short(near, &crow[nl..nr]);
-            blend.mask_short_rev(far, &crow[fl..fr]);
-            if !mid.is_empty() && (!hollow || (y as f32 + 0.5) < hy0 || (y as f32 + 0.5) > hy1) {
+            blend.mask_short::<false>(near, &crow[nl..nr]);
+            blend.mask_short::<true>(far, &crow[fl..fr]);
+            if !mid.is_empty() && (edge == 0 || y < y0 + edge || y >= y1 - edge) {
                 blend.span(mid);
             }
-            at += stride;
         }
     }
 
     /// Per-pixel fallback for large corners (`ends > 16`), very narrow pills, or huge coordinates.
     #[cold]
+    #[inline(never)]
     fn ring_corners_slow(&mut self, bounds: [f32; 4], [left, from, to, right]: [i32; 4], [top, mid_top, mid_bot, bottom]: [i32; 4], radius: f32, thick: f32, blend: Blend) {
         let (hollow, hy0, hy1) = (thick.is_finite(), bounds[1] + thick, bounds[3] - thick);
-        let (near_n, mid_n) = ((from - left) as usize, (to - from) as usize);
+        let paint = |row: &mut [u32], x0: i32, y: i32| {
+            row.iter_mut().enumerate().for_each(|(i, p)| *p = blend.over(*p, (ring_cover_at(x0 + i as i32, y, bounds, radius, thick) * 255.0) as u32));
+        };
         for y in (top..mid_top).chain(mid_bot..bottom) {
-            let (near, rest) = self.row(y, left, right).split_at_mut(near_n);
-            let (mid, far) = rest.split_at_mut(mid_n);
-            near.iter_mut().enumerate().for_each(|(i, p)| *p = blend.over(*p, (ring_cover_at(left + i as i32, y, bounds, radius, thick) * 255.0) as u32));
-            far.iter_mut().enumerate().for_each(|(i, p)| *p = blend.over(*p, (ring_cover_at(to + i as i32, y, bounds, radius, thick) * 255.0) as u32));
-            if !mid.is_empty() && (!hollow || (y as f32 + 0.5) < hy0 || (y as f32 + 0.5) > hy1) {
-                blend.span(mid);
+            paint(self.row(y, left, from), left, y);
+            paint(self.row(y, to, right), to, y);
+            if from < to && (!hollow || (y as f32 + 0.5) < hy0 || (y as f32 + 0.5) > hy1) {
+                self.fill_box([from, y, to, y + 1], blend);
             }
         }
     }
@@ -1045,37 +1015,33 @@ impl<'a> Canvas<'a> {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let (span, rows, stride) = ((x1 - x0) as usize, (y1 - y0) as usize, self.width as usize);
-        let dst = ((y0 as i32 - self.origin.1) * self.width + (x0 as i32 - self.origin.0)) as usize;
-        let src = (y0 - y as i64) as usize * width + (x0 - x as i64) as usize;
-        mask_rows(self.pixels, dst, stride, cover, src, width, span, rows, Blend::new(color));
+        let (span, rows, stride, blend) = ((x1 - x0) as usize, (y1 - y0) as usize, self.width as usize, Blend::new(color));
+        let mut dst = ((y0 as i32 - self.origin.1) * self.width + (x0 as i32 - self.origin.0)) as usize;
+        let mut src = (y0 - y as i64) as usize * width + (x0 - x as i64) as usize;
+        if blend.is_solid() {
+            for _ in 0..rows {
+                blend.mask::<true, false>(&mut self.pixels[dst..dst + span], &cover[src..src + span]);
+                dst += stride;
+                src += width;
+            }
+            return;
+        }
+        for _ in 0..rows {
+            blend.mask::<false, false>(&mut self.pixels[dst..dst + span], &cover[src..src + span]);
+            dst += stride;
+            src += width;
+        }
     }
 }
 
-#[cfg(feature = "gpu-draw")]
-#[inline(always)]
 /// Interpolates from pixel `from` to pixel `to` by `along` (0 none, 255 all): each channel in
 /// its own byte, rounded as `laid` does.
-fn between(from: u32, to: u32, along: u32) -> u32 {
-    // Each channel pair weighted and summed, then divided by 255 as `laid` does.
-    let part = |from: u32, to: u32| {
-        let sum = from * (255 - along) + to * along + 0x0080_0080;
-        (sum + (sum >> 8 & 0x00ff_00ff)) >> 8 & 0x00ff_00ff
-    };
-    part(from & 0x00ff_00ff, to & 0x00ff_00ff) | part(from >> 8 & 0x00ff_00ff, to >> 8 & 0x00ff_00ff) << 8
-}
-
-/// Interpolates each pixel of `dst` with `src` by weights `w_dst` and `w_src` (`w_dst + w_src == 255`),
-/// rounded as `laid` does.
 #[inline(always)]
-fn blend_between(dst: &mut [u32], src: &[u32], w_dst: u32, w_src: u32) {
-    let n = dst.len().min(src.len());
-    for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
-        let a = *d;
-        let rb = (a & 0x00ff_00ff) * w_dst + (s & 0x00ff_00ff) * w_src + 0x0080_0080;
-        let ag = (a >> 8 & 0x00ff_00ff) * w_dst + (s >> 8 & 0x00ff_00ff) * w_src + 0x0080_0080;
-        *d = ((rb + (rb >> 8 & 0x00ff_00ff)) >> 8 & 0x00ff_00ff) | ((ag + (ag >> 8 & 0x00ff_00ff)) >> 8 & 0x00ff_00ff) << 8;
-    }
+fn between(from: u32, to: u32, along: u32) -> u32 {
+    let w_from = 255 - along;
+    let rb = (from & 0x00ff_00ff) * w_from + (to & 0x00ff_00ff) * along + 0x0080_0080;
+    let ag = (from >> 8 & 0x00ff_00ff) * w_from + (to >> 8 & 0x00ff_00ff) * along + 0x0080_0080;
+    ((rb + (rb >> 8 & 0x00ff_00ff)) >> 8 & 0x00ff_00ff) | ((ag + (ag >> 8 & 0x00ff_00ff)) >> 8 & 0x00ff_00ff) << 8
 }
 
 /// Composites premultiplied pixel `over` onto `under`.
@@ -1092,23 +1058,6 @@ fn laid(over: u32, under: u32) -> u32 {
         (prod + (prod >> 8 & 0x00ff_00ff)) >> 8 & 0x00ff_00ff
     };
     over + (part(under & 0x00ff_00ff) | part(under >> 8 & 0x00ff_00ff) << 8)
-}
-
-/// Fills or blends `rows` spans of `span` pixels, `stride` apart in `pixels`.
-#[inline(always)]
-fn fill_rows(pixels: &mut [u32], mut at: usize, stride: usize, span: usize, rows: usize, blend: Blend) {
-    if blend.is_solid() {
-        let fill = blend.fill();
-        for _ in 0..rows {
-            pixels[at..at + span].fill(fill);
-            at += stride;
-        }
-        return;
-    }
-    for _ in 0..rows {
-        blend.span(&mut pixels[at..at + span]);
-        at += stride;
-    }
 }
 
 /// Lays one row of summed path coverage down in `ink`.
@@ -1139,36 +1088,23 @@ fn lay_solid_row(row: &mut [u32], cells: &[f32], mut sum: f32, blend: Blend) {
     }
 }
 
-/// Blends `rows` rows of a byte coverage mask onto `pixels`.
-#[allow(clippy::too_many_arguments)]
-fn mask_rows(pixels: &mut [u32], mut dst: usize, stride: usize, cover: &[u8], mut src: usize, width: usize, span: usize, rows: usize, blend: Blend) {
-    if blend.is_solid() {
-        for _ in 0..rows {
-            blend.mask_solid(&mut pixels[dst..dst + span], &cover[src..src + span]);
-            dst += stride;
-            src += width;
-        }
-        return;
-    }
-    for _ in 0..rows {
-        blend.mask_alpha(&mut pixels[dst..dst + span], &cover[src..src + span]);
-        dst += stride;
-        src += width;
-    }
+/// Shadow coverage (`0..=255`) at corner distance `dist`, with interior value `below` (`0.0` or
+/// `1.0`).
+#[inline(always)]
+fn shadow_cov(dist: f32, radius: f32, reach: f32, below: f32) -> u32 {
+    let away = dist - radius;
+    let near = if away > -1.0 { (1.0 - away / reach).clamp(0.0, 1.0) } else { below };
+    (near * near * 255.0) as u32
 }
 
 /// Precomputes 1D horizontal shadow edge alpha bytes (`dy == 0`, `below == 0`), trimming leading
 /// and trailing zeros: returns `(offset, len)` of the active slice inside `buf`.
 fn shadow_profile(buf: &mut [u8; 64], start: i32, len: usize, [x_lo, x_hi]: [f32; 2], [radius, reach]: [f32; 2], blend: Blend) -> (usize, usize) {
-    let (solid, alpha) = (blend.is_solid(), blend.alpha());
     let (mut first, mut last) = (len, 0usize);
     for (i, slot) in buf[..len].iter_mut().enumerate() {
         let px = (start + i as i32) as f32 + 0.5;
         let dx = (x_lo - px).max(px - x_hi).max(0.0);
-        let away = (dx * dx).sqrt() - radius;
-        let near = if away > -1.0 { (1.0 - away / reach).clamp(0.0, 1.0) } else { 0.0 };
-        let cov = (near * near * 255.0) as u32;
-        let a = if solid { cov } else { div255(alpha * cov) } as u8;
+        let a = blend.effective(shadow_cov(dx, radius, reach, 0.0)) as u8;
         *slot = a;
         if a != 0 {
             (first, last) = (first.min(i), i + 1);
@@ -1177,69 +1113,21 @@ fn shadow_profile(buf: &mut [u8; 64], start: i32, len: usize, [x_lo, x_hi]: [f32
     if first < last { (first, last - first) } else { (0, 0) }
 }
 
-/// Quarter-corner coverage masks of a canonical shadow (`side <= 32`): top (`below == 0`) and
-/// bottom (`below == 1`).
-struct ShadowMask {
-    top: [u8; 1024],
-    bot: [u8; 1024],
-}
-
-impl ShadowMask {
-    const fn empty() -> Self {
-        ShadowMask { top: [0; 1024], bot: [0; 1024] }
-    }
-}
-
-/// Fills a symmetric `side`x`side` shadow corner mask, exploiting `(x, y) == (y, x)`.
-fn fill_shadow_corner(mask: &mut ShadowMask, radius: f32, reach: f32, side: usize) {
+/// Fills a symmetric `side`x`side` shadow corner mask pair (`[top, bot]`), exploiting
+/// `(x, y) == (y, x)`.
+fn fill_shadow_corner([top, bot]: &mut [[u8; 1024]; 2], radius: f32, reach: f32, side: usize) {
     let sf = side as f32;
     for ly in 0..side {
         let dy = sf - (ly as f32 + 0.5);
         let dy2 = dy * dy;
         for lx in ly..side {
             let dx = sf - (lx as f32 + 0.5);
-            let away = (dx * dx + dy2).sqrt() - radius;
-            let (nt, nb) = if away > -1.0 {
-                let n = (1.0 - away / reach).clamp(0.0, 1.0);
-                (n, n)
-            } else {
-                (0.0, 1.0)
-            };
-            let (bt, bb) = ((nt * nt * 255.0) as u8, (nb * nb * 255.0) as u8);
-            mask.top[ly * side + lx] = bt;
-            mask.top[lx * side + ly] = bt;
-            mask.bot[ly * side + lx] = bb;
-            mask.bot[lx * side + ly] = bb;
+            let dist = (dx * dx + dy2).sqrt();
+            let (bt, bb) = (shadow_cov(dist, radius, reach, 0.0) as u8, shadow_cov(dist, radius, reach, 1.0) as u8);
+            (top[ly * side + lx], top[lx * side + ly]) = (bt, bt);
+            (bot[ly * side + lx], bot[lx * side + ly]) = (bb, bb);
         }
     }
-}
-
-/// Small per-thread cache of canonical shadow corner masks (`radius + reach <= 32`).
-struct ShadowCache {
-    keys: [(u32, u32); 2],
-    masks: [ShadowMask; 2],
-    next: usize,
-}
-
-impl ShadowCache {
-    const fn new() -> Self {
-        ShadowCache { keys: [(u32::MAX, u32::MAX); 2], masks: [ShadowMask::empty(), ShadowMask::empty()], next: 0 }
-    }
-    fn get(&mut self, radius: f32, reach: f32, side: usize) -> &ShadowMask {
-        let key = (radius.to_bits(), reach.to_bits());
-        if let Some(i) = self.keys.iter().position(|&k| k == key) {
-            return &self.masks[i];
-        }
-        let slot = self.next;
-        self.next ^= 1;
-        self.keys[slot] = key;
-        fill_shadow_corner(&mut self.masks[slot], radius, reach, side);
-        &self.masks[slot]
-    }
-}
-
-thread_local! {
-    static SHADOWS: RefCell<Option<Box<ShadowCache>>> = const { RefCell::new(None) };
 }
 
 /// Blends the left or right corner edge of one shadow row (`dx > 0` possible).
@@ -1252,15 +1140,7 @@ fn shadow_edge(row: &mut [u32], start: i32, [x_lo, x_hi]: [f32; 2], dy2: f32, [r
         if d2 >= limit {
             continue;
         }
-        if d2 < inner_lim {
-            if below != 0.0 {
-                *p = blend.over(*p, 255);
-            }
-            continue;
-        }
-        let away = d2.sqrt() - radius;
-        let near = if away > -1.0 { (1.0 - away / reach).clamp(0.0, 1.0) } else { below };
-        let cov = (near * near * 255.0) as u32;
+        let cov = if d2 < inner_lim { (below != 0.0) as u32 * 255 } else { shadow_cov(d2.sqrt(), radius, reach, below) };
         if cov != 0 {
             *p = blend.over(*p, cov);
         }
@@ -1268,7 +1148,8 @@ fn shadow_edge(row: &mut [u32], start: i32, [x_lo, x_hi]: [f32; 2], dy2: f32, [r
 }
 
 /// Per-pixel coverage of a rounded rect or outline at `(x, y)`.
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn ring_cover_at(x: i32, y: i32, [x0, y0, x1, y1]: [f32; 4], radius: f32, thick: f32) -> f32 {
     let outer = inside(x, y, x0, y0, x1, y1, radius);
     let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -1280,6 +1161,8 @@ fn ring_cover_at(x: i32, y: i32, [x0, y0, x1, y1]: [f32; 4], radius: f32, thick:
 }
 
 /// Fills a local `ends`x`ends` corner mask for a non-canonical rounded rect/outline.
+#[cold]
+#[inline(never)]
 fn fill_local_corner(mask: &mut [u8; 256], bounds: [f32; 4], [x0, y0]: [i32; 2], radius: f32, thick: f32, ends: i32) {
     for ly in 0..ends {
         for lx in 0..ends {
@@ -1312,32 +1195,53 @@ fn fill_origin_corner(mask: &mut [u8; 256], radius: f32, thick: f32, ends: usize
     }
 }
 
-/// Small per-thread cache of canonical rounded quarter-corner masks (`ends <= 16`).
-struct CornerCache {
-    keys: [(u32, u32); 8],
-    masks: [[u8; 256]; 8],
+/// Fixed-size zero-initialized quarter-corner mask stored in a [`MaskCache`].
+trait ZeroMask: Copy {
+    const ZERO: Self;
+}
+impl ZeroMask for [u8; 256] {
+    const ZERO: Self = [0; 256];
+}
+impl ZeroMask for [[u8; 1024]; 2] {
+    const ZERO: Self = [[0; 1024]; 2];
+}
+
+/// Small per-thread FIFO cache of quarter-corner masks, keyed by two `f32` bit patterns.
+struct MaskCache<T, const N: usize> {
+    keys: [(u32, u32); N],
+    masks: [T; N],
     next: usize,
 }
 
-impl CornerCache {
-    const fn new() -> Self {
-        CornerCache { keys: [(u32::MAX, u32::MAX); 8], masks: [[0; 256]; 8], next: 0 }
+impl<T: ZeroMask, const N: usize> MaskCache<T, N> {
+    #[cold]
+    #[inline(never)]
+    fn boxed() -> Box<Self> {
+        Box::new(MaskCache { keys: [(u32::MAX, u32::MAX); N], masks: [T::ZERO; N], next: 0 })
     }
-    fn get(&mut self, radius: f32, thick: f32, ends: usize) -> &[u8; 256] {
-        let key = (radius.to_bits(), thick.to_bits());
+    fn get(&mut self, a: f32, b: f32, fill: impl FnOnce(&mut T)) -> &T {
+        let key = (a.to_bits(), b.to_bits());
         if let Some(i) = self.keys.iter().position(|&k| k == key) {
             return &self.masks[i];
         }
+        self.insert(key, fill)
+    }
+    #[cold]
+    #[inline(never)]
+    fn insert(&mut self, key: (u32, u32), fill: impl FnOnce(&mut T)) -> &T {
         let slot = self.next;
-        self.next = (slot + 1) & 7;
+        self.next = (slot + 1) % N;
         self.keys[slot] = key;
-        fill_origin_corner(&mut self.masks[slot], radius, thick, ends);
+        fill(&mut self.masks[slot]);
         &self.masks[slot]
     }
 }
 
+type CacheSlot<T, const N: usize> = RefCell<Option<Box<MaskCache<T, N>>>>;
+
 thread_local! {
-    static CORNERS: RefCell<Option<Box<CornerCache>>> = const { RefCell::new(None) };
+    static CORNERS: CacheSlot<[u8; 256], 8> = const { RefCell::new(None) };
+    static SHADOWS: CacheSlot<[[u8; 1024]; 2], 2> = const { RefCell::new(None) };
 }
 
 /// Per-pixel coverage of a path, one byte per pixel (0 none, 255 full), in a `width` by
@@ -1365,12 +1269,6 @@ pub fn coverage(path: &Path, size: f32, stroke: f32, origin: (i32, i32), width: 
         }));
     }
     covers
-}
-
-/// Sets every pixel of a run to `pixel`.
-#[inline(always)]
-fn spread(stretch: &mut [u32], pixel: u32) {
-    stretch.fill(pixel);
 }
 
 /// A pixel position, rounded: clamped to ±16 million (0 for NaN), so any two are an `i32`

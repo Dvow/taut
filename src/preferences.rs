@@ -161,8 +161,7 @@ fn number(key: &str, name: &str) -> Option<u32> {
 /// DWORD, 0x08 binary), read into `value`: its length, or none if absent or too big.
 #[cfg(windows)]
 fn registry(key: &str, name: &str, kinds: u32, value: &mut [u8]) -> Option<u32> {
-    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (key, name, mut bytes) = (wide(key), wide(name), value.len() as u32);
+    let (key, name, mut bytes) = (crate::windows::wide(key), crate::windows::wide(name), value.len() as u32);
     // SAFETY: reads one value of `HKEY_CURRENT_USER` (0x8000_0001) into the given bytes, as
     // many as said; both names end in a zero.
     let read = unsafe { sys::RegGetValueW(0x8000_0001u32 as i32 as isize, key.as_ptr(), name.as_ptr(), kinds, std::ptr::null_mut(), value.as_mut_ptr(), &mut bytes) };

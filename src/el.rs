@@ -7,10 +7,13 @@
 //!
 //! A box is built in place and pushed in one piece: each property costs a few stores, and
 //! nothing is looked up.
+use crate::accessibility::Role;
 use crate::color::Color;
-use crate::geom::Insets;
-use crate::id::{Id, fold, hash, mix};
-use crate::layout::{Align, Content, FROZEN, FROZEN_BOTTOM, FROZEN_TOP, Flow, Frame, Length, NONE, Part, Placement, STICKY_X, STICKY_Y, Spec};
+use crate::event::Cursor;
+use crate::geom::{Insets, Rect};
+pub(crate) use crate::id::ID_INIT;
+use crate::id::{Id, fold, hash, mix, stir};
+use crate::layout::{Align, Content, FROZEN, FROZEN_BOTTOM, FROZEN_TOP, Flow, Frame, Length, Part, Placement, STICKY_X, STICKY_Y, Spec};
 use crate::path::Path;
 use crate::pen::{self, Inked, Paint, Pen};
 use crate::scene::{Camera, MeshInstance};
@@ -33,6 +36,48 @@ pub struct El<'a> {
 /// The run hash's marker for a closed box, and for the line gap of the next box, beside it.
 const CLOSED: u64 = 0x636c_6f73_6564;
 const LINE_GAP: u64 = 0x6c69_6e65_0000_0000;
+
+/// Grows a vector out of line so every push site stays compact and LLVM writes `Spec` straight
+/// into the vector without a stack copy.
+#[cold]
+#[inline(never)]
+fn grow<T>(vec: &mut Vec<T>) {
+    vec.reserve(1);
+}
+
+/// Change in a frame hash when `part` moves from `was` to `now`.
+#[inline(always)]
+const fn diff(part: Part, was: u64, now: u64) -> u64 {
+    mix(part as u64, was) ^ mix(part as u64, now)
+}
+
+/// Whether the next child in `around` must go through `fit_in` (disabled, virtual row, or table cell).
+#[inline(always)]
+fn needs_fit(enabled: bool, around: &Open) -> bool {
+    (!enabled) | (around.row > 0.0) | (around.cells && around.columns[0].saturating_add(around.children) < around.columns[1])
+}
+
+/// Inline byte-slice equality for short labels (`<= 32` bytes), avoiding a `memcmp` call on
+/// every text widget in a large list.
+#[inline(always)]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    let w4 = |i: usize| u32::from_ne_bytes(a[i..i + 4].try_into().unwrap()) == u32::from_ne_bytes(b[i..i + 4].try_into().unwrap());
+    let w8 = |i: usize| u64::from_ne_bytes(a[i..i + 8].try_into().unwrap()) == u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+    if n <= 8 {
+        if n >= 4 {
+            return w4(0) && w4(n - 4);
+        }
+        return n == 0 || (a[0] == b[0] && a[n - 1] == b[n - 1] && a[n >> 1] == b[n >> 1]);
+    }
+    if n <= 16 {
+        return w8(0) && w8(n - 8);
+    }
+    if n <= 32 {
+        return w8(0) && w8(8) && w8(n - 16) && w8(n - 8);
+    }
+    a == b
+}
 
 /// Boxes: adding, opening and closing them; and their ids.
 impl Ui {
@@ -76,24 +121,44 @@ impl Ui {
     ///
     /// With debug assertions, if no box is open (one more close than opens). The panic names
     /// the app's line. In release builds the extra close does nothing.
+    #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn close(&mut self) {
         // With only a second window itself left open, this ends that window.
         if self.open.len() <= 1 {
-            debug_assert!(self.first.is_some(), "ui.close() at {} closes no box: every box this run opened was closed already", std::panic::Location::caller());
-            return self.end_window();
+            self.close_window();
+            return;
         }
         let end = self.tree.specs.len() as u32;
-        while let Some(closed) = self.open.pop() {
+        let Some(closed) = self.open.pop() else { return };
+        self.tree.specs[closed.at as usize].end = end;
+        self.layout_key = fold(self.layout_key, CLOSED);
+        if closed.with_parent {
+            self.close_joined(end);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(debug_assertions, track_caller)]
+    fn close_window(&mut self) {
+        debug_assert!(self.first.is_some(), "ui.close() at {} closes no box: every box this run opened was closed already", std::panic::Location::caller());
+        self.end_window();
+    }
+    #[cold]
+    #[inline(never)]
+    fn close_joined(&mut self, end: u32) {
+        while self.open.len() > 1 {
+            let Some(closed) = self.open.pop() else { return };
             self.tree.specs[closed.at as usize].end = end;
             self.layout_key = fold(self.layout_key, CLOSED);
-            if !closed.with_parent || self.open.len() <= 1 {
+            if !closed.with_parent {
                 return;
             }
         }
     }
 
     /// Appends a piece of text to this run's text; returns its range there.
+    #[inline(always)]
     fn keep(&mut self, text: &str) -> [u32; 2] {
         let (start, len) = (self.text_said, text.len());
         let end = start + len;
@@ -101,7 +166,7 @@ impl Ui {
         // While this run repeats the last one's text in the same places, it is there already:
         // nothing is written, and its width is known. From the first piece that differs, the
         // rest is written again.
-        if !(self.same_text && end <= bytes.len() && &bytes[start..end] == text.as_bytes()) {
+        if !(self.same_text && end <= bytes.len() && same_bytes(&bytes[start..end], text.as_bytes())) {
             self.keep_changed(start, text);
         }
         self.text_said = end;
@@ -112,73 +177,242 @@ impl Ui {
     }
     /// Writes a text piece that differed from last run's, from `start` on.
     #[cold]
+    #[inline(never)]
     fn keep_changed(&mut self, start: usize, text: &str) {
         self.same_text = false;
         self.tree.strings.truncate(start);
         self.tree.strings.push_str(text);
     }
 
+    /// Records `icon` in `self.icons`, reusing the previous slot when the same icon repeats.
+    #[inline(always)]
+    fn keep_icon(&mut self, icon: Icon) -> u32 {
+        if let Some(last) = self.icons.last()
+            && last.path.as_ptr() == icon.path.as_ptr()
+            && last.path.len() == icon.path.len()
+            && last.view.to_bits() == icon.view.to_bits()
+            && last.stroke.to_bits() == icon.stroke.to_bits()
+        {
+            return self.icons.len() as u32 - 1;
+        }
+        self.icons.push(icon);
+        self.icons.len() as u32 - 1
+    }
+
     /// The id the next box here will get, to ask about it before it is made.
+    #[inline]
     pub fn next_id(&self) -> Id {
-        let (id, around) = (self.id_for(None), self.open.last());
-        self.ahead.set(around.map_or((NONE, 0, 0), |around| (around.at, around.children, id)));
-        id
+        self.id_for(None)
     }
     /// The id a box with this key will get here.
     pub fn id(&self, key: impl Hash) -> Id {
         self.id_for(Some(hash(key)))
     }
+    #[inline(always)]
     fn id_for(&self, key: Option<u64>) -> Id {
         let Some(around) = self.open.last() else { return 0 };
         // A box without a key is identified by its index among its siblings.
-        hash((self.tree.specs[around.at as usize].id, key.unwrap_or(around.children as u64 | 1 << 63)))
+        let id = stir(fold(around.id_seed, key.unwrap_or(around.children as u64 | 1 << 63)));
+        debug_assert_eq!(id, hash((self.tree.specs[around.at as usize].id, key.unwrap_or(around.children as u64 | 1 << 63))));
+        id
     }
 
     /// Fast path for `Ui::spacer`: a growing empty box with no id, input, focus or scroll.
     fn add_spacer(&mut self) {
         const GROW: u64 = 2 << 32 | 1.0f32.to_bits() as u64;
-        const SUM: u64 = mix(Part::Width as u64, 0) ^ mix(Part::Width as u64, GROW) ^ mix(Part::Height as u64, 0) ^ mix(Part::Height as u64, GROW);
-        let Some(around) = self.open.last_mut() else { return };
-        let (parent, seat, row, cells, columns) = (around.at, around.children, around.row, around.cells, around.columns);
-        let at = self.tree.specs.len() as u32;
-        if (!self.enabled) | (row > 0.0) | (cells && columns[0].saturating_add(seat) < columns[1]) {
-            self.el().grow().show();
-            return;
-        }
-        around.children = seat + 1;
-        let mut spec = Spec::default();
-        spec.frame.parent = parent;
-        spec.frame.size = [Length::Grow(1.0); 2];
-        spec.end = at + 1;
-        debug_assert_eq!(SUM, spec.sum(), "spacer hash does not stand for spacer");
-        self.layout_key = fold(self.layout_key, SUM);
-        self.tree.specs.push(spec);
-        (self.join_next, self.cells_next) = (false, false);
+        const SUM: u64 = diff(Part::Width, 0, GROW) ^ diff(Part::Height, 0, GROW);
+        self.add_plain_with::<false>(SUM, |parent, end, _| {
+            let mut spec = Spec::default();
+            (spec.frame.parent, spec.frame.size, spec.end) = (parent, [Length::Grow(1.0); 2], end);
+            spec
+        });
     }
 
-    /// Fast path for a plain closed box (no key, input, focus, scroll, offset, wrap or edit):
-    /// skips id hashing and all rare checks.
-    fn add_plain(&mut self, spec: &mut Spec, sum: u64) {
-        let Some(around) = self.open.last_mut() else { return };
-        let (parent, seat, row, cells, columns) = (around.at, around.children, around.row, around.cells, around.columns);
-        if (!self.enabled) | (row > 0.0) | (cells && columns[0].saturating_add(seat) < columns[1]) {
-            self.add_closed(spec, sum, None);
+    /// Fast path for `Ui::label`, `Ui::note` and `Ui::text`: a plain non-wrapping text box.
+    pub(crate) fn add_text(&mut self, text: &str, font: Font, color: Color) {
+        if self.open.is_empty() {
             return;
         }
+        let [start, end] = self.keep(text);
+        let content = Content::Text { start, end, font, color, wrap: false, side: Align::Start };
+        self.add_plain_with::<false>(content.shape_key(), |parent, end, _| {
+            let mut spec = Spec::default();
+            (spec.frame.parent, spec.end, spec.content) = (parent, end, content);
+            spec
+        });
+    }
+
+    /// Fast path for `Ui::icon`: a plain fixed-size icon box.
+    pub(crate) fn add_icon(&mut self, icon: Icon, size: f32, color: Color) {
+        if self.shows.icon.is_none() {
+            self.shows.icon = Some(crate::paint::draw_mask);
+        }
+        if self.open.is_empty() {
+            return;
+        }
+        let px = 1u64 << 32 | size.to_bits() as u64;
+        let sum = diff(Part::Width, 0, px) ^ diff(Part::Height, 0, px);
+        let icon = self.keep_icon(icon);
+        self.add_plain_with::<false>(sum, |parent, end, _| {
+            let mut spec = Spec::default();
+            (spec.frame.parent, spec.frame.size, spec.end, spec.content) = (parent, [Length::Px(size); 2], end, Content::Icon { icon, color });
+            spec
+        });
+    }
+
+    /// Fast path for `Ui::button` and `Ui::primary_button`: avoids copying `Theme`, avoids
+    /// chained builder hashing, skips `press`/`interact` when neither hot, active nor focused,
+    /// skips `tell` while no screen reader listens, and never pulls in icon/picture drawing.
+    #[inline(never)]
+    pub(crate) fn add_button(&mut self, label: &str, primary: bool) -> Response {
+        const PAD_X: u64 = (11.0f32.to_bits() as u64) << 32;
+        const BASE: u64 = diff(Part::PadBefore, 0, PAD_X) ^ diff(Part::PadAfter, 0, PAD_X) ^ diff(Part::Senses, 0, 1) ^ diff(Part::Focus, 0, 1);
+        let Some(around) = self.open.last() else {
+            return self.add_button_slow(label, primary);
+        };
+        if label.is_empty() || needs_fit(self.enabled, around) {
+            return self.add_button_slow(label, primary);
+        }
+        let (parent, layer, seat, id_seed) = (around.at, around.layer, around.children, around.id_seed);
+        let id = stir(fold(id_seed, seat as u64 | 1 << 63));
+        let special = (id == self.hot) | (id == self.active) | (id == self.focus);
+        let state = if special {
+            self.press_button_special(id)
+        } else {
+            let (rect, contains_pointer) = match self.visible_boxes.rects.get(&id) {
+                Some(&rect) => (rect, self.input.pointer.is_some_and(|at| rect.contains(at)) && self.hot_layer == self.layer_id()),
+                None => (Rect::EMPTY, false),
+            };
+            Response { id, rect, contains_pointer, ..Default::default() }
+        };
+        let (fill, ink, edge, font, h, radius) = self.button_style(primary, state.pressed, state.hovered);
+        if let Some(around) = self.open.last_mut() {
+            around.children = seat + 1;
+        }
+        let [start, end] = self.keep(label);
+        let content = Content::Text { start, end, font, color: ink, wrap: false, side: Align::Center };
+        let h_bits = h.to_bits() as u64;
+        let sum = BASE ^ diff(Part::Height, 0, 1 << 32 | h_bits) ^ diff(Part::Least, 0, h_bits << 32) ^ content.shape_key();
+        let at = self.tree.specs.len() as u32;
+        self.push_spec(sum, false, || {
+            let frame = Frame { parent, size: [Length::Fit, Length::Px(h)], min: [h, 0.0], pad: Insets::xy(11.0, 0.0), senses: true, focus: true, ..Frame::default() };
+            Spec { frame, end: at + 1, id, fill, border: edge, border_width: 1.0, radius, content, ..Spec::default() }
+        });
+        self.push_reachable(layer, id, at);
+        (self.join_next, self.cells_next) = (false, false);
+        if self.listening {
+            self.tell(&state, Role::Button, None, "");
+        }
+        state
+    }
+    #[inline(always)]
+    fn button_style(&self, primary: bool, pressed: bool, hovered: bool) -> (Color, Color, Color, Font, f32, f32) {
+        let t = &self.theme;
+        let (fill, ink, edge) = match (primary, pressed, hovered) {
+            (true, true, _) => (t.accent.with_alpha(0.8), t.on_accent, Color::NONE),
+            (true, false, true) => (t.accent.with_alpha(0.9), t.on_accent, Color::NONE),
+            (true, false, false) => (t.accent, t.on_accent, Color::NONE),
+            (false, true, _) => (t.selected, t.text, t.line_strong),
+            (false, false, true) => (t.hover, t.text, t.line_strong),
+            (false, false, false) => (t.raised, t.text, t.line),
+        };
+        (fill, ink, edge, if primary { t.font.bold() } else { t.font }, t.control_height, t.radius)
+    }
+    #[cold]
+    #[inline(never)]
+    fn add_button_slow(&mut self, label: &str, primary: bool) -> Response {
+        let state = self.press_button_special(self.next_id());
+        let (fill, ink, edge, font, h, radius) = self.button_style(primary, state.pressed, state.hovered);
+        let empty = label.is_empty();
+        let (fill, edge) = if empty && !primary && !state.pressed && !state.hovered { (Color::NONE, Color::NONE) } else { (fill, edge) };
+        let el = self.el().h(Length::Px(h)).min(h, 0.0).fill(fill).border(edge, 1.0).radius(radius).sense().focusable();
+        if empty {
+            el.flow(Flow::Row).align(Align::Center, Align::Center).gap(6.0).open();
+            self.close();
+        } else {
+            el.text(label, font, ink).text_align(Align::Center).pad(Insets::xy(11.0, 0.0)).show();
+        }
+        if self.listening {
+            self.tell(&state, Role::Button, None, "");
+        }
+        state
+    }
+    #[cold]
+    #[inline(never)]
+    fn press_button_special(&mut self, id: Id) -> Response {
+        let state = self.press(id);
+        if state.hovered {
+            self.set_cursor(Cursor::Hand);
+        }
+        state
+    }
+
+    /// Reserves out of line, builds `spec` straight into `specs`, and folds `sum` into `layout_key`.
+    #[inline(always)]
+    fn push_spec(&mut self, sum: u64, open: bool, build: impl FnOnce() -> Spec) {
+        if self.tree.specs.len() == self.tree.specs.capacity() {
+            grow(&mut self.tree.specs);
+        }
+        let spec = build();
+        debug_assert_eq!(sum, spec.sum(), "the number kept for a box while it was described does not stand for the box");
+        self.layout_key = fold(self.layout_key, sum ^ open as u64);
+        self.tree.specs.push(spec);
+    }
+    /// Appends a focusable box to `reachable`, growing out of line.
+    #[inline(always)]
+    fn push_reachable(&mut self, layer: u32, id: Id, at: u32) {
+        if self.reachable.len() == self.reachable.capacity() {
+            grow(&mut self.reachable);
+        }
+        self.reachable.push((layer, id, at));
+    }
+    /// The response for a just-added box: reuses a prior `asked` answer if this box is it.
+    #[inline(always)]
+    fn response(&mut self, id: Id, senses: bool) -> Response {
+        if !senses || id == 0 {
+            return Response { id, ..Default::default() };
+        }
+        if self.asked.id == id { self.asked } else { self.interact(id) }
+    }
+
+    /// Fast path for a plain box (no key, input, focus, scroll, offset, wrap or edit):
+    /// skips rare checks and writes directly into `specs`.
+    #[inline]
+    fn add_plain<const OPEN: bool>(&mut self, mut spec: Spec, sum: u64) -> Id {
+        self.add_plain_with::<OPEN>(sum, |parent, end, id| {
+            (spec.frame.parent, spec.end, spec.id) = (parent, end, id);
+            spec
+        })
+    }
+    /// Shared body of `add_plain`, `add_spacer`, `add_text`, and `add_icon`: builds the `Spec`
+    /// after capacity is ensured so LLVM writes it straight into `specs` with no stack copy.
+    #[inline(always)]
+    fn add_plain_with<const OPEN: bool>(&mut self, sum: u64, mut build: impl FnMut(u32, u32, Id) -> Spec) -> Id {
+        let Some(around) = self.open.last_mut() else { return 0 };
+        if needs_fit(self.enabled, around) {
+            let mut spec = build(0, 0, 0);
+            return if OPEN { self.add_open(&mut spec, sum, None) } else { self.add_closed(&mut spec, sum, None) };
+        }
+        let (parent, layer, seat, id_seed, columns) = (around.at, around.layer, around.children, around.id_seed, around.columns);
         let at = self.tree.specs.len() as u32;
         around.children = seat + 1;
-        (spec.frame.parent, spec.end) = (parent, at + 1);
-        debug_assert_eq!(sum, spec.sum(), "the number kept for a box while it was described does not stand for the box");
-        self.layout_key = fold(self.layout_key, sum);
-        self.tree.specs.push(*spec);
-        (self.join_next, self.cells_next) = (false, false);
+        let id = if OPEN { stir(fold(id_seed, seat as u64 | 1 << 63)) } else { 0 };
+        self.push_spec(sum, OPEN, || build(parent, at + 1, id));
+        if OPEN {
+            self.push_open(at, id, layer, columns);
+        } else {
+            (self.join_next, self.cells_next) = (false, false);
+        }
+        id
     }
 
     /// Adds a built box and leaves it open for children.
+    #[inline(never)]
     fn add_open(&mut self, spec: &mut Spec, sum: u64, key: Option<u64>) -> Id {
         self.add::<true>(spec, sum, key)
     }
     /// Adds a built box without leaving it open.
+    #[inline(never)]
     fn add_closed(&mut self, spec: &mut Spec, sum: u64, key: Option<u64>) -> Id {
         self.add::<false>(spec, sum, key)
     }
@@ -189,11 +423,12 @@ impl Ui {
     fn add<const OPEN: bool>(&mut self, spec: &mut Spec, mut sum: u64, key: Option<u64>) -> Id {
         let Some(around) = self.open.last_mut() else { return 0 };
         let at = self.tree.specs.len() as u32;
-        let (parent, layer, seat, columns, row, cells) = (around.at, around.layer, around.children, around.columns, around.row, around.cells);
+        let (parent, layer, seat, id_seed, columns, row, cells) = (around.at, around.layer, around.children, around.id_seed, around.columns, around.row, around.cells);
+        let fit = needs_fit(self.enabled, around);
         around.children = seat + 1;
         (spec.frame.parent, spec.end) = (parent, at + 1);
         // Rare: the box is fitted to a large list or a table, or it is disabled.
-        if (!self.enabled) | (row > 0.0) | (cells && columns[0].saturating_add(seat) < columns[1]) {
+        if fit {
             let cell = cells.then(|| columns[0].saturating_add(seat)).filter(|column| *column < columns[1]);
             sum = self.fit_in(spec, row, cell);
         }
@@ -201,7 +436,7 @@ impl Ui {
         // focus, scrolling, or a key.
         let scrolls = spec.frame.scroll[0] | spec.frame.scroll[1];
         if OPEN || (key.is_some() | spec.frame.senses | spec.frame.focus | scrolls) {
-            spec.id = self.box_id(parent, seat, key);
+            spec.id = stir(fold(id_seed, key.unwrap_or(seat as u64 | 1 << 63)));
         }
         if scrolls | (spec.offset[0] != 0.0) | (spec.offset[1] != 0.0) {
             sum ^= self.add_scroll_or_offset(spec, at, scrolls);
@@ -217,34 +452,21 @@ impl Ui {
         }
         // What layout reads of this box joins the run's hash compared with the last run's; and
         // with it, whether what follows goes inside.
-        debug_assert_eq!(sum, spec.sum(), "the number kept for a box while it was described does not stand for the box");
-        self.layout_key = fold(self.layout_key, sum ^ OPEN as u64);
-        self.tree.specs.push(*spec);
+        self.push_spec(sum, OPEN, || *spec);
         if focus {
-            self.reachable.push((layer, id, at));
+            self.push_reachable(layer, id, at);
         }
         if OPEN {
-            self.push_open(at, layer, columns);
+            self.push_open(at, id, layer, columns);
         } else {
             (self.join_next, self.cells_next) = (false, false);
         }
         id
     }
 
-    /// The id for a box in `parent` at sibling index `seat`, reusing `ahead` when `next_id`
-    /// already computed it.
-    #[inline(always)]
-    fn box_id(&self, parent: u32, seat: u32, key: Option<u64>) -> Id {
-        if let Some(key) = key {
-            return hash((self.tree.specs[parent as usize].id, key));
-        }
-        let (in_box, in_seat, ahead) = self.ahead.get();
-        if in_box == parent && in_seat == seat { ahead } else { hash((self.tree.specs[parent as usize].id, seat as u64 | 1 << 63)) }
-    }
-
     /// Pushes box `at` onto the open stack, consuming any pending `join_next`/`cells_next` flags.
     #[inline(always)]
-    fn push_open(&mut self, at: u32, layer: u32, columns: [u32; 2]) {
+    fn push_open(&mut self, at: u32, id: Id, layer: u32, columns: [u32; 2]) {
         let (with_parent, cells) = (self.join_next, self.cells_next);
         if with_parent | cells {
             (self.join_next, self.cells_next) = (false, false);
@@ -254,6 +476,7 @@ impl Ui {
         self.open.push(Open {
             at,
             children: 0,
+            id_seed: fold(ID_INIT, id),
             with_parent,
             layer,
             columns,
@@ -283,7 +506,7 @@ impl Ui {
         if !self.gutters.is_empty() && self.gutters.get(&id).is_some_and(|gutter| gutter.reserved) {
             let was = frame.part(Part::Scroll);
             frame.reserve_gutter = true;
-            change ^= mix(Part::Scroll as u64, was) ^ mix(Part::Scroll as u64, frame.part(Part::Scroll));
+            change ^= diff(Part::Scroll, was, frame.part(Part::Scroll));
         }
         spec.frame = frame;
         self.offsets_key = fold(self.offsets_key, (offset[0].to_bits() as u64) << 32 | offset[1].to_bits() as u64);
@@ -316,18 +539,13 @@ impl Ui {
         }
         if !self.enabled {
             (spec.frame.focus, spec.fill, spec.border) = (false, spec.fill.with_alpha(0.5), spec.border.with_alpha(0.5));
-        }
-        if let (false, Content::Text { color, .. } | Content::Icon { color, .. } | Content::Drawing { color, .. }) = (self.enabled, &mut spec.content) {
-            *color = self.theme.text_faint;
-        }
-        if let (false, Content::Shape { shape }) = (self.enabled, spec.content) {
-            self.shapes[shape as usize].fade(self.theme.text_faint);
-        }
-        if let (false, Content::Stripes { color, .. }) = (self.enabled, &mut spec.content) {
-            *color = color.with_alpha(0.5);
-        }
-        if let (false, Content::Gradient { stops: [from, to], .. }) = (self.enabled, spec.content) {
-            self.blends[from as usize..to as usize].iter_mut().for_each(|stop| stop.1 = stop.1.with_alpha(0.5));
+            match &mut spec.content {
+                Content::Text { color, .. } | Content::Icon { color, .. } | Content::Drawing { color, .. } => *color = self.theme.text_faint,
+                Content::Shape { shape } => self.shapes[*shape as usize].fade(self.theme.text_faint),
+                Content::Stripes { color, .. } => *color = color.with_alpha(0.5),
+                Content::Gradient { stops: [from, to], .. } => self.blends[*from as usize..*to as usize].iter_mut().for_each(|stop| stop.1 = stop.1.with_alpha(0.5)),
+                _ => {}
+            }
         }
         spec.sum()
     }
@@ -347,7 +565,7 @@ impl El<'_> {
     fn frame(mut self, part: Part, change: impl FnOnce(&mut Frame)) -> Self {
         let was = self.spec.frame.part(part);
         change(&mut self.spec.frame);
-        self.sum ^= mix(part as u64, was) ^ mix(part as u64, self.spec.frame.part(part));
+        self.sum ^= diff(part, was, self.spec.frame.part(part));
         self
     }
     /// Sets the content, replacing any.
@@ -356,6 +574,16 @@ impl El<'_> {
         self.sum ^= self.spec.content.shape_key() ^ content.shape_key();
         self.spec.content = content;
         self
+    }
+    /// Whether this box needs neither id lookup, input, focus, scroll, offset, edit nor wrap.
+    #[inline(always)]
+    fn is_plain(&self) -> bool {
+        let f = &self.spec.frame;
+        self.key.is_none()
+            && !(f.senses | f.focus | f.scroll[0] | f.scroll[1])
+            && self.spec.offset == [0.0; 2]
+            && self.spec.select.is_none()
+            && !matches!(self.spec.content, Content::Text { wrap: true, .. })
     }
 
     /// Adds the box and leaves it open: what is described next goes into it, until
@@ -366,35 +594,26 @@ impl El<'_> {
     #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn open(mut self) -> Response {
-        let ui = self.ui;
-        let senses = self.spec.frame.senses;
-        let id = ui.add_open(&mut self.spec, self.sum, self.key);
+        let plain = self.is_plain();
+        let (ui, senses) = (self.ui, self.spec.frame.senses);
+        let id = if plain { ui.add_plain::<true>(self.spec, self.sum) } else { ui.add_open(&mut self.spec, self.sum, self.key) };
         // The app's call site: `add` itself only knows its own caller.
         #[cfg(debug_assertions)]
         if let Some(open) = ui.open.last_mut() {
             open.opened = std::panic::Location::caller();
         }
-        // A part that asked about this box just before describing it already has the answer.
-        if senses && id != 0 { if ui.asked.id == id { ui.asked } else { ui.interact(id) } } else { Response { id, ..Default::default() } }
+        ui.response(id, senses)
     }
     /// Adds the box, empty.
     #[inline]
     pub fn show(mut self) -> Response {
-        let f = &self.spec.frame;
-        let plain = self.key.is_none()
-            && !f.senses
-            && !f.focus
-            && !(f.scroll[0] | f.scroll[1])
-            && self.spec.offset == [0.0; 2]
-            && self.spec.select.is_none()
-            && !matches!(self.spec.content, Content::Text { wrap: true, .. });
-        if plain {
-            self.ui.add_plain(&mut self.spec, self.sum);
+        if self.is_plain() {
+            self.ui.add_plain::<false>(self.spec, self.sum);
             return Response::default();
         }
         let senses = self.spec.frame.senses;
         let id = self.ui.add_closed(&mut self.spec, self.sum, self.key);
-        if senses && id != 0 { if self.ui.asked.id == id { self.ui.asked } else { self.ui.interact(id) } } else { Response { id, ..Default::default() } }
+        self.ui.response(id, senses)
     }
 
     /// Identifies this box among its siblings in any order: for boxes that keep state (a scroll
@@ -522,10 +741,7 @@ impl El<'_> {
     /// from straight up: 90 is left to right, 180 top to bottom, 45 bottom left to top right.
     /// Each stop is a position from 0 to 1 and a colour, in order.
     pub fn gradient_along(self, degrees: f32, colors: &[(f32, Color)]) -> Self {
-        self.ui.shows.gradient = Some(|canvas, r, radius, colors, turn| canvas.gradient(r, radius, colors, turn));
-        let from = self.ui.blends.len() as u32;
-        self.ui.blends.extend_from_slice(colors);
-        self.holds(Content::Gradient { stops: [from, from + colors.len() as u32], turn: Some(degrees) })
+        self.fill_gradient(colors, Some(degrees))
     }
     /// Fills every other line of its content with `color`, from the second: zebra stripes for a
     /// grid's rows, or a column's boxes. A stripe spans the box inside its padding, and halfway
@@ -545,10 +761,14 @@ impl El<'_> {
     /// A radial gradient from the centre: the first colour in the middle, the last at the edges
     /// (and in the corners beyond).
     pub fn gradient_around(self, colors: &[(f32, Color)]) -> Self {
+        self.fill_gradient(colors, None)
+    }
+    /// Stores `colors` and sets a linear (`Some(degrees)`) or radial (`None`) gradient.
+    fn fill_gradient(self, colors: &[(f32, Color)], turn: Option<f32>) -> Self {
         self.ui.shows.gradient = Some(|canvas, r, radius, colors, turn| canvas.gradient(r, radius, colors, turn));
         let from = self.ui.blends.len() as u32;
         self.ui.blends.extend_from_slice(colors);
-        self.holds(Content::Gradient { stops: [from, from + colors.len() as u32], turn: None })
+        self.holds(Content::Gradient { stops: [from, from + colors.len() as u32], turn })
     }
     /// A border inside its edge: colour and width.
     #[inline]
@@ -757,8 +977,7 @@ impl El<'_> {
     /// title bar, which draws its few lines without parsing SVG paths.
     #[inline]
     pub(crate) fn drawn_icon(self, icon: Icon, size: f32, color: Color) -> Self {
-        self.ui.icons.push(icon);
-        let icon = self.ui.icons.len() as u32 - 1;
+        let icon = self.ui.keep_icon(icon);
         self.holds(Content::Icon { icon, color }).size(size, size)
     }
     /// Holds the app's own filled shape: a chart's area, a drawing. Filled with a colour or a

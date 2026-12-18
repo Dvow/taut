@@ -200,8 +200,7 @@ thread_local! {
 /// Keeps the pages to print and has the thread's messages bring the dialog as soon as they are
 /// taken (a zero-time timer on the thread).
 pub(crate) fn ask(pages: Pages, title: &str, outcome: Arc<Mutex<Option<PrintOutcome>>>) {
-    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
-    ASKED.with_borrow_mut(|asked| asked.push((pages, title, outcome)));
+    ASKED.with_borrow_mut(|asked| asked.push((pages, crate::windows::wide(title), outcome)));
     // SAFETY: a timer of this thread, which calls `shown` (a `TIMERPROC`) from its messages.
     unsafe { SetTimer(0, 0, 0, shown as *const () as usize) };
 }
@@ -238,7 +237,7 @@ impl Owner {
         if found != 0 {
             return Owner { window: found, own: false };
         }
-        let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+        let class = crate::windows::wide("STATIC");
         // SAFETY: a popup window of the system's static class, without `WS_VISIBLE`: never shown.
         let made = unsafe { CreateWindowExW(0, class.as_ptr(), [0u16].as_ptr(), 0x8000_0000, 0, 0, 0, 0, 0, 0, 0, std::ptr::null_mut()) };
         Owner { window: made, own: made != 0 }

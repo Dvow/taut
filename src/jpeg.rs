@@ -24,8 +24,6 @@
 //! EXIF orientation, an ICC profile and XMP go in front. A program that writes no JPEG carries
 //! none of this.
 
-use std::num::Wrapping;
-
 /// Coefficients are stored in zigzag order from lowest frequency to highest; this is each one's
 /// position in row-major order.
 const ZIGZAG: [u8; 64] = [
@@ -415,6 +413,13 @@ impl Jpeg {
         let deep = self.planes.iter().any(|plane| plane.samples.is_empty());
         let (mut wide_lines, shown) = ([(); 4].map(|_| vec![0u16; if deep { width } else { 0 }]), if deep { shown(self.depth) } else { Vec::new() });
         let (mut row, mut pixels) = (vec![0u32; width], vec![0u32; width * height]);
+        if !deep && matches!(kind, Kind::Bright) && self.most == (1, 1) && self.turn == 1 {
+            let [s0, s1, s2] = [self.planes[0].wide * 8, self.planes[1].wide * 8, self.planes[2].wide * 8];
+            for y in 0..height {
+                paint_bright(&self.planes[0].samples[y * s0..][..width], &self.planes[1].samples[y * s1..][..width], &self.planes[2].samples[y * s2..][..width], &mut pixels[y * width..][..width]);
+            }
+            return Some((width, pixels));
+        }
         for y in 0..height {
             match deep {
                 false => self.lines(y, &spreads, &mut sums, &mut lines),
@@ -788,6 +793,15 @@ fn colour(kind: Kind, lines: &[Vec<u8>; 4], row: &mut [u32]) {
     }
 }
 
+/// Fills a pixel row directly from Y, Cb, Cr slices without an intermediate row copy.
+fn paint_bright(bright: &[u8], blue: &[u8], red: &[u8], row: &mut [u32]) {
+    let (bright, blue, red) = (&bright[..row.len()], &blue[..row.len()], &red[..row.len()]);
+    for (x, place) in row.iter_mut().enumerate() {
+        let [r, g, b] = lit(bright[x], blue[x], red[x]);
+        *place = 0xff00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
+    }
+}
+
 /// Fills a pixel row from the four planes' samples. (One rule for the whole row, so it
 /// vectorizes.)
 fn paint(lines: &[Vec<u8>; 4], row: &mut [u32], pixel: impl Fn(u8, u8, u8, u8) -> [u8; 3]) {
@@ -827,43 +841,42 @@ fn samples<const DEPTH: usize, T: Copy + Default>(waves: &[i16; 64], dividers: &
     // Between the two passes, deeper samples keep sums at half precision: they need the room.
     // The final rounding makes up for it.
     let (coarse, fine) = if DEPTH == 8 { (11, 18) } else { (12, 17) };
-    let sample = |sum: Wrapping<i32>| sample(((sum + Wrapping(1 << (fine - 1))) >> fine).0);
-    let whole = |at: usize| Wrapping(waves[at] as i32 * dividers[at] as i32);
+    let level = |sum: i32| sample(sum.wrapping_add(1 << (fine - 1)) >> fine);
     // Much of a smooth image is DC-only blocks.
     if waves[1..].iter().all(|wave| *wave == 0) {
-        return [sample(whole(0) << (fine - 3)); 64];
+        return [level(((waves[0] as i32).wrapping_mul(dividers[0] as i32)) << (fine - 3)); 64];
     }
-    let mut grid = [Wrapping(0); 64];
-    for (at, place) in ZIGZAG.iter().enumerate() {
-        grid[*place as usize] = whole(at);
+    let mut grid = [0i32; 64];
+    for (at, &place) in ZIGZAG.iter().enumerate() {
+        grid[(place & 63) as usize] = (waves[at] as i32).wrapping_mul(dividers[at] as i32);
     }
-    let mut half = [Wrapping(0); 64];
+    let mut half = [0i32; 64];
     for x in 0..8 {
         let column = sum_of_waves(std::array::from_fn(|y| grid[y * 8 + x]));
-        (0..8).for_each(|y| half[y * 8 + x] = (column[y] + Wrapping(1 << (coarse - 1))) >> coarse);
+        (0..8).for_each(|y| half[y * 8 + x] = column[y].wrapping_add(1 << (coarse - 1)) >> coarse);
     }
-    let mut samples = [T::default(); 64];
-    for (row, samples) in half.as_chunks::<8>().0.iter().zip(samples.as_chunks_mut::<8>().0) {
-        *samples = sum_of_waves(*row).map(sample);
+    let mut out = [T::default(); 64];
+    for (row, dst) in half.as_chunks::<8>().0.iter().zip(out.as_chunks_mut::<8>().0) {
+        *dst = sum_of_waves(*row).map(&level);
     }
-    samples
+    out
 }
 
 /// Eight samples from eight coefficients, times 8192: the inverse DCT with the fewest
 /// multiplications (Loeffler, Ligtenberg and Moschytz), integer coefficients times 8192 too.
-fn sum_of_waves(v: [Wrapping<i32>; 8]) -> [Wrapping<i32>; 8] {
-    let times = |sum: Wrapping<i32>, by: i32| sum * Wrapping(by);
-    // The even part…
-    let shared = times(v[2] + v[6], 4433);
-    let (a, b) = (shared + times(v[2], 6270), shared - times(v[6], 15137));
-    let (c, d) = ((v[0] + v[4]) << 13, (v[0] - v[4]) << 13);
-    let even = [c + a, d + b, d - b, c - a];
-    // …and the odd part.
-    let shared = times(v[1] + v[3] + v[5] + v[7], 9633);
-    let (p, q) = (shared - times(v[7] + v[3], 16069), shared - times(v[5] + v[1], 3196));
-    let (r, s) = (times(v[7] + v[1], -7373), times(v[5] + v[3], -20995));
-    let odd = [times(v[1], 12299) + r + q, times(v[3], 25172) + s + p, times(v[5], 16819) + s + q, times(v[7], 2446) + r + p];
-    [even[0] + odd[0], even[1] + odd[1], even[2] + odd[2], even[3] + odd[3], even[3] - odd[3], even[2] - odd[2], even[1] - odd[1], even[0] - odd[0]]
+fn sum_of_waves(v: [i32; 8]) -> [i32; 8] {
+    let shared = v[2].wrapping_add(v[6]).wrapping_mul(4433);
+    let (a, b) = (shared.wrapping_add(v[2].wrapping_mul(6270)), shared.wrapping_sub(v[6].wrapping_mul(15137)));
+    let (c, d) = (v[0].wrapping_add(v[4]) << 13, v[0].wrapping_sub(v[4]) << 13);
+    let (e0, e1, e2, e3) = (c.wrapping_add(a), d.wrapping_add(b), d.wrapping_sub(b), c.wrapping_sub(a));
+    let shared = v[1].wrapping_add(v[3]).wrapping_add(v[5]).wrapping_add(v[7]).wrapping_mul(9633);
+    let (p, q) = (shared.wrapping_sub(v[7].wrapping_add(v[3]).wrapping_mul(16069)), shared.wrapping_sub(v[5].wrapping_add(v[1]).wrapping_mul(3196)));
+    let (r, s) = (v[7].wrapping_add(v[1]).wrapping_mul(-7373), v[5].wrapping_add(v[3]).wrapping_mul(-20995));
+    let d0 = v[1].wrapping_mul(12299).wrapping_add(r).wrapping_add(q);
+    let d1 = v[3].wrapping_mul(25172).wrapping_add(s).wrapping_add(p);
+    let d2 = v[5].wrapping_mul(16819).wrapping_add(s).wrapping_add(q);
+    let d3 = v[7].wrapping_mul(2446).wrapping_add(r).wrapping_add(p);
+    [e0.wrapping_add(d0), e1.wrapping_add(d1), e2.wrapping_add(d2), e3.wrapping_add(d3), e3.wrapping_sub(d3), e2.wrapping_sub(d2), e1.wrapping_sub(d1), e0.wrapping_sub(d0)]
 }
 
 /// One block of an MCU: its plane, its DC and AC tables, and its position in an MCU holding
@@ -1330,6 +1343,16 @@ impl Bits<'_> {
     /// Reads bytes until at least 57 bits are held or the data ends: at the file's end, or at a
     /// 0xFF starting the next marker. (A data 0xFF is followed by a stuffed zero.)
     fn fill(&mut self) {
+        if self.count >= 0 && self.count <= 56 && self.at + 8 <= self.data.len() {
+            let chunk = u64::from_be_bytes(self.data[self.at..self.at + 8].try_into().unwrap());
+            if ff_mask(chunk) == 0 {
+                let n = (64 - self.count) as u32 & !7;
+                self.held |= (chunk >> (64 - n)) << (64 - self.count as u32 - n);
+                self.at += (n >> 3) as usize;
+                self.count += n as i32;
+                return;
+            }
+        }
         while self.count <= 56 {
             let Some(&byte) = self.data.get(self.at) else { return };
             if byte == 0xFF && self.data.get(self.at + 1) != Some(&0) {
@@ -1493,15 +1516,15 @@ impl<'a> Encoder<'a> {
         out.extend([0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]);
         self.metadata(&mut out)?;
         frame_header(&mut out, &dividers, [width, height], quality < 90, self.progressive);
-        let mut writing = Writing::new(pixels, [width, height], quality < 90, &dividers);
+        let writing = Writing::new(pixels, [width, height], quality < 90, &dividers);
         if self.progressive {
-            let mut kept = Kept::default();
+            let mut kept = Kept::new(writing.units, quality < 90);
             writing.each_unit(&mut kept);
             return Some(kept.scans(out, [width, height], writing.units, quality < 90));
         }
         let mut coded = Sequential::new(out);
         writing.each_unit(&mut coded);
-        Some(coded.packed.end())
+        Some(coded.end())
     }
 
     /// Writes the metadata segments: EXIF (APP1, with only the orientation), XMP (APP1), and
@@ -1592,21 +1615,31 @@ fn symbols((counts, given): &([u8; 16], &[u8])) -> Vec<u8> {
     given.iter().copied().chain(left).take(all).collect()
 }
 
-/// An image being encoded: the image; its MCU count across and down (an MCU is 8 by 8 pixels,
-/// or 16 by 16 with chroma halved); and the samples of the current MCU row.
+/// Row-major 16-bit reciprocal quantization table (`pmulhuw` twice, zero variable shifts).
+struct Quant {
+    add: [[u16; 8]; 8],
+    mul: [[u16; 8]; 8],
+    shr: [[u16; 8]; 8],
+}
+
+impl Quant {
+    fn new(table: &[u16; 64]) -> Self {
+        let (mut add, mut mul, mut shr) = ([[0u16; 8]; 8], [[0u16; 8]; 8], [[0u16; 8]; 8]);
+        for at in 0..64 {
+            (add[at / 8][at % 8], mul[at / 8][at % 8], shr[at / 8][at % 8]) = divide_16(table[at] as u32 * 8);
+        }
+        Quant { add, mul, shr }
+    }
+}
+
+/// An image being encoded: the image, its MCU count across and down (an MCU is 8 by 8 pixels, or
+/// 16 by 16 with chroma halved), and its reciprocal quantization tables.
 struct Writing<'a> {
     pixels: &'a [u32],
     size: [usize; 2],
     half: bool,
     units: [usize; 2],
-    /// Samples per plane row (more than the image where it ends inside an MCU: each row's last
-    /// pixel is repeated).
-    stride: usize,
-    /// YCbCr for every pixel of the current MCUs; with chroma halved, Cb and Cr at that size.
-    planes: [Vec<u8>; 3],
-    halves: [Vec<u8>; 2],
-    /// Per quantization table, how each coefficient is divided (see `divide`).
-    dividers: [[[u32; 3]; 64]; 2],
+    quants: [Quant; 2],
 }
 
 impl<'a> Writing<'a> {
@@ -1615,106 +1648,274 @@ impl<'a> Writing<'a> {
     fn new(pixels: &'a [u32], size: [usize; 2], half: bool, dividers: &[[u16; 64]; 2]) -> Self {
         let side = if half { 16 } else { 8 };
         let units = size.map(|length| length.div_ceil(side));
-        let (stride, rows) = (units[0] * side, side);
-        let planes = [vec![0; stride * rows], vec![0; stride * rows], vec![0; stride * rows]];
-        let halves = [vec![0; stride / 2 * 8], vec![0; stride / 2 * 8]];
-        let dividers = dividers.map(|table| table.map(|divider| divide(divider as u32 * 8)));
-        Writing { pixels, size, half, units, stride, planes, halves, dividers }
+        let quants = [Quant::new(&dividers[0]), Quant::new(&dividers[1])];
+        Writing { pixels, size, half, units, quants }
     }
 
-    /// Gives every MCU's blocks to `out`, row by row.
-    fn each_unit(&mut self, out: &mut impl Blocks) {
-        for row in 0..self.units[1] {
-            self.band(row);
-            (0..self.units[0]).for_each(|column| self.unit(row, column, out));
-        }
-    }
-
-    /// Fills the planes with MCU row `row`. Past the image's right and bottom, its last pixels
-    /// are repeated.
-    fn band(&mut self, row: usize) {
-        let ([wide, high], side, stride) = (self.size, if self.half { 16 } else { 8 }, self.stride);
-        let [bright, blue, red] = &mut self.planes;
-        let lines = bright.chunks_exact_mut(stride).zip(blue.chunks_exact_mut(stride)).zip(red.chunks_exact_mut(stride));
-        for (line, ((bright, blue), red)) in lines.enumerate() {
-            let y = (row * side + line).min(high - 1);
-            let samples = bright.iter_mut().zip(blue.iter_mut()).zip(red.iter_mut());
-            for (pixel, ((bright, blue), red)) in self.pixels[y * wide..(y + 1) * wide].iter().zip(samples) {
-                [*bright, *blue, *red] = brightness_and_colour(*pixel);
-            }
-            for plane in [bright, blue, red] {
-                let last = plane[wide - 1];
-                plane[wide..].fill(last);
-            }
-        }
-        if !self.half {
-            return;
-        }
-        // Chroma halved each way. Below the image's last chroma row, that row repeats; and its
-        // last pixel row for one past it.
-        let last = high.div_ceil(2) - 1;
-        for line in 0..8 {
-            let at = (row * 8 + line).min(last);
-            let [upper, lower] = [2 * at, (2 * at + 1).min(high - 1)].map(|y| (y - row * 16) * stride);
-            for (half, plane) in self.halves.iter_mut().zip(&self.planes[1..]) {
-                halve(&plane[upper..upper + stride], &plane[lower..lower + stride], &mut half[line * stride / 2..(line + 1) * stride / 2]);
-            }
+    /// Gives every MCU's blocks to `out`, row by row: fast interior MCUs without edge clamping,
+    /// then right and bottom border MCUs.
+    fn each_unit(&self, out: &mut impl Blocks) {
+        if self.half {
+            self.encode_tiled::<16, _>(out, Self::interior_420, Self::border_420);
+        } else {
+            self.encode_tiled::<8, _>(out, Self::interior_444, Self::border_444);
         }
     }
 
-    /// Gives `out` the MCU at `column` of row `row`: its luma blocks (four, with chroma
-    /// halved), then one per chroma plane. A luma block wholly outside the image repeats the
-    /// previous block, DC only.
-    fn unit(&self, row: usize, column: usize, out: &mut impl Blocks) {
-        let (stride, blocks) = (self.stride, self.size.map(|length| length.div_ceil(8)));
-        let side = 1 + self.half as usize;
-        let mut average = 0;
-        for at in 0..side * side {
-            let [x, y] = [column * side + at % side, row * side + at / side];
-            let waves = match x < blocks[0] && y < blocks[1] {
-                true => self.waves(&self.planes[0], stride, [8 * x, 8 * (at / side)], 0),
-                false => (std::array::from_fn(|at| [0, average][(at == 0) as usize]), 1),
+    /// Runs `interior` over every full `STEP`×`STEP` MCU and `border` over the edge-clamped right
+    /// and bottom border MCUs.
+    fn encode_tiled<const STEP: usize, B: Blocks>(&self, out: &mut B, interior: impl Fn(&Self, usize, usize, &mut B), border: impl Fn(&Self, usize, usize, &mut B)) {
+        let (full_cols, full_rows) = (self.size[0] / STEP, self.size[1] / STEP);
+        for row in 0..full_rows {
+            (0..full_cols).for_each(|col| interior(self, row, col, out));
+            if full_cols < self.units[0] {
+                border(self, row, full_cols, out);
+            }
+        }
+        if full_rows < self.units[1] {
+            (0..self.units[0]).for_each(|col| border(self, full_rows, col, out));
+        }
+    }
+
+    /// Transforms, quantizes, and emits one 8×8 block for `plane`.
+    #[inline(always)]
+    fn emit(&self, samples: &[[i32; 8]; 8], plane: usize, zigzag: &mut [i16; 64], out: &mut impl Blocks) {
+        let set = block_waves(samples, &self.quants[plane.min(1)], zigzag);
+        out.block(zigzag, set, plane);
+    }
+
+    /// Extracts an 8×8 RGB tile at `(x, y)` in `pixels` (stride `wide`) and emits Y, Cb, Cr.
+    #[inline(always)]
+    fn emit_444(&self, pixels: &[u32], wide: usize, x: usize, y: usize, out: &mut impl Blocks) {
+        let (mut ly, mut lcb, mut lcr, mut zigzag) = ([[0i32; 8]; 8], [[0i32; 8]; 8], [[0i32; 8]; 8], [0i16; 64]);
+        extract_444(pixels, wide, x, y, &mut ly, &mut lcb, &mut lcr);
+        self.emit(&ly, 0, &mut zigzag, out);
+        self.emit(&lcb, 1, &mut zigzag, out);
+        self.emit(&lcr, 2, &mut zigzag, out);
+    }
+
+    /// One interior 8×8 MCU (4:4:4): direct RGB -> level-shifted YCbCr, FDCT, quantize, emit.
+    fn interior_444(&self, row: usize, col: usize, out: &mut impl Blocks) {
+        self.emit_444(self.pixels, self.size[0], col * 8, row * 8, out);
+    }
+
+    /// One edge-clamped 8×8 MCU (4:4:4).
+    #[cold]
+    fn border_444(&self, row: usize, col: usize, out: &mut impl Blocks) {
+        let [wide, high] = self.size;
+        let tile = std::array::from_fn::<_, 64, _>(|at| self.pixels[(row * 8 + at / 8).min(high - 1) * wide + (col * 8 + at % 8).min(wide - 1)]);
+        self.emit_444(&tile, 8, 0, 0, out);
+    }
+
+    /// One interior 16×16 MCU (4:2:0): direct RGB -> level-shifted Y (4 blocks) and halved
+    /// Cb/Cr (1 block each), FDCT, quantize, emit.
+    fn interior_420(&self, row: usize, col: usize, out: &mut impl Blocks) {
+        let (mut ys, mut cb, mut cr, mut zigzag) = ([[[0i32; 8]; 8]; 4], [[0i32; 8]; 8], [[0i32; 8]; 8], [0i16; 64]);
+        extract_420(self.pixels, self.size[0], col * 16, row * 16, &mut ys, &mut cb, &mut cr);
+        for y_block in &ys {
+            self.emit(y_block, 0, &mut zigzag, out);
+        }
+        self.emit(&cb, 1, &mut zigzag, out);
+        self.emit(&cr, 2, &mut zigzag, out);
+    }
+
+    /// One edge-clamped 16×16 MCU (4:2:0). Matches libjpeg's edge padding: luma blocks wholly
+    /// past the image repeat the previous block's DC only, and chroma repeats its last valid row.
+    #[cold]
+    fn border_420(&self, row: usize, col: usize, out: &mut impl Blocks) {
+        let ([wide, high], blocks) = (self.size, self.size.map(|length| length.div_ceil(8)));
+        let (mut average, mut zigzag) = (0i16, [0i16; 64]);
+        for at in 0..4 {
+            let [bx, by] = [col * 2 + at % 2, row * 2 + at / 2];
+            let set = if bx < blocks[0] && by < blocks[1] {
+                block_waves(&extract_luma_border(self.pixels, [wide, high], bx * 8, by * 8), &self.quants[0], &mut zigzag)
+            } else {
+                zigzag = [0; 64];
+                zigzag[0] = average;
+                1
             };
-            average = waves.0[0];
-            out.block(&waves, 0);
+            average = zigzag[0];
+            out.block(&zigzag, set, 0);
         }
-        let colours = [0, 1].map(|plane| if self.half { &self.halves[plane] } else { &self.planes[plane + 1] });
-        let waves = colours.map(|samples| self.waves(samples, stride / side, [8 * column, 0], 1));
-        out.block(&waves[0], 1);
-        out.block(&waves[1], 2);
+        let (cb, cr) = extract_chroma_border(self.pixels, [wide, high], col * 16, row * 8);
+        self.emit(&cb, 1, &mut zigzag, out);
+        self.emit(&cr, 2, &mut zigzag, out);
     }
+}
 
-    /// The 64 coefficients of the block at `corner` of `samples` (`stride` per row), quantized
-    /// by table `table`, in zigzag order; and a bit per nonzero one.
-    fn waves(&self, samples: &[u8], stride: usize, [x, y]: [usize; 2], table: usize) -> ([i32; 64], u64) {
-        let mut block = [0; 64];
-        for (row, line) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            for (sample, from) in line.iter_mut().zip(&samples[(y + row) * stride + x..][..8]) {
-                *sample = *from as i32 - 128;
-            }
-        }
-        waves_in::<true>(&mut block);
-        waves_in::<false>(&mut block);
-        let (mut zigzag, mut set) = ([0; 64], 0u64);
-        for (place, at) in ZIGZAG.iter().enumerate() {
-            let ([by, add, shift], wave) = (self.dividers[table][*at as usize], block[*at as usize]);
-            let divided = (((wave.unsigned_abs() + add) * by) >> shift) as i32;
-            zigzag[place] = if wave < 0 { -divided } else { divided };
-            set |= ((divided != 0) as u64) << place;
-        }
-        (zigzag, set)
+/// Converts 8 `0xRRGGBB` pixels into level-shifted Y, Cb, Cr (`-128..=127`), in integers as
+/// libjpeg computes them (16 fraction bits, rounded; positive 16-bit constants so baseline
+/// x86-64 SSE2 emits `pmaddwd` with zero `pmuludq`).
+#[inline(always)]
+fn rgb_row_8(src: &[u32; 8], ly: &mut [i32; 8], lcb: &mut [i32; 8], lcr: &mut [i32; 8]) {
+    for c in 0..8 {
+        let p = src[c];
+        let (r, g, b) = ((p >> 16 & 255) as i16 as i32, (p >> 8 & 255) as i16 as i32, (p & 255) as i16 as i32);
+        ly[c] = (19595 * r + (g << 15) + 5702 * g + 7471 * b + 32768 - (128 << 16)) >> 16;
+        lcb[c] = ((b << 15) + 32767 - (11059 * r + 21709 * g)) >> 16;
+        lcr[c] = ((r << 15) + 32767 - (27439 * g + 5329 * b)) >> 16;
     }
+}
+
+/// Halves two 8-sample chroma halves into 4 output chroma samples, rounding down and up
+/// alternately as libjpeg does.
+#[inline(always)]
+fn halve_8_into_4(up: &[i32; 8], lo: &[i32; 8], dst: &mut [i32]) {
+    for c in 0..2 {
+        let (a, b) = (c * 4, c * 4 + 2);
+        dst[c * 2] = (up[a] + up[a + 1] + lo[a] + lo[a + 1] + 1) >> 2;
+        dst[c * 2 + 1] = (up[b] + up[b + 1] + lo[b] + lo[b + 1] + 2) >> 2;
+    }
+}
+
+/// Converts two stacked 8-pixel rows into level-shifted Y (`yu`, `yl`) and halves their chroma
+/// into 4 Cb and 4 Cr samples.
+#[inline(always)]
+fn rgb_pair_8(up: &[u32; 8], lo: &[u32; 8], yu: &mut [i32; 8], yl: &mut [i32; 8], cb: &mut [i32], cr: &mut [i32]) {
+    let (mut cbu, mut cru, mut cbl, mut crl) = ([0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8]);
+    rgb_row_8(up, yu, &mut cbu, &mut cru);
+    rgb_row_8(lo, yl, &mut cbl, &mut crl);
+    halve_8_into_4(&cbu, &cbl, cb);
+    halve_8_into_4(&cru, &crl, cr);
+}
+
+/// Extracts an interior 8×8 RGB tile into level-shifted Y, Cb, Cr blocks (`-128..=127`).
+#[inline(never)]
+fn extract_444(pixels: &[u32], wide: usize, x: usize, y: usize, ly: &mut [[i32; 8]; 8], lcb: &mut [[i32; 8]; 8], lcr: &mut [[i32; 8]; 8]) {
+    for r in 0..8 {
+        rgb_row_8(pixels[(y + r) * wide + x..][..8].try_into().unwrap(), &mut ly[r], &mut lcb[r], &mut lcr[r]);
+    }
+}
+
+/// Extracts an interior 16×16 RGB tile into four level-shifted luma blocks and two halved chroma
+/// blocks (`-128..=127`).
+#[inline(never)]
+fn extract_420(pixels: &[u32], wide: usize, x: usize, y: usize, ys: &mut [[[i32; 8]; 8]; 4], cb: &mut [[i32; 8]; 8], cr: &mut [[i32; 8]; 8]) {
+    for (half, [left, right]) in ys.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        for r2 in 0..4 {
+            let (u, l) = ((y + half * 8 + r2 * 2) * wide + x, (y + half * 8 + r2 * 2 + 1) * wide + x);
+            let ([yu0, yl0], [yu1, yl1]) = (&mut left.as_chunks_mut::<2>().0[r2], &mut right.as_chunks_mut::<2>().0[r2]);
+            let (cb_row, cr_row) = (&mut cb[half * 4 + r2], &mut cr[half * 4 + r2]);
+            rgb_pair_8(pixels[u..][..8].try_into().unwrap(), pixels[l..][..8].try_into().unwrap(), yu0, yl0, &mut cb_row[..4], &mut cr_row[..4]);
+            rgb_pair_8(pixels[u + 8..][..8].try_into().unwrap(), pixels[l + 8..][..8].try_into().unwrap(), yu1, yl1, &mut cb_row[4..], &mut cr_row[4..]);
+        }
+    }
+}
+
+/// Extracts one edge-clamped 8×8 luma block (`-128..=127`).
+fn extract_luma_border(pixels: &[u32], [wide, high]: [usize; 2], x: usize, y: usize) -> [[i32; 8]; 8] {
+    let (mut ly, mut cb, mut cr) = ([[0i32; 8]; 8], [0i32; 8], [0i32; 8]);
+    for (r, dst) in ly.iter_mut().enumerate() {
+        let base = (y + r).min(high - 1) * wide;
+        let row = std::array::from_fn(|c| pixels[base + (x + c).min(wide - 1)]);
+        rgb_row_8(&row, dst, &mut cb, &mut cr);
+    }
+    ly
+}
+
+/// Extracts one edge-clamped pair of halved 8×8 chroma blocks (`-128..=127`).
+fn extract_chroma_border(pixels: &[u32], [wide, high]: [usize; 2], x: usize, cy: usize) -> ([[i32; 8]; 8], [[i32; 8]; 8]) {
+    let (mut cb, mut cr, last, mut yu, mut yl) = ([[0i32; 8]; 8], [[0i32; 8]; 8], high.div_ceil(2) - 1, [0i32; 8], [0i32; 8]);
+    for line in 0..8 {
+        let at = (cy + line).min(last);
+        let (up, lo) = (2 * at * wide, (2 * at + 1).min(high - 1) * wide);
+        let row = |base: usize, off: usize| std::array::from_fn(|c| pixels[base + (x + off + c).min(wide - 1)]);
+        rgb_pair_8(&row(up, 0), &row(lo, 0), &mut yu, &mut yl, &mut cb[line][..4], &mut cr[line][..4]);
+        rgb_pair_8(&row(up, 8), &row(lo, 8), &mut yu, &mut yl, &mut cb[line][4..], &mut cr[line][4..]);
+    }
+    (cb, cr)
+}
+
+/// Forward 8×8 DCT (zero-transpose: scalar row Loeffler + 8-lane vectorized column Loeffler fused
+/// with 16-bit `pmulhuw` quantization), zigzag reorder, and 64-bit nonzero mask.
+#[inline(never)]
+fn block_waves(samples: &[[i32; 8]; 8], quant: &Quant, zigzag: &mut [i16; 64]) -> u64 {
+    let mut mid = [[0i32; 8]; 8];
+    for r in 0..8 {
+        let (v, o) = (&samples[r], &mut mid[r]);
+        let (sum0, less7) = (v[0] + v[7], v[0] - v[7]);
+        let (sum1, less6) = (v[1] + v[6], v[1] - v[6]);
+        let (sum2, less5) = (v[2] + v[5], v[2] - v[5]);
+        let (sum3, less4) = (v[3] + v[4], v[3] - v[4]);
+        let (even0, even3, even1, even2) = (sum0 + sum3, sum0 - sum3, sum1 + sum2, sum1 - sum2);
+        let turned = (even2 + even3) * 4433 + 1024;
+        let both = (less4 + less7 + less5 + less6) * 9633 + 1024;
+        let (one, two) = ((less4 + less7) * -7373, (less5 + less6) * -20995);
+        let (three, four) = ((less4 + less6) * -16069 + both, (less5 + less7) * -3196 + both);
+        (o[0], o[4]) = ((even0 + even1) << 2, (even0 - even1) << 2);
+        (o[2], o[6]) = ((turned + even3 * 6270) >> 11, (turned - even2 * 15137) >> 11);
+        (o[7], o[5]) = ((less4 * 2446 + one + three) >> 11, (less5 * 16819 + two + four) >> 11);
+        (o[3], o[1]) = ((less6 * 25172 + two + three) >> 11, (less7 * 12299 + one + four) >> 11);
+    }
+    let mut grid = [[0i16; 8]; 8];
+    fdct_cols_quant(&mid, &mut grid, quant);
+    zigzag_and_mask(&grid, zigzag)
+}
+
+/// Second pass of the forward DCT (down columns, 8 lanes in parallel with positive 16-bit
+/// Loeffler constants for `pmaddwd`) fused with 16-bit branchless `pmulhuw` quantization.
+#[inline(always)]
+fn fdct_cols_quant(v: &[[i32; 8]; 8], out: &mut [[i16; 8]; 8], quant: &Quant) {
+    let [v0, v1, v2, v3, v4, v5, v6, v7] = *v;
+    let [o0, o1, o2, o3, o4, o5, o6, o7] = out;
+    let m = |x: i32, c: i32| ((x as i16) as i32) * c;
+    let q = |wave: i32, add: u16, mul: u16, shr: u16| -> i16 {
+        let w = wave as i16;
+        let sign = w >> 15;
+        let abs = ((w ^ sign) - sign) as u16;
+        let hi = ((abs.wrapping_add(add) as u32 * mul as u32) >> 16) as u16;
+        let div = ((hi as u32 * shr as u32) >> 16) as i16;
+        (div ^ sign) - sign
+    };
+    for i in 0..8 {
+        let (sum0, less7) = (v0[i] + v7[i], v0[i] - v7[i]);
+        let (sum1, less6) = (v1[i] + v6[i], v1[i] - v6[i]);
+        let (sum2, less5) = (v2[i] + v5[i], v2[i] - v5[i]);
+        let (sum3, less4) = (v3[i] + v4[i], v3[i] - v4[i]);
+        let (even0, even3, even1, even2) = (sum0 + sum3, sum0 - sum3, sum1 + sum2, sum1 - sum2);
+        let turned = m(even2 + even3, 4433) + 16384;
+        let both = m(less4 + less7 + less5 + less6, 9633) + 16384;
+        let (one, two) = (m(less4 + less7, 7373), m(less5 + less6, 20995));
+        let (three, four) = (both + m(-(less4 + less6), 16069), both + m(-(less5 + less7), 3196));
+        o0[i] = q((even0 + even1 + 2) >> 2, quant.add[0][i], quant.mul[0][i], quant.shr[0][i]);
+        o4[i] = q((even0 - even1 + 2) >> 2, quant.add[4][i], quant.mul[4][i], quant.shr[4][i]);
+        o2[i] = q((turned + m(even3, 6270)) >> 15, quant.add[2][i], quant.mul[2][i], quant.shr[2][i]);
+        o6[i] = q((turned + m(-even2, 15137)) >> 15, quant.add[6][i], quant.mul[6][i], quant.shr[6][i]);
+        o7[i] = q((m(less4, 2446) - one + three) >> 15, quant.add[7][i], quant.mul[7][i], quant.shr[7][i]);
+        o5[i] = q((m(less5, 16819) - two + four) >> 15, quant.add[5][i], quant.mul[5][i], quant.shr[5][i]);
+        o3[i] = q((m(less6, 25172) - two + three) >> 15, quant.add[3][i], quant.mul[3][i], quant.shr[3][i]);
+        o1[i] = q((m(less7, 12299) - one + four) >> 15, quant.add[1][i], quant.mul[1][i], quant.shr[1][i]);
+    }
+}
+
+/// Reorders quantized coefficients into zigzag order and computes a 64-bit nonzero mask in four
+/// independent 16-bit chunks (branchless, no 64-step dependency chain).
+#[inline(always)]
+fn zigzag_and_mask(grid: &[[i16; 8]; 8], zigzag: &mut [i16; 64]) -> u64 {
+    let mut set = 0u64;
+    for chunk in 0..4 {
+        let base = chunk * 16;
+        let mut mask = 0u16;
+        for b in 0..16 {
+            let at = ZIGZAG[base + b];
+            let v = grid[(at >> 3 & 7) as usize][(at & 7) as usize];
+            zigzag[base + b] = v;
+            mask |= ((v != 0) as u16) << b;
+        }
+        set |= (mask as u64) << base;
+    }
+    set
 }
 
 /// Where an encoder's blocks go, in MCU order, each as its quantized coefficients in zigzag
 /// order and a bit per nonzero one: coded at once, or kept for the scans of a progressive
 /// image.
 trait Blocks {
-    fn block(&mut self, waves: &([i32; 64], u64), plane: usize);
+    fn block(&mut self, waves: &[i16; 64], set: u64, plane: usize);
 }
 
 /// A baseline image's one scan: its blocks Huffman-coded as they come, with the standard
-/// tables.
+/// tables, into a 4 KB scratch buffer flushed with SWAR 0xFF byte stuffing.
 struct Sequential {
     /// Per Huffman table, each symbol's code, above its length.
     codes: [[u32; 256]; 4],
@@ -1733,43 +1934,153 @@ impl Sequential {
         }
         // All three planes, the first with its tables and the others with theirs.
         out.extend([0xFF, 0xDA, 0, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
-        Sequential { codes: PACKINGS.map(|packing| codes(&packing)), last: [0; 3], packed: Packed { out, bits: 0, count: 0 } }
+        Sequential { codes: PACKINGS.map(|packing| codes(&packing)), last: [0; 3], packed: Packed::new(out) }
+    }
+
+    /// Pads the last byte with ones, flushes buffered bytes with `0xFF` stuffing, and appends EOI.
+    fn end(mut self) -> Vec<u8> {
+        self.packed.flush();
+        self.packed.out.extend([0xFF, 0xD9]);
+        self.packed.out
     }
 }
 
 impl Blocks for Sequential {
     /// Huffman-codes a block (and its nonzero bits) for `plane`: its DC as the difference from
     /// the plane's last, then each nonzero AC after its zero run.
-    fn block(&mut self, (waves, set): &([i32; 64], u64), plane: usize) {
+    fn block(&mut self, waves: &[i16; 64], set: u64, plane: usize) {
+        if self.packed.pos > 3840 {
+            self.packed.drain();
+        }
         let (average, rest) = (&self.codes[2 * plane.min(1)], &self.codes[2 * plane.min(1) + 1]);
-        self.packed.number(average, 0, waves[0] - self.last[plane]);
-        self.last[plane] = waves[0];
-        let (mut set, mut after) = (set & !1, 0);
+        let (mut pos, mut bits, mut count, buf) = (self.packed.pos, self.packed.bits, self.packed.count, &mut self.packed.buf);
+        let dc = waves[0] as i32;
+        put_number_buf(buf, &mut pos, &mut bits, &mut count, average, 0, dc - self.last[plane]);
+        self.last[plane] = dc;
+        let (mut set, mut after, zrl) = (set & !1, 0u32, rest[0xF0]);
         while set != 0 {
             let at = set.trailing_zeros();
-            // ZRL codes sixteen zeros at a time.
-            let noughts = at - after - 1;
-            for _ in 0..noughts / 16 {
-                self.packed.number(rest, 0xF0, 0);
+            let mut noughts = at - after - 1;
+            while noughts >= 16 {
+                put_branchless(buf, &mut pos, &mut bits, &mut count, zrl >> 8, zrl & 255);
+                noughts -= 16;
             }
-            self.packed.number(rest, (noughts % 16) << 4, waves[at as usize]);
+            put_number_buf(buf, &mut pos, &mut bits, &mut count, rest, noughts << 4, waves[at as usize] as i32);
             (after, set) = (at, set & (set - 1));
         }
-        // And EOB where only zeros remain.
         if after < 63 {
-            self.packed.number(rest, 0, 0);
+            let eob = rest[0];
+            put_branchless(buf, &mut pos, &mut bits, &mut count, eob >> 8, eob & 255);
         }
+        (self.packed.pos, self.packed.bits, self.packed.count) = (pos, bits, count);
     }
 }
 
-/// A chroma row halved from two image rows (`upper` and `lower`): four samples summed and
-/// divided by four, rounding down and up alternately, as libjpeg does.
-fn halve(upper: &[u8], lower: &[u8], half: &mut [u8]) {
-    let fours = upper.as_chunks::<4>().0.iter().zip(lower.as_chunks::<4>().0);
-    for (pair, (up, down)) in half.as_chunks_mut::<2>().0.iter_mut().zip(fours) {
-        let sum = |at: usize| up[at] as u32 + up[at + 1] as u32 + down[at] as u32 + down[at + 1] as u32;
-        *pair = [((sum(0) + 1) >> 2) as u8, ((sum(2) + 2) >> 2) as u8];
+/// Output bytes, a 4 KB scratch buffer flushed with SWAR `0xFF` byte stuffing, and pending
+/// top-aligned bits (`count` in `0..8`).
+struct Packed {
+    out: Vec<u8>,
+    buf: [u8; 4104],
+    pos: usize,
+    bits: u64,
+    count: u32,
+}
+
+impl Packed {
+    fn new(out: Vec<u8>) -> Self {
+        Packed { out, buf: [0; 4104], pos: 0, bits: 0, count: 0 }
     }
+
+    /// Flushes buffered bytes to `out` with `0xFF` byte stuffing.
+    fn drain(&mut self) {
+        flush_stuffed(&mut self.out, &self.buf[..self.pos]);
+        self.pos = 0;
+    }
+
+    /// Appends the low `len` bits of `val` (at most 27) into the 4 KB buffer.
+    #[inline(always)]
+    fn put(&mut self, val: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        if self.pos >= 4096 {
+            self.drain();
+        }
+        put_branchless(&mut self.buf, &mut self.pos, &mut self.bits, &mut self.count, val, len);
+    }
+
+    /// Pads the last byte with ones and flushes all held bytes: the end of a scan.
+    fn flush(&mut self) {
+        self.put(0x7F, 7);
+        self.drain();
+        (self.bits, self.count) = (0, 0);
+    }
+}
+
+/// Branchlessly writes the low `len` bits of `val` (at most 27) into the top-aligned bit buffer
+/// and commits whole bytes into `buf` (in 8-byte unaligned stores, zero branches, zero bounds
+/// checks). `count` stays in `0..8`.
+#[inline(always)]
+fn put_branchless(buf: &mut [u8; 4104], pos: &mut usize, bits: &mut u64, count: &mut u32, val: u32, len: u32) {
+    *bits |= (val as u64) << (64 - *count - len);
+    *count += len;
+    let p = *pos & 4095;
+    buf[p..p + 8].copy_from_slice(&bits.to_be_bytes());
+    let written = (*count >> 3) as usize;
+    *pos += written;
+    *bits <<= (written as u32) << 3;
+    *count &= 7;
+}
+
+/// Encodes a DC difference or nonzero AC coefficient directly into the branchless 4 KB buffer.
+#[inline(always)]
+fn put_number_buf(buf: &mut [u8; 4104], pos: &mut usize, bits: &mut u64, count: &mut u32, codes: &[u32; 256], before: u32, number: i32) {
+    let mask = number >> 31;
+    let abs = ((number ^ mask) - mask) as u32;
+    let size = 31 - ((abs << 1) | 1).leading_zeros();
+    let code = codes[((before | size) & 255) as usize];
+    let extra = (number + mask) as u32 & ((1u32 << size) - 1);
+    put_branchless(buf, pos, bits, count, (code >> 8) << size | extra, (code & 255) + size);
+}
+
+/// High bit set in every byte of `word` that equals `0xFF`.
+#[inline(always)]
+fn ff_mask(word: u64) -> u64 {
+    (!word).wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080
+}
+
+/// Copies `buf` to `out`, stuffing a zero byte after every `0xFF`, scanning 8 bytes at a time via
+/// SWAR so runs between `0xFF` bytes copy in bulk.
+#[inline(never)]
+fn flush_stuffed(out: &mut Vec<u8>, mut buf: &[u8]) {
+    out.reserve(buf.len() + buf.len() / 64 + 16);
+    while !buf.is_empty() {
+        let off = next_ff(buf);
+        if off == buf.len() {
+            out.extend_from_slice(buf);
+            return;
+        }
+        out.extend_from_slice(&buf[..off + 1]);
+        out.push(0);
+        buf = &buf[off + 1..];
+    }
+}
+
+/// Index of the first `0xFF` byte in `buf`, or `buf.len()` if none (SWAR 8 bytes at a time).
+#[inline(always)]
+fn next_ff(buf: &[u8]) -> usize {
+    let mut i = 0;
+    while i + 8 <= buf.len() {
+        let m = ff_mask(u64::from_le_bytes(buf[i..i + 8].try_into().unwrap()));
+        if m != 0 {
+            return i + (m.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    while i < buf.len() && buf[i] != 0xFF {
+        i += 1;
+    }
+    i
 }
 
 /// Each symbol's code above its bit count: counting up from zero, appending a zero bit at each
@@ -1786,126 +2097,41 @@ fn codes(packing: &([u8; 16], &[u8])) -> [u32; 256] {
     codes
 }
 
-/// Divides by `divider` and rounds as libjpeg's fast path does: add, multiply, shift
-/// (Alverson's method). Equal to the division for every value a block can hold.
-fn divide(divider: u32) -> [u32; 3] {
+/// Divides by `divider` and rounds as libjpeg's fast path does: add, high-half 16-bit multiply,
+/// then second high-half 16-bit multiply for the power-of-two shift (Alverson's method, matching
+/// libjpeg-turbo's `pmulhuw` quantization). Equal to the division for every 8-bit DCT coefficient.
+fn divide_16(divider: u32) -> (u16, u16, u16) {
     let shift = 16 + 31 - divider.leading_zeros();
-    let (by, left) = ((1 << shift) / divider, (1 << shift) % divider);
-    match left {
+    let (by, left) = ((1u64 << shift) / divider as u64, (1u64 << shift) % divider as u64);
+    let (by, add, shift) = match left {
         // A power of two.
-        0 => [by >> 1, divider / 2, shift - 1],
-        _ if left <= divider / 2 => [by, divider / 2 + 1, shift],
-        _ => [by + 1, divider / 2, shift],
+        0 => (by >> 1, divider / 2, shift - 1),
+        _ if left <= (divider / 2) as u64 => (by, divider / 2 + 1, shift),
+        _ => (by + 1, divider / 2, shift),
+    };
+    if shift > 31 {
+        return (0, 0, 0);
     }
-}
-
-/// YCbCr of a pixel `0xRRGGBB`, in integers as libjpeg computes them (16 fraction bits,
-/// rounded; chroma biased a hair below a half, so none reaches 256).
-#[inline(always)]
-fn brightness_and_colour(pixel: u32) -> [u8; 3] {
-    let (r, g, b) = ((pixel >> 16 & 255) as i32, (pixel >> 8 & 255) as i32, (pixel & 255) as i32);
-    let bright = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
-    let blue = (-11059 * r - 21709 * g + 32768 * b + (128 << 16) + 32767) >> 16;
-    let red = (32768 * r - 27439 * g - 5329 * b + (128 << 16) + 32767) >> 16;
-    [bright as u8, blue as u8, red as u8]
-}
-
-/// A block's forward DCT in place, as libjpeg's "slow, accurate" integer DCT (Loeffler,
-/// Ligtenberg and Moschytz, 13 fraction bits): along each row (`ROWS`), leaving results 4× too
-/// large, then down each column, which removes that and leaves all 8× too large (so the
-/// quantizers are taken 8×).
-fn waves_in<const ROWS: bool>(block: &mut [i32; 64]) {
-    let (step, apart, shift) = if ROWS { (1, 8, 11) } else { (8, 1, 15) };
-    let down = |value: i32| (value + (1 << (shift - 1))) >> shift;
-    let even = |value: i32| if ROWS { value << 2 } else { (value + 2) >> 2 };
-    for line in 0..8 {
-        let at = |k: usize| line * apart + k * step;
-        let (sum0, less7) = (block[at(0)] + block[at(7)], block[at(0)] - block[at(7)]);
-        let (sum1, less6) = (block[at(1)] + block[at(6)], block[at(1)] - block[at(6)]);
-        let (sum2, less5) = (block[at(2)] + block[at(5)], block[at(2)] - block[at(5)]);
-        let (sum3, less4) = (block[at(3)] + block[at(4)], block[at(3)] - block[at(4)]);
-        let (even0, even3, even1, even2) = (sum0 + sum3, sum0 - sum3, sum1 + sum2, sum1 - sum2);
-        let turned = (even2 + even3) * 4433;
-        let both = (less4 + less7 + less5 + less6) * 9633;
-        let (one, two) = ((less4 + less7) * -7373, (less5 + less6) * -20995);
-        let (three, four) = ((less4 + less6) * -16069 + both, (less5 + less7) * -3196 + both);
-        block[at(0)] = even(even0 + even1);
-        block[at(4)] = even(even0 - even1);
-        block[at(2)] = down(turned + even3 * 6270);
-        block[at(6)] = down(turned - even2 * 15137);
-        block[at(7)] = down(less4 * 2446 + one + three);
-        block[at(5)] = down(less5 * 16819 + two + four);
-        block[at(3)] = down(less6 * 25172 + two + three);
-        block[at(1)] = down(less7 * 12299 + one + four);
-    }
-}
-
-/// Output bytes, and pending bits not yet making four bytes.
-struct Packed {
-    out: Vec<u8>,
-    bits: u64,
-    count: u32,
-}
-
-impl Packed {
-    /// Appends the low `count` bits of `bits` (at most 27), four bytes at a time.
-    #[inline(always)]
-    fn put(&mut self, bits: u32, count: u32) {
-        (self.bits, self.count) = (self.bits << count | bits as u64, self.count + count);
-        if self.count >= 32 {
-            self.count -= 32;
-            self.bytes(&((self.bits >> self.count) as u32).to_be_bytes());
-        }
-    }
-
-    /// Appends whole bytes. A 0xFF byte gets a stuffed zero after it, so it isn't read as a
-    /// marker.
-    fn bytes(&mut self, bytes: &[u8]) {
-        if !bytes.contains(&0xFF) {
-            return self.out.extend_from_slice(bytes);
-        }
-        for byte in bytes {
-            self.out.extend_from_slice(&[*byte, 0][..1 + (*byte == 0xFF) as usize]);
-        }
-    }
-
-    /// Appends a value as its symbol's code (its bit count, with `before` above that), then its
-    /// bits: for a negative value, those of one less.
-    #[inline(always)]
-    fn number(&mut self, codes: &[u32; 256], before: u32, number: i32) {
-        let size = 32 - number.unsigned_abs().leading_zeros();
-        let code = codes[(before | size) as usize];
-        let bits = (number - (number < 0) as i32) as u32 & ((1 << size) - 1);
-        self.put((code >> 8) << size | bits, (code & 255) + size);
-    }
-
-    /// Pads the last byte with ones and writes all that is held: the end of a scan.
-    fn flush(&mut self) {
-        self.put(0x7F, 7);
-        let whole = self.count / 8;
-        let left = (self.bits >> (self.count % 8)) as u32;
-        self.bytes(&left.to_be_bytes()[4 - whole as usize..]);
-        (self.bits, self.count) = (0, 0);
-    }
-
-    /// Flushes, and appends EOI.
-    fn end(mut self) -> Vec<u8> {
-        self.flush();
-        self.out.extend([0xFF, 0xD9]);
-        self.out
-    }
+    (add as u16, by as u16, 1u16 << (32 - shift))
 }
 
 /// The blocks of a progressive image, kept as they come for its scans: in MCU order, four luma
 /// blocks to an MCU with chroma halved (else one), and one of each chroma plane.
-#[derive(Default)]
 struct Kept {
     planes: [Vec<[i16; 64]>; 3],
 }
 
+impl Kept {
+    fn new(units: [usize; 2], half: bool) -> Self {
+        let count = units[0] * units[1];
+        let luma = count * if half { 4 } else { 1 };
+        Kept { planes: [Vec::with_capacity(luma), Vec::with_capacity(count), Vec::with_capacity(count)] }
+    }
+}
+
 impl Blocks for Kept {
-    fn block(&mut self, (waves, _): &([i32; 64], u64), plane: usize) {
-        self.planes[plane].push(waves.map(|wave| wave as i16));
+    fn block(&mut self, waves: &[i16; 64], _: u64, plane: usize) {
+        self.planes[plane].push(*waves);
     }
 }
 
@@ -1941,13 +2167,11 @@ impl Kept {
     /// count its symbols, which makes its Huffman tables (written before it), then to code it.
     /// An image of `size` pixels, `units` MCUs, chroma halved or not.
     fn scans(&self, out: Vec<u8>, size: [usize; 2], units: [usize; 2], half: bool) -> Vec<u8> {
-        let (mut packed, layout) = (Packed { out, bits: 0, count: 0 }, Layout { size, units, side: 1 + half as usize });
+        let (mut packed, layout) = (Packed::new(out), Layout { size, units, side: 1 + half as usize });
         for scan in &SCANS {
             let codes = self.tables(scan, &layout, &mut packed.out);
             scan_header(scan, &mut packed.out);
-            let mut coded = Coded { codes, packed };
-            self.scan(scan, &layout, &mut coded);
-            packed = coded.packed;
+            self.scan(scan, &layout, &mut Coded { codes, packed: &mut packed });
             packed.flush();
         }
         packed.out.extend([0xFF, 0xD9]);
@@ -2065,12 +2289,12 @@ impl Coding for Counting {
 }
 
 /// A scan's codes, per table (see `codes`), and the output.
-struct Coded {
+struct Coded<'a> {
     codes: [[u32; 256]; 2],
-    packed: Packed,
+    packed: &'a mut Packed,
 }
 
-impl Coding for Coded {
+impl Coding for Coded<'_> {
     fn symbol(&mut self, table: usize, symbol: u8) {
         let code = self.codes[table][symbol as usize];
         self.packed.put(code >> 8, code & 255);
@@ -2104,8 +2328,11 @@ impl<C: Coding> Band<'_, C> {
                 continue;
             }
             self.end_run();
-            (0..noughts / 16).for_each(|_| self.coding.symbol(self.table, 0xF0));
-            self.coding.number(self.table, (noughts % 16) << 4, if *wave < 0 { -size } else { size });
+            while noughts >= 16 {
+                self.coding.symbol(self.table, 0xF0);
+                noughts -= 16;
+            }
+            self.coding.number(self.table, noughts << 4, if *wave < 0 { -size } else { size });
             noughts = 0;
         }
         if noughts > 0 {
@@ -2122,7 +2349,7 @@ impl<C: Coding> Band<'_, C> {
     fn refine(&mut self, block: &[i16; 64], scan: &Scan) {
         let size = |wave: &i16| wave.unsigned_abs() >> scan.low;
         let last = (scan.from..=scan.to).rev().find(|at| size(&block[*at]) == 1).unwrap_or(0);
-        let (mut noughts, mut pending) = (0, Vec::new());
+        let (mut noughts, mut pending, mut pending_len) = (0u8, [0u8; 64], 0usize);
         for (at, wave) in block.iter().enumerate().take(scan.to + 1).skip(scan.from) {
             let started = size(wave);
             if started == 0 {
@@ -2133,20 +2360,23 @@ impl<C: Coding> Band<'_, C> {
             while noughts > 15 && at <= last {
                 self.end_run();
                 self.coding.symbol(self.table, 0xF0);
-                (noughts, pending) = (noughts - 16, self.send(pending));
+                pending[..pending_len].iter().for_each(|&bit| self.coding.bits(bit as u32, 1));
+                (noughts, pending_len) = (noughts - 16, 0);
             }
             if started > 1 {
-                pending.push(started as u8 & 1);
+                pending[pending_len] = started as u8 & 1;
+                pending_len += 1;
                 continue;
             }
             self.end_run();
-            self.coding.symbol(self.table, (noughts << 4 | 1) as u8);
+            self.coding.symbol(self.table, noughts << 4 | 1);
             self.coding.bits((*wave >= 0) as u32, 1);
-            (noughts, pending) = (0, self.send(pending));
+            pending[..pending_len].iter().for_each(|&bit| self.coding.bits(bit as u32, 1));
+            (noughts, pending_len) = (0, 0);
         }
-        if noughts > 0 || !pending.is_empty() {
+        if noughts > 0 || pending_len > 0 {
             self.run += 1;
-            self.corrections.extend(pending);
+            self.corrections.extend_from_slice(&pending[..pending_len]);
             // libjpeg keeps at most 1000 refinement bits waiting, less a block's worth.
             if self.run == 0x7FFF || self.corrections.len() > 937 {
                 self.end_run();
@@ -2164,14 +2394,10 @@ impl<C: Coding> Band<'_, C> {
         self.coding.symbol(self.table, (size << 4) as u8);
         self.coding.bits(self.run & ((1 << size) - 1), size);
         self.run = 0;
-        let corrections = std::mem::take(&mut self.corrections);
-        self.send(corrections);
-    }
-
-    /// Codes refinement bits, and returns the emptied list.
-    fn send(&mut self, mut bits: Vec<u8>) -> Vec<u8> {
-        bits.drain(..).for_each(|bit| self.coding.bits(bit as u32, 1));
-        bits
+        for &bit in &self.corrections {
+            self.coding.bits(bit as u32, 1);
+        }
+        self.corrections.clear();
     }
 }
 
@@ -2199,7 +2425,10 @@ fn made_codes(counts: &[u64; 257]) -> ([u8; 16], Vec<u8>) {
             while bits[shorter] == 0 {
                 shorter -= 1;
             }
-            (bits[long], bits[long - 1], bits[shorter + 1], bits[shorter]) = (bits[long] - 2, bits[long - 1] + 1, bits[shorter + 1] + 2, bits[shorter] - 1);
+            bits[long] -= 2;
+            bits[long - 1] += 1;
+            bits[shorter + 1] += 2;
+            bits[shorter] -= 1;
         }
     }
     let longest = (1..=16).rev().find(|long| bits[*long] > 0).unwrap_or(16);

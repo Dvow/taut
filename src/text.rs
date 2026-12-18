@@ -758,6 +758,70 @@ impl BuiltInFont {
     }
 }
 
+/// The 5×7 dot columns for one character of the built-in font.
+#[inline(always)]
+fn dot_glyph(c: char) -> &'static [u8; 5] {
+    match c {
+        '…' => &DOTTED,
+        '•' => &HIDDEN,
+        _ => DOTS.get((c as usize).wrapping_sub(32)).unwrap_or(&UNKNOWN),
+    }
+}
+
+/// Stamps the first `count` characters of `chunk` onto the seven base rows (`r * dot * row_w`)
+/// of `buf`, then duplicates each base row `dot - 1` times below it.
+fn rasterize_dot_chunk(buf: &mut [u8], row_w: usize, wide: usize, dot: usize, thick: usize, chunk: &str, count: usize) {
+    let row_step = dot * row_w;
+    for (i, c) in chunk.chars().take(count).enumerate().filter(|(_, c)| *c != ' ') {
+        for (col, &bits) in dot_glyph(c).iter().enumerate() {
+            let (mut bits, cx) = (bits & 0x7f, i * wide + col * dot);
+            while bits != 0 {
+                let at = bits.trailing_zeros() as usize * row_step + cx;
+                bits &= bits - 1;
+                if thick <= 2 { (buf[at], buf[at + thick - 1]) = (255, 255) } else { buf[at..at + thick].fill(255) }
+            }
+        }
+    }
+    if dot > 1 {
+        for r in 0..7 {
+            let base = r * row_step;
+            (1..dot).for_each(|k| buf.copy_within(base..base + row_w, base + k * row_w));
+        }
+    }
+}
+
+/// Draws `rest` in chunks that fit inside `buf`, calling `canvas.cover` once per chunk.
+fn draw_dot_chunks(canvas: &mut Canvas, mut rest: &str, [mut px, py]: [i32; 2], [cx1, wide]: [i32; 2], [dot, across, thick]: [usize; 3], color: Color, buf: &mut [u8]) {
+    let (height, wide_u) = (7 * dot, wide as usize);
+    let per_chunk = 1 + (buf.len() / height - across) / wide_u;
+    let mut first = true;
+    while !rest.is_empty() && px < cx1 {
+        let (mut end, mut count, mut last_ink) = (0, 0, 0);
+        for c in rest.chars().take(per_chunk) {
+            if px as i64 + count as i64 * wide as i64 >= cx1 as i64 {
+                break;
+            }
+            (end, count) = (end + c.len_utf8(), count + 1);
+            last_ink = if c != ' ' { count } else { last_ink };
+        }
+        if last_ink == 0 {
+            break;
+        }
+        let row_w = (last_ink - 1) * wide_u + across;
+        if !first {
+            if dot == 1 { buf[..7 * row_w].fill(0) } else { (0..7).for_each(|r| buf[r * dot * row_w..r * dot * row_w + row_w].fill(0)) }
+        }
+        first = false;
+        rasterize_dot_chunk(buf, row_w, wide_u, dot, thick, &rest[..end], last_ink);
+        canvas.cover(px, py, row_w, &buf[..row_w * height], color);
+        rest = &rest[end..];
+        px = px.saturating_add(count as i32 * wide);
+        while let Some(after) = rest.strip_prefix(' ') {
+            (rest, px) = (after, px.saturating_add(wide));
+        }
+    }
+}
+
 impl TextSystem for BuiltInFont {
     fn metrics(&mut self, font: Font, scale: f32) -> Metrics {
         // (Its caps are seven dots in a line of ten: half a dot off centre, which nothing can
@@ -780,29 +844,43 @@ impl TextSystem for BuiltInFont {
     }
 
     fn draw(&mut self, canvas: &mut Canvas, text: &str, x: f32, y: f32, font: Font, color: Color) {
+        if text.is_empty() || color.is_none() {
+            return;
+        }
         let scale = canvas.scale();
         let dot = Self::dot(font, scale);
         let bold = font.face == Face::Bold;
         let (wide, columns) = (if bold { 7 } else { 6 } * dot, if bold { 6 } else { 5 });
         // A glyph is seven rows of dots; each dot a square of pixels, twice as wide for bold.
-        // It is built a pixel row at a time, then composited in one go.
-        let (dot, across, thick) = (dot as usize, (columns * dot) as usize, (if bold { 2 * dot } else { dot }) as usize);
-        let mut cover = vec![0u8; across * 7 * dot];
-        let (mut px, py) = ((x * scale).round() as i32, (y * scale).round() as i32 + dot as i32);
-        for c in text.chars() {
-            let glyph = match c {
-                '…' => &DOTTED,
-                '•' => &HIDDEN,
-                _ => DOTS.get((c as usize).wrapping_sub(32)).unwrap_or(&UNKNOWN),
-            };
-            cover.fill(0);
-            for (at, line) in cover.chunks_exact_mut(across).enumerate() {
-                let on = (0..5).filter(|column| glyph[*column] >> (at / dot) & 1 == 1);
-                on.for_each(|column| line[column * dot..column * dot + thick].fill(255));
-            }
-            canvas.cover(px, py, across, &cover, color);
-            px += wide;
+        // Visible characters are rasterized into a stack chunk buffer and composited in one go.
+        let (dot_u, across, thick) = (dot as usize, (columns * dot) as usize, (if bold { 2 * dot } else { dot }) as usize);
+        let (mut px, py) = ((x * scale).round() as i32, (y * scale).round() as i32 + dot);
+        let ([cx0, cy0, cx1, cy1], height) = (canvas.clip_pixels(), 7 * dot_u);
+        if py >= cy1 || py as i64 + height as i64 <= cy0 as i64 || px >= cx1 {
+            return;
         }
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            if c != ' ' && px as i64 + across as i64 > cx0 as i64 {
+                break;
+            }
+            rest = &rest[c.len_utf8()..];
+            px = px.saturating_add(wide);
+            if px >= cx1 {
+                return;
+            }
+        }
+        if rest.is_empty() {
+            return;
+        }
+        let (mut stack, mut heap) = ([0u8; 4096], Vec::new());
+        let buf: &mut [u8] = if across * height <= stack.len() {
+            &mut stack
+        } else {
+            heap.resize(across * height, 0);
+            &mut heap
+        };
+        draw_dot_chunks(canvas, rest, [px, py], [cx1, wide], [dot_u, across, thick], color, buf);
     }
 }
 
@@ -977,5 +1055,63 @@ mod tests {
         };
         assert_eq!(broken(20.0), [("ab", 12.0), ("\u{1f1e9}\u{1f1ea}", 18.0), ("cd", 12.0)]);
         assert_eq!(broken(10.0), [("a", 6.0), ("b", 6.0), ("\u{1f1e9}\u{1f1ea}", 18.0), ("c", 6.0), ("d", 6.0)]);
+    }
+
+    #[test]
+    fn built_in_font_chunked_draw_matches_per_char_reference() {
+        let reference = |canvas: &mut Canvas, text: &str, x: f32, y: f32, font: Font, color: Color| {
+            let scale = canvas.scale();
+            let dot = BuiltInFont::dot(font, scale);
+            let bold = font.face == Face::Bold;
+            let (wide, columns) = (if bold { 7 } else { 6 } * dot, if bold { 6 } else { 5 });
+            let (dot, across, thick) = (dot as usize, (columns * dot) as usize, (if bold { 2 * dot } else { dot }) as usize);
+            let mut cover = vec![0u8; across * 7 * dot];
+            let (mut px, py) = ((x * scale).round() as i32, (y * scale).round() as i32 + dot as i32);
+            for c in text.chars() {
+                let glyph = dot_glyph(c);
+                cover.fill(0);
+                for (at, line) in cover.chunks_exact_mut(across).enumerate() {
+                    let on = (0..5).filter(|column| glyph[*column] >> (at / dot) & 1 == 1);
+                    on.for_each(|column| line[column * dot..column * dot + thick].fill(255));
+                }
+                canvas.cover(px, py, across, &cover, color);
+                px += wide;
+            }
+        };
+        let samples = [
+            "",
+            "   ",
+            "  Hi!  ",
+            "a note with a name",
+            "Immediate-mode layouts describe every visible box in a single flat pass, allowing full-window redraws!",
+            "dots… ••• unknown: üñîçødé [0123456789] ~!@#$%^&*()",
+        ];
+        let colors = [Color::WHITE, Color(0x808b_93ff), Color::NONE];
+        let clips = [None, Some(crate::geom::rect(15.0, 4.0, 90.0, 22.0)), Some(crate::geom::rect(0.0, 0.0, 8.0, 5.0))];
+        for &scale in &[1.0f32, 1.5, 2.0] {
+            for &size in &[8.0f32, 11.5, 13.0, 24.0, 96.0] {
+                for &bold in &[false, true] {
+                    let font = if bold { Font::new(size).bold() } else { Font::new(size) };
+                    for &color in &colors {
+                        for &clip in &clips {
+                            for &text in &samples {
+                                let (w, h) = (320, 120);
+                                let mut got = vec![0xff12_3456u32; w * h];
+                                let mut want = vec![0xff12_3456u32; w * h];
+                                let mut cg = Canvas::new(&mut got, w, h, (0, 0), scale);
+                                let mut cw = Canvas::new(&mut want, w, h, (0, 0), scale);
+                                if let Some(r) = clip {
+                                    cg.clip(r);
+                                    cw.clip(r);
+                                }
+                                BuiltInFont.draw(&mut cg, text, -5.0, 3.0, font, color);
+                                reference(&mut cw, text, -5.0, 3.0, font, color);
+                                assert_eq!(got, want, "mismatch for scale={scale} size={size} bold={bold} text={text:?} clip={clip:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
