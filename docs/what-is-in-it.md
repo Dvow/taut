@@ -14,7 +14,11 @@ Every feature, by area. Gaps: [what is missing](what-is-missing.md). Calls: the
   scrolling their way, or with `.frozen()` the next one out; the page scrolls both ways when
   larger than the window (wheel, bars, keys, screen readers).
 - See-through boxes (`.opacity`) kept as a layer: a new opacity blends it again without drawing
-  it.
+  it. Frosted glass (`.backdrop_blur`), per-corner radii (`.radii`), per-side borders
+  (`.border_sides`), custom outer and inset shadows (`.shadow_with`), and 2D box transforms
+  (`.scale`, `.rotate`).
+- Closure-scoped containers (`.with(|ui| …)`), scoped ids (`ui.scope`, `ui.push_id`), spring
+  physics (`ui.spring`), and an optional F12 live box inspector overlay (`ui.devtools_toggle`).
 - Programmatic scrolling, stay-at-end for chats and logs, scroll into view; `ui.available_size` to fit
   content in the same run.
 
@@ -69,7 +73,9 @@ Popovers anchored to their button.
   refuses outlined and handed to the app (`ui.refused_cells`); Ctrl+Z and Ctrl+Y undo and redo
   edits and pastes (`ui.cell_changes`), an undone paste handing back the rows it added
   (`ui.removed_rows`).
-- Lists of any length cost only visible rows, including rows of varying height.
+- Lists of any length cost only visible rows, including rows of varying height; responsive 2D
+  tile grids (`ui.tile_grid`) virtualize by row too; drag-to-reorder lists (`ui.reorder_list`)
+  animate neighbours with springs and support `Alt+Up`/`Alt+Down`.
 - Striped rows in lists, tables and tree views (`ui.striped_rows`).
 
 ## Panels, docks, pan and zoom, graphs
@@ -239,7 +245,8 @@ Popovers anchored to their button.
 - Any number of windows sharing app state; several screens; four kinds of second window (normal,
   tool, dialog, always on top); close requests that can be refused, also at logoff.
 - Frameless windows with app-drawn title strips (real title bar on Windows: snapping works);
-  full screen; transparent windows.
+  full screen; transparent windows; native OS backdrop vibrancy (`Window::backdrop`: Windows 11
+  Mica/Acrylic, macOS vibrancy).
 - Saved state: docks, tables, panels, windows, pan-zoom views, window position, recent colours,
   one line of text each;
   `taut::storage` writes atomically to the settings folder.

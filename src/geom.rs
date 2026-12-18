@@ -188,6 +188,29 @@ impl From<(f32, f32, f32, f32)> for Corners {
         Corners { top_left, top_right, bottom_right, bottom_left }
     }
 }
+impl From<[f32; 4]> for Corners {
+    fn from([top_left, top_right, bottom_right, bottom_left]: [f32; 4]) -> Self {
+        Corners { top_left, top_right, bottom_right, bottom_left }
+    }
+}
+
+impl Corners {
+    /// Four corner radii in clockwise order from the top left.
+    #[inline(always)]
+    pub const fn array(self) -> [f32; 4] {
+        [self.top_left, self.top_right, self.bottom_right, self.bottom_left]
+    }
+    /// Largest of the four radii.
+    #[inline(always)]
+    pub fn max_radius(self) -> f32 {
+        self.top_left.max(self.top_right).max(self.bottom_right).max(self.bottom_left)
+    }
+    /// Whether all four corners share the same radius.
+    #[inline(always)]
+    pub fn is_uniform(self) -> bool {
+        self.top_left == self.top_right && self.top_left == self.bottom_right && self.top_left == self.bottom_left
+    }
+}
 
 /// A 2D affine transform: rotate, scale, move and skew, each step after the ones before.
 /// `Transform::new().scale(2.0, 2.0).turn(90.0)` doubles a shape, then turns it a quarter.

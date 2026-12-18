@@ -125,6 +125,7 @@ mod core_text;
 mod date;
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
 mod decorations;
+mod devtools;
 mod dock;
 mod drag_drop;
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -285,6 +286,7 @@ mod print;
 mod print_linux;
 #[cfg(windows)]
 mod print_windows;
+mod reorder;
 #[cfg(feature = "ruby")]
 mod rich_ruby;
 mod rich_text;
@@ -319,6 +321,7 @@ pub mod testing;
 pub mod text;
 mod text_edit;
 pub mod theme;
+mod tile_grid;
 mod toolbar;
 mod touch;
 #[cfg(windows)]
@@ -452,7 +455,7 @@ pub use frameless::HitTest;
 pub use geom::{Corners, Insets, Point, Rect, Size, Transform};
 pub use id::Id;
 pub use inspect::{Field, Fields, Inspect, Inspector, InspectorRow};
-pub use layout::{Align, Flow, Length};
+pub use layout::{Align, Flow, Length, Shadow};
 pub use locale::{AmPmPlace, DateOrder, Locale};
 pub use markdown::Markdown;
 pub use node_graph::{Frame, Graph, GraphAction, GraphWords, Node, Port, Reroute, Wire};
@@ -464,7 +467,7 @@ pub use panel::Panel;
 pub use paper::Paper;
 pub use path::Path;
 pub use pen::{Cap, Join, Paint, Pen};
-pub use platform::{Clipboard, LocalClipboard, Renderer, Waker, Window, WindowPlacement, run};
+pub use platform::{Backdrop, Clipboard, LocalClipboard, Renderer, Waker, Window, WindowPlacement, run};
 pub use popups::FrameWords;
 pub use preferences::Preferences;
 pub use print::{PrintJob, PrintOutcome, print, print_laid};
@@ -483,6 +486,7 @@ pub use table_paste::RefusedCell;
 pub use text::{Face, Font, Paragraph, TextSystem};
 pub use text_edit::{TextCommand, TextEditState};
 pub use theme::{ContrastColors, Theme};
+pub use tile_grid::TileGridInfo;
 pub use touch::{Stylus, Touch, TouchPhase, Zoom};
 pub use tree_view::{TreeItem, TreeView};
 pub use ui::{Icon, Picture, Response, Spring, Ui};

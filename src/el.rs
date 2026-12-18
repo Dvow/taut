@@ -10,10 +10,12 @@
 use crate::accessibility::Role;
 use crate::color::Color;
 use crate::event::Cursor;
-use crate::geom::{Insets, Rect};
+use crate::geom::{Corners, Insets, Rect};
 pub(crate) use crate::id::ID_INIT;
 use crate::id::{Id, fold, hash, mix, stir};
-use crate::layout::{Align, Content, FROZEN, FROZEN_BOTTOM, FROZEN_TOP, Flow, Frame, Length, Part, Placement, STICKY_X, STICKY_Y, Spec};
+use crate::layout::{
+    Align, BoxTransform, Content, EXTRA_BORDERS, EXTRA_RADII, EXTRA_SHADOW, EXTRA_TRANSFORM, FROZEN, FROZEN_BOTTOM, FROZEN_TOP, Flow, Frame, Length, Part, Placement, STICKY_X, STICKY_Y, Shadow, Spec,
+};
 use crate::path::Path;
 use crate::pen::{self, Inked, Paint, Pen};
 use crate::scene::{Camera, MeshInstance};
@@ -486,6 +488,9 @@ impl Ui {
         // What layout reads of this box joins the run's hash compared with the last run's; and
         // with it, whether what follows goes inside.
         self.push_spec(sum, OPEN, || *spec);
+        if spec.extra != 0 {
+            self.commit_extra(at, spec.extra);
+        }
         if focus {
             self.push_reachable(layer, id, at);
         }
@@ -495,6 +500,26 @@ impl Ui {
             (self.join_next, self.cells_next) = (false, false);
         }
         id
+    }
+
+    /// Commits pending cold per-box styles (`EXTRA_*`) into `Tree` for box `at`.
+    #[cold]
+    #[inline(never)]
+    fn commit_extra(&mut self, at: u32, extra: u8) {
+        if extra & EXTRA_RADII != 0 {
+            self.tree.radii.push((at, self.pending_radii));
+        }
+        if extra & EXTRA_BORDERS != 0 {
+            self.tree.border_sides.push((at, self.pending_border_sides.0, self.pending_border_sides.1));
+        }
+        if extra & EXTRA_SHADOW != 0 {
+            self.tree.shadows.push((at, self.pending_shadow));
+        }
+        if extra & EXTRA_TRANSFORM != 0 {
+            let tf = self.pending_transform;
+            self.tree.transforms.push((at, tf));
+            self.layout_key = fold(self.layout_key, hash((at, tf.scale.map(f32::to_bits), tf.rotate.to_bits())));
+        }
     }
 
     /// Pushes box `at` onto the open stack, consuming any pending `join_next`/`cells_next` flags.
@@ -608,11 +633,12 @@ impl El<'_> {
         self.spec.content = content;
         self
     }
-    /// Whether this box needs neither id lookup, input, focus, scroll, offset, edit nor wrap.
+    /// Whether this box needs neither id lookup, input, focus, scroll, offset, edit, wrap nor extra style.
     #[inline(always)]
     fn is_plain(&self) -> bool {
         let f = &self.spec.frame;
         self.key.is_none()
+            && self.spec.extra == 0
             && !(f.senses | f.focus | f.scroll[0] | f.scroll[1])
             && self.spec.offset == [0.0; 2]
             && self.spec.select.is_none()
@@ -636,6 +662,23 @@ impl El<'_> {
             open.opened = std::panic::Location::caller();
         }
         ui.response(id, senses)
+    }
+    /// Adds the box, runs `body` to describe its children, and closes it. Returns the box's
+    /// [`Response`]. Prevents unclosed boxes across early returns or branches.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn with(mut self, body: impl FnOnce(&mut Ui)) -> Response {
+        let plain = self.is_plain();
+        let (ui, senses) = (self.ui, self.spec.frame.senses);
+        let id = if plain { ui.add_plain::<true>(self.spec, self.sum) } else { ui.add_open(&mut self.spec, self.sum, self.key) };
+        #[cfg(debug_assertions)]
+        if let Some(open) = ui.open.last_mut() {
+            open.opened = std::panic::Location::caller();
+        }
+        let response = ui.response(id, senses);
+        body(ui);
+        ui.close();
+        response
     }
     /// Adds the box, empty.
     #[inline]
@@ -809,10 +852,36 @@ impl El<'_> {
         (self.spec.border, self.spec.border_width) = (color, width);
         self
     }
+    /// Individual border widths per side (`Insets { left, top, right, bottom }`, or `(l, t, r, b)`).
+    /// Uniform widths take the fast path.
+    pub fn border_sides(mut self, color: Color, sides: impl Into<Insets>) -> Self {
+        let sides = sides.into();
+        if sides.left == sides.top && sides.left == sides.right && sides.left == sides.bottom {
+            return self.border(color, sides.left);
+        }
+        self.ui.shows.border_sides = Some(|canvas, r, corners, sides, color| canvas.border_sides(r, corners, sides, color));
+        self.ui.pending_border_sides = (color, sides);
+        self.spec.extra |= EXTRA_BORDERS;
+        self
+    }
     /// Corner radius, in units.
     #[inline]
     pub fn radius(mut self, radius: f32) -> Self {
         self.spec.radius = radius;
+        self
+    }
+    /// Individual corner radii clockwise from top-left (`Corners`, `(tl, tr, br, bl)`, or `[tl, tr, br, bl]`).
+    /// Uniform radii take the fast path.
+    pub fn radii(mut self, corners: impl Into<Corners>) -> Self {
+        let corners = corners.into();
+        if corners.is_uniform() {
+            return self.radius(corners.top_left);
+        }
+        self.ui.shows.rounded_corners = Some(|canvas, r, corners, color| canvas.rounded_corners(r, corners, color));
+        self.ui.shows.border_sides = Some(|canvas, r, corners, sides, color| canvas.border_sides(r, corners, sides, color));
+        self.ui.pending_radii = corners;
+        self.spec.radius = corners.max_radius();
+        self.spec.extra |= EXTRA_RADII;
         self
     }
     /// A soft shadow of this reach: for what floats over the rest.
@@ -820,6 +889,54 @@ impl El<'_> {
     pub fn shadow(self, reach: f32) -> Self {
         self.ui.shows.shadow = Some(|canvas, r, radius, reach, color| canvas.shadow(r, radius, reach, color));
         self.frame(Part::Shadow, |frame| frame.shadow = reach)
+    }
+    /// A custom outer or inset shadow: colour, offset, blur reach, spread, and `inset`.
+    pub fn shadow_with(mut self, shadow: Shadow) -> Self {
+        self.ui.shows.custom_shadow = Some(|canvas, r, corners, shadow| canvas.shadow_custom(r, corners, shadow));
+        self.ui.pending_shadow = shadow;
+        self.spec.extra |= EXTRA_SHADOW;
+        let reach = shadow.outer_reach();
+        self.frame(Part::Shadow, |frame| frame.shadow = reach)
+    }
+    /// Scales this box and its children uniformly around its centre (1.0 is identity).
+    #[inline]
+    pub fn scale(self, factor: f32) -> Self {
+        self.scale_xy(factor, factor)
+    }
+    /// Scales this box and its children by `(x, y)` around its centre.
+    pub fn scale_xy(self, x: f32, y: f32) -> Self {
+        let (x, y) = (if x.is_finite() { x } else { 1.0 }, if y.is_finite() { y } else { 1.0 });
+        if self.spec.extra & EXTRA_TRANSFORM == 0 {
+            if x == 1.0 && y == 1.0 {
+                return self;
+            }
+            self.ui.pending_transform = BoxTransform::default();
+        }
+        self.ui.pending_transform.scale = [x, y];
+        self.mark_transformed()
+    }
+    /// Rotates this box and its children `degrees` clockwise around its centre.
+    pub fn rotate(self, degrees: f32) -> Self {
+        let degrees = if degrees.is_finite() { degrees } else { 0.0 };
+        if self.spec.extra & EXTRA_TRANSFORM == 0 {
+            if degrees == 0.0 {
+                return self;
+            }
+            self.ui.pending_transform = BoxTransform::default();
+        }
+        self.ui.pending_transform.rotate = degrees;
+        self.mark_transformed()
+    }
+    /// Enables the cold transform draw/visibility hooks when the pending transform is non-identity.
+    fn mark_transformed(mut self) -> Self {
+        if self.ui.pending_transform.is_identity() {
+            self.spec.extra &= !EXTRA_TRANSFORM;
+            return self;
+        }
+        self.ui.shows.transform = Some(crate::paint::draw_transform);
+        self.ui.visible_boxes.transforms = Some(crate::visible_boxes::VisibleBoxes::transform);
+        self.spec.extra |= EXTRA_TRANSFORM;
+        self
     }
     /// Blurs what lies behind this box within its shape (including rounded corners) before
     /// drawing its fill, border and content: frosted glass (`radius` in units, 0 for none).

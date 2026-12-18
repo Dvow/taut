@@ -765,6 +765,7 @@ struct Opening<'a> {
     open_at: OpenAt,
     frameless: bool,
     transparent: bool,
+    backdrop: crate::platform::Backdrop,
     kind: WindowKind,
 }
 
@@ -787,13 +788,18 @@ impl Shown {
             send::<()>(window, c"setReleasedWhenClosed:", (0 as Bool,));
             send::<()>(window, c"setTitle:", (ns_string(opening.title),));
             send::<()>(window, c"setContentMinSize:", (NSSize { width: f64::from(opening.min_size.w), height: f64::from(opening.min_size.h) },));
-            send::<()>(window, c"setContentView:", (view,));
+            let has_backdrop = !opening.transparent && opening.backdrop != crate::platform::Backdrop::None;
+            if has_backdrop {
+                attach_vibrancy(window, view, frame, opening.backdrop);
+            } else {
+                send::<()>(window, c"setContentView:", (view,));
+            }
             send::<()>(window, c"setDelegate:", (view,));
             send::<()>(window, c"setAcceptsMouseMovedEvents:", (1 as Bool,));
             send::<Bool>(window, c"makeFirstResponder:", (view,));
             send::<()>(view, c"release", ());
-            prepare_view(view, opening.transparent);
-            Shown::dressed(window, opening.frameless, opening.transparent, opening.kind);
+            prepare_view(view, opening.transparent || has_backdrop);
+            Shown::dressed(window, opening.frameless, opening.transparent, has_backdrop, opening.kind);
             Shown::placed(window, opening.open_at);
             let scale = send::<f64>(window, c"backingScaleFactor", ()) as f32;
             let size = Shown::content_size(view);
@@ -822,8 +828,8 @@ impl Shown {
     }
 
     /// How a window looks: frameless (its content under a hidden title bar, which still moves
-    /// it), see-through, and how it stacks.
-    fn dressed(window: Obj, frameless: bool, transparent: bool, kind: WindowKind) {
+    /// it), see-through, native vibrancy backdrop, and how it stacks.
+    fn dressed(window: Obj, frameless: bool, transparent: bool, has_backdrop: bool, kind: WindowKind) {
         // SAFETY: plain setup of a window of the library's.
         unsafe {
             if frameless && !transparent {
@@ -831,9 +837,11 @@ impl Shown {
                 send::<()>(window, c"setTitleVisibility:", (1isize,));
                 (0..3usize).for_each(|button| send::<()>(send::<Obj>(window, c"standardWindowButton:", (button,)), c"setHidden:", (1 as Bool,)));
             }
-            if transparent {
+            if transparent || has_backdrop {
                 send::<()>(window, c"setOpaque:", (0 as Bool,));
                 send::<()>(window, c"setBackgroundColor:", (send::<Obj>(class(c"NSColor"), c"clearColor", ()),));
+            }
+            if transparent {
                 send::<()>(window, c"setHasShadow:", (0 as Bool,));
             }
             let above = matches!(kind, WindowKind::Tool | WindowKind::Dialog | WindowKind::OnTop);
@@ -942,6 +950,27 @@ unsafe fn class_alloc(class: Obj) -> Obj {
     unsafe { send(class, c"alloc", ()) }
 }
 
+/// Places an `NSVisualEffectView` behind `view` as `window`'s content view for macOS vibrancy.
+#[cold]
+unsafe fn attach_vibrancy(window: Obj, view: Obj, frame: NSRect, backdrop: crate::platform::Backdrop) {
+    let material: isize = match backdrop {
+        crate::platform::Backdrop::System => 12,
+        crate::platform::Backdrop::Mica => 21,
+        crate::platform::Backdrop::MicaAlt => 10,
+        crate::platform::Backdrop::Acrylic => 13,
+        crate::platform::Backdrop::None => return,
+    };
+    let effect: Obj = send(class_alloc(class(c"NSVisualEffectView")), c"initWithFrame:", (frame,));
+    send::<()>(effect, c"setMaterial:", (material,));
+    send::<()>(effect, c"setBlendingMode:", (0isize,));
+    send::<()>(effect, c"setState:", (1isize,));
+    send::<()>(effect, c"setAutoresizingMask:", (18usize,));
+    send::<()>(view, c"setAutoresizingMask:", (18usize,));
+    send::<()>(effect, c"addSubview:", (view,));
+    send::<()>(window, c"setContentView:", (effect,));
+    send::<()>(effect, c"release", ());
+}
+
 /// A view's layer, which shows its pixels: at its top left, unscaled, never drawn by AppKit; a
 /// pointer tracking area over all of it.
 fn prepare_view(view: Obj, transparent: bool) {
@@ -988,12 +1017,13 @@ impl<App: FnMut(&mut Ui)> Host<App> {
             open_at: window.position.map(|(x, y)| OpenAt::At(x, y)).or(window.screen.map(OpenAt::Middle)).unwrap_or_default(),
             frameless: window.frameless,
             transparent: window.transparent,
+            backdrop: window.backdrop,
             kind: WindowKind::Plain,
         };
         let first = Shown::open(opening);
         set_icon(application, window.icons);
         let mut ui = Ui::new(Box::new(text), Box::new(SystemClipboard));
-        if window.transparent {
+        if window.transparent || window.backdrop != crate::platform::Backdrop::None {
             ui.theme.bg = Color::NONE;
         }
         ui.set_preferences(preferences());
@@ -1183,7 +1213,17 @@ impl<App: FnMut(&mut Ui)> Host<App> {
                 (None, None, WindowKind::Dialog) => OpenAt::Over(over()),
                 _ => OpenAt::Any,
             };
-            let opening = Opening { known: Some(known), title: &title, size, min_size: opens.min_size, open_at, frameless: opens.frameless, transparent: false, kind: opens.kind };
+            let opening = Opening {
+                known: Some(known),
+                title: &title,
+                size,
+                min_size: opens.min_size,
+                open_at,
+                frameless: opens.frameless,
+                transparent: false,
+                backdrop: crate::platform::Backdrop::None,
+                kind: opens.kind,
+            };
             let shown = Shown::open(opening);
             if self.ui.listening {
                 self.ui.in_window(known, |ui| ui.set_screen_reader(true));

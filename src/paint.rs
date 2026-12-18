@@ -1,9 +1,9 @@
 //! Drawing the boxes, once laid out.
 use crate::canvas::{Canvas, coverage};
 use crate::color::Color;
-use crate::geom::{Point, Rect, pt, rect};
+use crate::geom::{Corners, Insets, Point, Rect, pt, rect};
 use crate::id::{Id, fold};
-use crate::layout::{Align, BAR, Content, FROZEN, Flow, PAGE, Tree, fade_key};
+use crate::layout::{Align, BAR, Content, EXTRA_BORDERS, EXTRA_RADII, EXTRA_SHADOW, FROZEN, Flow, PAGE, Shadow, Tree, fade_key};
 use crate::path::Path;
 use crate::scene::Scenes;
 use crate::slots::Slots;
@@ -175,6 +175,14 @@ pub(crate) struct Shows {
     pub shape: Option<fn(&crate::pen::Inked, &mut Canvas, Point)>,
     /// Draws a box's shadow, as [`Canvas::shadow`] does.
     pub shadow: Option<ShowsShadow>,
+    /// Draws a custom outer or inset shadow (`El::shadow_with`).
+    pub custom_shadow: Option<ShowsCustomShadow>,
+    /// Draws a filled box with individual corner radii (`El::radii`).
+    pub rounded_corners: Option<ShowsCorners>,
+    /// Draws per-side borders (`El::border_sides`).
+    pub border_sides: Option<ShowsBorderSides>,
+    /// Draws a 2D-transformed box (`El::scale` / `El::rotate`).
+    pub transform: Option<ShowsTransform>,
     /// Blurs the backdrop behind a frosted-glass box (`El::backdrop_blur`).
     pub backdrop_blur: Option<ShowsBlur>,
     /// Fills a box with a gradient, as [`Canvas::gradient`] does.
@@ -195,6 +203,14 @@ type ShowsAnimation = for<'r> fn(&'r mut crate::animation::LoadedAnimation, usiz
 type ShowsGradient = fn(&mut Canvas, Rect, f32, &[(f32, Color)], Option<f32>);
 /// Draws a box's shadow: its place, corner radius, reach and colour.
 type ShowsShadow = fn(&mut Canvas, Rect, f32, f32, Color);
+/// Draws a custom outer or inset shadow.
+type ShowsCustomShadow = fn(&mut Canvas, Rect, Corners, Shadow);
+/// Draws a filled box with per-corner radii.
+type ShowsCorners = fn(&mut Canvas, Rect, Corners, Color);
+/// Draws per-side borders with per-corner radii.
+type ShowsBorderSides = fn(&mut Canvas, Rect, Corners, Insets, Color);
+/// Draws a 2D-transformed box subtree into an offscreen buffer and blits it.
+type ShowsTransform = fn(&mut Painter<'_>, &[VisibleBox], usize, &mut Canvas<'_>) -> usize;
 /// Captures and blurs a box's backdrop before its fill, border and content are drawn.
 type ShowsBlur = fn(&mut Painter<'_>, &[VisibleBox], usize, &mut Canvas<'_>);
 /// Lays a picture into a box: its pixels, row length, the box, its corner radius.
@@ -232,6 +248,113 @@ struct BlurCache {
     tmp: Vec<u32>,
 }
 
+/// One cached transformed offscreen subtree for a scaled/rotated box spanning horizontal strips.
+struct TransformEntry {
+    at: usize,
+    src_area: [i32; 4],
+    pixels: Vec<u32>,
+}
+
+/// Per-frame thread-local cache for [`draw_transform`].
+#[derive(Default)]
+struct TransformCache {
+    frame_gen: u64,
+    used: usize,
+    entries: Vec<TransformEntry>,
+}
+
+/// Finds the matching `Fade::TransformEnds` index for `Fade::TransformStarts` at `at`.
+fn transform_ends_of(seen: &[VisibleBox], at: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, step) in seen.iter().enumerate().skip(at + 1) {
+        if step.leaving && step.fade == Fade::TransformStarts {
+            depth += 1;
+        } else if step.leaving && step.fade == Fade::TransformEnds {
+            if depth == 0 {
+                return Some(i);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// Computes the untransformed bounding rect of `seen[start..end]` so the offscreen buffer covers
+/// the box and all its descendants cleanly before scaling/rotating.
+fn untransformed_bounds(tree: &Tree, seen: &[VisibleBox], start: usize, end: usize) -> Rect {
+    let mut bounds = Rect::EMPTY;
+    for step in &seen[start..end] {
+        if step.leaving {
+            continue;
+        }
+        let spec = &tree.specs[step.at as usize];
+        let pad = (spec.frame.shadow * 1.25).max(if spec.frame.edited { 4.0 } else { 2.0 });
+        bounds = bounds.union(step.rect.grow(pad));
+    }
+    bounds
+}
+
+/// Renders a scaled or rotated box (`El::scale` / `El::rotate`) into a per-frame cached offscreen
+/// buffer and blits it with bilinear filtering onto `canvas`.
+#[cold]
+#[inline(never)]
+pub(crate) fn draw_transform(painter: &mut Painter<'_>, seen: &[VisibleBox], at: usize, canvas: &mut Canvas<'_>) -> usize {
+    let step = &seen[at];
+    if step.fade != Fade::TransformStarts {
+        return at + 1;
+    }
+    let Some(end) = transform_ends_of(seen, at) else { return at + 1 };
+    if canvas.gpu_fallback() {
+        return end + 1;
+    }
+    let Some(tf) = painter.tree.transform_of(step.at) else { return at + 1 };
+    let (scale, dst_area) = (canvas.scale(), canvas.pixels_of(step.area));
+    let vis = canvas.within_clip(dst_area);
+    if vis[0] >= vis[2] || vis[1] >= vis[3] {
+        return end + 1;
+    }
+    let src_rect = untransformed_bounds(painter.tree, seen, at + 1, end);
+    let src_area = canvas.pixels_of(src_rect);
+    let (w, h) = ((src_area[2] - src_area[0]).max(0) as usize, (src_area[3] - src_area[1]).max(0) as usize);
+    if w == 0 || h == 0 || w * h > LAYER_MOST {
+        return end + 1;
+    }
+    let center_px = [(step.rect.x + step.rect.w * 0.5) * scale, (step.rect.y + step.rect.h * 0.5) * scale];
+    let frame_gen = painter.blur_gen;
+    thread_local! {
+        static TF_CACHE: std::cell::RefCell<TransformCache> = std::cell::RefCell::new(TransformCache::default());
+    }
+    TF_CACHE.with(|cell| {
+        let cache = &mut *cell.borrow_mut();
+        if cache.frame_gen != frame_gen {
+            (cache.frame_gen, cache.used) = (frame_gen, 0);
+        }
+        if let Some(hit) = cache.entries[..cache.used].iter().find(|e| e.at == at && e.src_area == src_area) {
+            canvas.blit_transformed(&hit.pixels, src_area, dst_area, center_px, tf.scale, tf.rotate);
+            return;
+        }
+        let slot = if cache.used < 16 {
+            if cache.used == cache.entries.len() {
+                cache.entries.push(TransformEntry { at: 0, src_area: [0; 4], pixels: Vec::new() });
+            }
+            let idx = cache.used;
+            cache.used += 1;
+            idx
+        } else {
+            0
+        };
+        let buf = &mut cache.entries[slot].pixels;
+        buf.clear();
+        buf.resize(w * h, 0);
+        let mut sub = Canvas::new(buf, w, h, (src_area[0], src_area[1]), scale);
+        painter.draw_subtree(&seen[at + 1..end], &mut sub);
+        canvas.blit_transformed(buf, src_area, dst_area, center_px, tf.scale, tf.rotate);
+        let entry = &mut cache.entries[slot];
+        (entry.at, entry.src_area) = (at, src_area);
+    });
+    end + 1
+}
+
 /// Captures what lies behind box `seen[at]` (`El::backdrop_blur`), draws any drop shadow,
 /// blurs the captured backdrop once per frame (reused across all paint strips), and blits it
 /// through the box's rounded corners.
@@ -250,12 +373,10 @@ pub(crate) fn backdrop_blur(painter: &mut Painter<'_>, seen: &[VisibleBox], at: 
     let area = [raw[0].max(0), raw[1].max(0), raw[2].min(win_w), raw[3].min(win_h)];
     let (w, h, vis) = ((area[2] - area[0]).max(0) as usize, (area[3] - area[1]).max(0) as usize, canvas.within_clip(area));
     if w == 0 || h == 0 || w * h > LAYER_MOST || vis[0] >= vis[2] || vis[1] >= vis[3] {
-        if spec.frame.shadow > 0.0 {
-            painter.shadow(r, spec.radius, spec.frame.shadow, canvas);
-        }
+        painter.draw_outer_shadow(seen[at].at, r, canvas);
         return;
     }
-    let (blur_units, shadow, radius, frame_gen) = (spec.blur, spec.frame.shadow, spec.radius, painter.blur_gen);
+    let (blur_units, radius, frame_gen) = (spec.blur, spec.radius, painter.blur_gen);
     let r_px = ((blur_units as f32 * scale).round() as usize).clamp(1, 64);
     CACHE.with(|cell| {
         let cache = &mut *cell.borrow_mut();
@@ -263,9 +384,7 @@ pub(crate) fn backdrop_blur(painter: &mut Painter<'_>, seen: &[VisibleBox], at: 
             (cache.frame_gen, cache.used) = (frame_gen, 0);
         }
         if let Some(hit) = cache.entries[..cache.used].iter().find(|e| e.at == at && e.area == area && e.r_px == r_px) {
-            if shadow > 0.0 {
-                painter.shadow(r, radius, shadow, canvas);
-            }
+            painter.draw_outer_shadow(seen[at].at, r, canvas);
             canvas.blit_blurred(&hit.pixels, area, r, radius);
             return;
         }
@@ -288,9 +407,7 @@ pub(crate) fn backdrop_blur(painter: &mut Painter<'_>, seen: &[VisibleBox], at: 
             let mut sub = Canvas::new(buf, w, h, (area[0], area[1]), scale);
             painter.draw_backdrop(&seen[..at], &mut sub);
         }
-        if shadow > 0.0 {
-            painter.shadow(r, radius, shadow, canvas);
-        }
+        painter.draw_outer_shadow(seen[at].at, r, canvas);
         crate::canvas::blur_pixels(buf, &mut cache.tmp, w, h, r_px);
         canvas.blit_blurred(buf, area, r, radius);
         let entry = &mut cache.entries[slot];
@@ -490,9 +607,30 @@ impl Painter<'_> {
             at = match (step.leaving, step.fade) {
                 (false, _) => (self.enter(seen, at, &mut vis, wavy, canvas), at + 1).1,
                 (true, Fade::No) => (self.leave(step, &mut vis, canvas), at + 1).1,
-                (true, _) => self.shows.fade.map_or(at + 1, |fades| (fades.draw)(self, seen, at, canvas)),
+                (true, Fade::Starts | Fade::Ends) => self.shows.fade.map_or(at + 1, |fades| (fades.draw)(self, seen, at, canvas)),
+                (true, Fade::TransformStarts | Fade::TransformEnds) => self.shows.transform.map_or(at + 1, |draw| draw(self, seen, at, canvas)),
             };
         }
+    }
+
+    /// Non-recursive subtree draw used for transformed offscreen buffers.
+    #[cold]
+    #[inline(never)]
+    fn draw_subtree(&mut self, seen: &[VisibleBox], canvas: &mut Canvas) {
+        let mut saved_clips = Vec::new();
+        std::mem::swap(self.clips, &mut saved_clips);
+        let saved_tf = self.shows.transform.take();
+        let (mut vis, wavy, mut i) = (visible_bounds(canvas), self.spelling.hooks().map(|hooks| hooks.wavy), 0);
+        while let Some(step) = seen.get(i) {
+            i = match (step.leaving, step.fade) {
+                (false, _) => (self.enter(seen, i, &mut vis, wavy, canvas), i + 1).1,
+                (true, Fade::No) => (self.leave(step, &mut vis, canvas), i + 1).1,
+                (true, Fade::Starts | Fade::Ends) => self.shows.fade.map_or(i + 1, |fades| (fades.draw)(self, seen, i, canvas)),
+                (true, Fade::TransformStarts | Fade::TransformEnds) => i + 1,
+            };
+        }
+        self.shows.transform = saved_tf;
+        std::mem::swap(self.clips, &mut saved_clips);
     }
 
     /// The box itself, under its content.
@@ -506,15 +644,23 @@ impl Painter<'_> {
         if intersects(step.area, *vis) {
             if spec.blur > 0 {
                 self.apply_backdrop_blur(seen, at, canvas);
+            } else if spec.extra & EXTRA_SHADOW != 0 {
+                self.draw_custom_shadow(step.at, r, false, canvas);
             } else if spec.frame.shadow > 0.0 {
                 self.shadow(r, spec.radius, spec.frame.shadow, canvas);
             }
             match spec.content {
                 Content::Gradient { stops, turn } => self.gradient(r, spec.radius, stops, turn, canvas),
+                _ if !spec.fill.is_none() && spec.extra & EXTRA_RADII != 0 => self.fill_corners(step.at, r, spec.fill, canvas),
                 _ if !spec.fill.is_none() => canvas.rounded(r, spec.radius, spec.fill),
                 _ => {}
             }
-            if spec.border_width > 0.0 && !spec.border.is_none() {
+            if spec.extra & EXTRA_SHADOW != 0 {
+                self.draw_custom_shadow(step.at, r, true, canvas);
+            }
+            if spec.extra & (EXTRA_BORDERS | EXTRA_RADII) != 0 {
+                self.draw_extra_border(step.at, r, canvas);
+            } else if spec.border_width > 0.0 && !spec.border.is_none() {
                 canvas.border(r, spec.radius, spec.border_width, spec.border);
             }
             if !matches!(spec.content, Content::None | Content::Gradient { .. }) {
@@ -536,6 +682,49 @@ impl Painter<'_> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn fill_corners(&self, at: u32, r: Rect, color: Color, canvas: &mut Canvas) {
+        if let Some(draw) = self.shows.rounded_corners {
+            draw(canvas, r, self.tree.corners_of(at), color);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn draw_extra_border(&self, at: u32, r: Rect, canvas: &mut Canvas) {
+        let Some(draw) = self.shows.border_sides else { return };
+        let corners = self.tree.corners_of(at);
+        if let Some((color, sides)) = self.tree.border_sides_of(at) {
+            draw(canvas, r, corners, sides, color);
+        } else {
+            let spec = &self.tree.specs[at as usize];
+            if spec.border_width > 0.0 && !spec.border.is_none() {
+                draw(canvas, r, corners, Insets::all(spec.border_width), spec.border);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn draw_outer_shadow(&self, at: u32, r: Rect, canvas: &mut Canvas) {
+        let spec = &self.tree.specs[at as usize];
+        if spec.extra & EXTRA_SHADOW != 0 {
+            self.draw_custom_shadow(at, r, false, canvas);
+        } else if spec.frame.shadow > 0.0 {
+            self.shadow(r, spec.radius, spec.frame.shadow, canvas);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn draw_custom_shadow(&self, at: u32, r: Rect, inset: bool, canvas: &mut Canvas) {
+        let (Some(draw), Some(shadow)) = (self.shows.custom_shadow, self.tree.shadow_of(at)) else { return };
+        if shadow.inset == inset {
+            draw(canvas, r, self.tree.corners_of(at), shadow);
+        }
+    }
+
     /// Non-recursive backdrop pass over `seen[..end]` used when a backdrop-blur box crosses a
     /// strip boundary or partial clip.
     #[cold]
@@ -550,8 +739,9 @@ impl Painter<'_> {
             i = match (step.leaving, step.fade, skip_open_fade) {
                 (false, _, _) => (self.enter(seen, i, &mut vis, wavy, canvas), i + 1).1,
                 (true, Fade::No, _) => (self.leave(step, &mut vis, canvas), i + 1).1,
-                (true, _, true) => i + 1,
-                (true, _, false) => self.shows.fade.map_or(i + 1, |fades| (fades.draw)(self, seen, i, canvas)),
+                (true, Fade::Starts | Fade::Ends, true) => i + 1,
+                (true, Fade::Starts | Fade::Ends, false) => self.shows.fade.map_or(i + 1, |fades| (fades.draw)(self, seen, i, canvas)),
+                (true, Fade::TransformStarts | Fade::TransformEnds, _) => self.shows.transform.map_or(i + 1, |draw| draw(self, seen, i, canvas)),
             };
         }
         self.shows.backdrop_blur = saved_blur;
@@ -1263,6 +1453,45 @@ mod tests {
         screen.redraw(&mut ui, changed);
         assert_eq!(screen.pixels, Surface::draw(&mut ui, 64).pixels, "partial redraw behind backdrop_blur must match full redraw");
     }
+
+    #[test]
+    fn closure_containers_radii_border_sides_shadows_and_transforms_match_partial_redraw() {
+        use crate::{Shadow, testing::Trial};
+        struct App {
+            angle: f32,
+            scale: f32,
+            accent: Color,
+            inset: bool,
+        }
+        let mut trial = Trial::new(App { angle: 12.0, scale: 1.05, accent: Color::rgb(0x38bdf8), inset: false }, |app, ui| {
+            ui.column().grow().pad(24.0).gap(16.0).with(|ui| {
+                // Per-corner radii + per-side borders + custom outer/inset shadow.
+                let sh =
+                    if app.inset { Shadow::inset(10.0, app.accent.with_alpha(0.65)) } else { Shadow { color: app.accent.with_alpha(0.55), offset: [4.0, 6.0], blur: 12.0, spread: 2.0, inset: false } };
+                let panel = ui.theme.panel;
+                ui.row().size(180.0, 56.0).pad(12.0).radii((18.0, 4.0, 18.0, 4.0)).fill(panel).border_sides(app.accent, (4.0, 1.0, 1.0, 2.0)).shadow_with(sh).with(|ui| {
+                    ui.label("Styled card");
+                });
+
+                // Scaled + rotated box crossing a 64-px strip boundary with a dynamic child.
+                ui.row().size(120.0, 50.0).pad(10.0).radius(10.0).fill(app.accent).scale(app.scale).rotate(app.angle).with(|ui| {
+                    ui.label("Tilted");
+                });
+            });
+        });
+        trial.resize(320.0, 240.0, 1.0);
+        // Strip vs full equality for transformed + custom-styled boxes.
+        assert_eq!(Surface::draw(&mut trial.ui, 64).pixels, Surface::draw(&mut trial.ui, 240).pixels);
+
+        // Mutate shadow mode, color, angle, and scale — Trial checks partial == full every run!
+        trial.app.inset = true;
+        trial.app.accent = Color::rgb(0xf43f5e);
+        trial.run();
+        trial.app.angle = -18.0;
+        trial.app.scale = 0.92;
+        trial.run();
+        assert_eq!(Surface::draw(&mut trial.ui, 64).pixels, Surface::draw(&mut trial.ui, 240).pixels);
+    }
 }
 
 #[cfg(all(test, feature = "gpu-draw"))]
@@ -1326,5 +1555,32 @@ mod gpu_tests {
         list.begin([160, 100]);
         ui.paint(&mut Canvas::recording(&mut list, 160, 100, (0, 0), 1.0));
         assert!(list.failed, "backdrop_blur must request CPU fallback when recording for GPU");
+    }
+
+    #[test]
+    fn extra_styles_and_transforms_record_or_fallback_cleanly_on_gpu() {
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 200.0, h: 120.0 }, 1.0);
+        ui.run(&mut |ui| {
+            ui.el()
+                .size(120.0, 50.0)
+                .radii((14.0, 2.0, 14.0, 2.0))
+                .fill(Color::rgb(0x203050))
+                .border_sides(Color::rgb(0x38bdf8), (3.0, 1.0, 1.0, 1.0))
+                .shadow_with(crate::Shadow::glow(8.0, Color::rgb(0x38bdf8).with_alpha(0.5)))
+                .show();
+        });
+        let mut list = DrawList::default();
+        list.begin([200, 120]);
+        ui.paint(&mut Canvas::recording(&mut list, 200, 120, (0, 0), 1.0));
+        assert!(!list.failed && list.quads.iter().any(|q| q.rows[5][0] == PATCH));
+
+        // Transformed boxes request CPU fallback cleanly under gpu-draw.
+        ui.run(&mut |ui| {
+            ui.el().size(80.0, 40.0).fill(Color::WHITE).rotate(15.0).show();
+        });
+        list.begin([200, 120]);
+        ui.paint(&mut Canvas::recording(&mut list, 200, 120, (0, 0), 1.0));
+        assert!(list.failed);
     }
 }

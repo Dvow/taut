@@ -401,6 +401,7 @@ pub(crate) mod sys {
     #[link(name = "dwmapi")]
     unsafe extern "system" {
         pub fn DwmSetWindowAttribute(hwnd: HANDLE, attribute: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+        pub fn DwmExtendFrameIntoClientArea(hwnd: HANDLE, margins: *const [i32; 4]) -> i32;
     }
     #[link(name = "imm32")]
     unsafe extern "system" {
@@ -3437,6 +3438,7 @@ pub(crate) fn open(window: Window, app: Box<dyn FnMut(&mut Ui)>) -> HANDLE {
         let looks = (!window.frameless && !window.transparent).then(|| styles(WindowKind::Plain, false, false));
         let Some(mut first) = Open::make(window.title, size, opening, window.transparent, place_on(&found, asked, size, looks), 0, 0) else { return 0 };
         let hwnd = first.hwnd;
+        let backdrop = !window.transparent && apply_backdrop(hwnd, window.backdrop);
         if window.transparent {
             first.transparent = Some(Box::new(SeeThrough::new()));
         }
@@ -3448,18 +3450,18 @@ pub(crate) fn open(window: Window, app: Box<dyn FnMut(&mut Ui)>) -> HANDLE {
             SetClassLongPtrW(hwnd, -34, icon_of(window.icons, GetSystemMetrics(49)));
         }
         let strip = Rc::new(Strip { dc: CreateCompatibleDC(0), bitmap: Cell::new(0), pixels: Cell::new(std::ptr::null_mut()), width: Cell::new(0), rows: Cell::new(0) });
-        // GDI writes letters straight into the strip with no alpha: a see-through window draws
-        // all its text as a surface does, which keeps alpha (where Windows has a DC to give
-        // it).
-        let clear = if window.transparent { SystemText::new() } else { None };
+        // GDI writes letters straight into the strip with no alpha: a see-through or DWM-backdrop
+        // window draws all its text as a surface does, which keeps alpha (where Windows has a DC
+        // to give it).
+        let clear = if window.transparent || backdrop { SystemText::new() } else { None };
         let text: Box<dyn TextSystem> = match clear {
             Some(text) => Box::new(text),
             None => Box::new(GdiText { strip: strip.clone(), fonts: Fonts::new(strip.dc) }),
         };
         let mut ui = Ui::new(text, Box::new(SystemClipboard));
-        // A see-through window opens on a page of no colour: what is behind shows wherever its
-        // app draws nothing.
-        if window.transparent {
+        // A see-through or DWM-backdrop window opens on a page of no colour so what is behind
+        // (desktop or Mica/Acrylic material) shows wherever the app leaves the page clear.
+        if window.transparent || backdrop {
             ui.theme.bg = Color::NONE;
         }
         // `run`'s loop shows the system file dialog: a window run by it can ask for one.
@@ -3473,10 +3475,31 @@ pub(crate) fn open(window: Window, app: Box<dyn FnMut(&mut Ui)>) -> HANDLE {
         state.fit(0);
         // Shown by the GPU if asked for, once a device works.
         #[cfg(feature = "gpu")]
-        state.show_by_gpu(window.renderer, window.transparent, !window.minimized);
+        state.show_by_gpu(window.renderer, window.transparent || backdrop, !window.minimized);
         SetWindowLongPtrW(hwnd, -21, Box::into_raw(state) as isize);
         WINDOW.store(hwnd, std::sync::atomic::Ordering::Relaxed);
         hwnd
+    }
+}
+
+/// Applies a Windows 11 DWM system backdrop (`DWMWA_SYSTEMBACKDROP_TYPE = 38`) and extends the
+/// glass frame across the client area. Returns false on older Windows or `Backdrop::None`.
+#[cold]
+fn apply_backdrop(hwnd: HANDLE, backdrop: crate::platform::Backdrop) -> bool {
+    let kind: i32 = match backdrop {
+        crate::platform::Backdrop::None => return false,
+        crate::platform::Backdrop::System => 1,
+        crate::platform::Backdrop::Mica => 2,
+        crate::platform::Backdrop::Acrylic => 3,
+        crate::platform::Backdrop::MicaAlt => 4,
+    };
+    let margins = [-1i32; 4];
+    // SAFETY: `hwnd` is alive and `kind`/`margins` outlive the calls.
+    unsafe {
+        if DwmSetWindowAttribute(hwnd, 38, (&raw const kind).cast(), 4) < 0 {
+            return false;
+        }
+        DwmExtendFrameIntoClientArea(hwnd, &raw const margins) >= 0
     }
 }
 

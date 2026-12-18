@@ -44,8 +44,28 @@ pub struct Window<'a> {
     /// either, and keeps its opening size unless also `bare`, which makes it resizable by its
     /// edges.
     pub transparent: bool,
+    /// Native OS translucent window material behind clear/semi-transparent areas of the page
+    /// (Mica / Acrylic on Windows 11, vibrancy on macOS; ignored where unsupported).
+    pub backdrop: Backdrop,
     /// What shows its pixels: a GPU path or the CPU. Same pixels either way.
     pub renderer: Renderer,
+}
+
+/// Native OS backdrop vibrancy for a window ([`Window::backdrop`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Backdrop {
+    /// Standard opaque window background.
+    #[default]
+    None,
+    /// The system's default translucent window material.
+    System,
+    /// Windows 11 Mica (desktop-tinted backdrop); under-window vibrancy on macOS.
+    Mica,
+    /// Windows 11 tabbed/alt Mica; header vibrancy on macOS.
+    MicaAlt,
+    /// Windows 11 blurred Acrylic; HUD vibrancy on macOS.
+    Acrylic,
 }
 
 impl std::fmt::Debug for Window<'_> {
@@ -54,7 +74,7 @@ impl std::fmt::Debug for Window<'_> {
         let mut said = f.debug_struct("Window");
         said.field("title", &self.title).field("width", &self.width).field("height", &self.height).field("min_width", &self.min_width).field("min_height", &self.min_height);
         said.field("position", &self.position).field("screen", &self.screen).field("maximized", &self.maximized).field("minimized", &self.minimized);
-        said.field("icons", &self.icons.len()).field("frameless", &self.frameless).field("transparent", &self.transparent).field("renderer", &self.renderer).finish()
+        said.field("icons", &self.icons.len()).field("frameless", &self.frameless).field("transparent", &self.transparent).field("backdrop", &self.backdrop).field("renderer", &self.renderer).finish()
     }
 }
 
@@ -73,6 +93,7 @@ impl Default for Window<'_> {
             icons: &[],
             frameless: false,
             transparent: false,
+            backdrop: Backdrop::None,
             renderer: Renderer::Auto,
         }
     }

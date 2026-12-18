@@ -24,9 +24,9 @@ use crate::color_picker::Picking;
 use crate::date::{CalendarWords, Shown};
 use crate::event::{Button, Cursor, Event, Key, Mods};
 use crate::file_dialog::FileDialogRequest;
-use crate::geom::{Point, Rect, Size, pt, rect};
+use crate::geom::{Corners, Insets, Point, Rect, Size, pt, rect};
 use crate::id::{ById, Id, fold, hash, stir};
-use crate::layout::{Align, Content, FROZEN, Flow, Frame, NONE, PAGE, Spec, Tree, fade_key};
+use crate::layout::{Align, BoxTransform, Content, EXTRA_BORDERS, EXTRA_RADII, EXTRA_SHADOW, EXTRA_TRANSFORM, FROZEN, Flow, Frame, NONE, PAGE, Shadow, Spec, Tree, fade_key};
 use crate::locale::Locale;
 use crate::paint::{Mask, Painter, bar, bar_id};
 use crate::platform::{Clipboard, Renderer, WindowPlacement};
@@ -403,6 +403,51 @@ fn touching(places: &[Rect]) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// Widens dirty regions to cover any visible transformed box whose untransformed or transformed
+/// area overlaps a change, so animated children inside a rotated/scaled parent redraw cleanly.
+#[cold]
+#[inline(never)]
+fn expand_transforms(tree: &Tree, boxes: &[crate::visible_boxes::VisibleBox], window: Rect, places: &mut Vec<Rect>, dirty: &mut Rect) {
+    let tfs = boxes.iter().filter(|seen| !seen.leaving && tree.specs[seen.at as usize].extra & EXTRA_TRANSFORM != 0);
+    let mut extra = Vec::new();
+    for seen in tfs {
+        if places.iter().any(|place| !place.intersect(seen.area).is_empty() || !place.intersect(seen.rect).is_empty()) {
+            extra.push(seen.area);
+        }
+    }
+    for rect in extra {
+        *dirty = dirty.union(rect);
+        take_in(places, rect.intersect(window));
+    }
+}
+
+/// Folds cold per-box visual styles (`EXTRA_*`) into a box's look hash.
+#[cold]
+#[inline(never)]
+fn extra_hash(tree: &Tree, at: u32, extra: u8) -> u64 {
+    let mut h = extra as u64;
+    if extra & EXTRA_RADII != 0 {
+        let c = tree.corners_of(at).array();
+        h = fold(h, hash(c.map(f32::to_bits)));
+    }
+    if extra & EXTRA_BORDERS != 0
+        && let Some((color, s)) = tree.border_sides_of(at)
+    {
+        h = fold(h, hash((color.0, [s.left, s.top, s.right, s.bottom].map(f32::to_bits))));
+    }
+    if extra & EXTRA_SHADOW != 0
+        && let Some(sh) = tree.shadow_of(at)
+    {
+        h = fold(h, hash((sh.color.0, sh.offset.map(f32::to_bits), sh.blur.to_bits(), sh.spread.to_bits(), sh.inset)));
+    }
+    if extra & EXTRA_TRANSFORM != 0
+        && let Some(tf) = tree.transform_of(at)
+    {
+        h = fold(h, hash((tf.scale.map(f32::to_bits), tf.rotate.to_bits())));
+    }
+    h
 }
 
 /// Widens dirty regions to cover any visible backdrop-blur box whose rect overlaps a change.
@@ -888,8 +933,17 @@ pub struct Ui {
     /// What see-through boxes keep: a `paint::Fading` behind a type-erased pointer, so a program
     /// with none has no code to drop one. (Made by the first.)
     pub(crate) fading: Option<Box<dyn std::any::Any>>,
-    /// Per-frame token for caching `El::backdrop_blur` across paint strips.
+    /// Per-frame token for caching `El::backdrop_blur` and `El::scale`/`El::rotate` across strips.
     blur_gen: u64,
+    /// Scratch storage for cold per-box styles set on the `El` currently being built (flushed on
+    /// `commit_extra` when `Spec::extra != 0`), keeping `El` and `Spec` zero-bloat.
+    pub(crate) pending_radii: Corners,
+    pub(crate) pending_border_sides: (Color, Insets),
+    pub(crate) pending_shadow: Shadow,
+    pub(crate) pending_transform: BoxTransform,
+    /// Per-`Ui` lazy state for [`Ui::reorder_list`] and [`Ui::devtools`], link-stripped when unused.
+    pub(crate) reorder_state: Option<Box<dyn std::any::Any>>,
+    pub(crate) devtools_state: Option<Box<dyn std::any::Any>>,
     /// A box was hidden this run ([`El::hidden`](crate::El::hidden)): what keeps focus out of
     /// it, set by that box and reached no other way.
     pub(crate) hiding: Option<fn(&mut Ui)>,
@@ -1085,6 +1139,12 @@ impl Ui {
             clips: Vec::new(),
             fading: None,
             blur_gen: 0,
+            pending_radii: Corners::default(),
+            pending_border_sides: (Color::NONE, Insets::ZERO),
+            pending_shadow: Shadow::default(),
+            pending_transform: BoxTransform::default(),
+            reorder_state: None,
+            devtools_state: None,
             hiding: None,
             stops: Vec::new(),
         };
@@ -1566,7 +1626,7 @@ impl Ui {
         if let Some(fades) = self.shows.fade {
             (fades.key)(self);
         }
-        if self.shows.backdrop_blur.is_some() {
+        if self.shows.backdrop_blur.is_some() || self.shows.transform.is_some() {
             static NEXT_BLUR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             self.blur_gen = NEXT_BLUR_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1981,7 +2041,7 @@ impl Ui {
             // (A box that draws nothing keeps its place in the list, so that while nothing
             // moves this run's list matches the last one by index. A box with only a shadow
             // draws it.)
-            if spec.fill.is_none() && spec.border.is_none() && spec.content == Content::None && spec.frame.shadow <= 0.0 && !scrolls && !ringed && spec.fade == 0 && spec.blur == 0 {
+            if spec.fill.is_none() && spec.border.is_none() && spec.content == Content::None && spec.frame.shadow <= 0.0 && !scrolls && !ringed && spec.fade == 0 && spec.blur == 0 && spec.extra == 0 {
                 marks.push((0, Rect::EMPTY));
                 continue;
             }
@@ -2012,7 +2072,11 @@ impl Ui {
                 pair(tree.extent(seen.at, 0).to_bits(), tree.extent(seen.at, 1).to_bits()),
             ];
             // (How see-through it is goes in last, on its own: a layer is kept by the rest.)
-            let look = stir(words.into_iter().fold(seen.place, fold));
+            let mut acc = words.into_iter().fold(seen.place, fold);
+            if spec.extra != 0 {
+                acc = fold(acc, extra_hash(tree, seen.at, spec.extra));
+            }
+            let look = stir(acc);
             marks.push((look ^ fade_key(spec.fade), seen.area));
         }
         self.text_hashes_ready = true;
@@ -2243,9 +2307,12 @@ impl Ui {
             find_moved(counts, marks, shown, &mut note);
         }
         drop(note);
+        if self.shows.transform.is_some() && !dirty.is_empty() {
+            expand_transforms(&self.tree, &self.visible_boxes.boxes, window, places, dirty);
+        }
         // Anything that changed behind a backdrop-blur box invalidates the whole blurred box so
         // partial redraws match full redraws pixel for pixel.
-        if self.shows.backdrop_blur.is_some() && !places.is_empty() {
+        if self.shows.backdrop_blur.is_some() && !dirty.is_empty() {
             expand_backdrop_blurs(&self.tree, &self.visible_boxes.boxes, window, places, dirty);
         }
         // Regions that came to touch merge. Where they cover most of their bounding rectangle,

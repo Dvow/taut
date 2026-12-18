@@ -7,7 +7,7 @@
 //! only what can be seen; for the accessibility tree, visiting everything, by the same rules.
 use crate::geom::{Point, Rect, rect};
 use crate::id::{ById, Id, hash};
-use crate::layout::{FROZEN, PAGE, Tree};
+use crate::layout::{EXTRA_TRANSFORM, FROZEN, PAGE, Tree};
 use crate::paint::{bar, bar_id};
 
 /// A box in view: where it is in the window, the part of the window it draws on, and a number
@@ -40,6 +40,8 @@ pub(crate) enum Fade {
     No,
     Starts,
     Ends,
+    TransformStarts,
+    TransformEnds,
 }
 
 /// A scrolling box in view: where it is, the part of it that can be seen, and whether its
@@ -202,6 +204,8 @@ pub(crate) struct VisibleBoxes {
     /// What marks where a see-through box starts and ends (see `Fade`): set by the first such
     /// box (`El::opacity`), reached by nothing else.
     pub fades: Option<FadesHere>,
+    /// What marks where a transformed box (`El::scale` / `El::rotate`) starts and ends.
+    pub transforms: Option<FadesHere>,
     /// Boxes that sense the pointer, bottom to top, with the part of each that can be seen.
     pub hits: Vec<(Id, Rect)>,
     /// The same by id.
@@ -267,13 +271,18 @@ impl VisibleBoxes {
         if place.reach.moved(r.x, r.y).intersect(clip).is_empty() || spec.fade == 255 {
             return false;
         }
+        if spec.extra & EXTRA_TRANSFORM != 0
+            && let Some(transforms) = self.transforms
+        {
+            transforms(self, tree, at, r, clip, true);
+        }
         if spec.fade != 0
             && let Some(fades) = self.fades
         {
             fades(self, tree, at, r, clip, true);
         }
-        // A see-through box is redrawn with all its content: its look is theirs.
-        let drawn = if spec.fade != 0 { place.reach } else { tree.drawn(at) };
+        // A see-through or transformed box is redrawn with all its content: its look is theirs.
+        let drawn = if spec.fade != 0 || spec.extra & EXTRA_TRANSFORM != 0 { place.reach } else { tree.drawn(at) };
         let (seen, area) = (r.intersect(clip), drawn.moved(r.x, r.y).intersect(clip));
         if spec.frame.senses && !seen.is_empty() {
             self.hits.push((spec.id, seen));
@@ -322,6 +331,11 @@ impl VisibleBoxes {
             && let Some(fades) = self.fades
         {
             fades(self, tree, at, r, clip, false);
+        }
+        if spec.extra & EXTRA_TRANSFORM != 0
+            && let Some(transforms) = self.transforms
+        {
+            transforms(self, tree, at, r, clip, false);
         }
         false
     }
@@ -374,6 +388,11 @@ impl VisibleBoxes {
     /// seen of it and its content) or ends (after all of that).
     pub(crate) fn fade(&mut self, tree: &Tree, at: u32, r: Rect, clip: Rect, starts: bool) {
         let (area, fade) = if starts { (tree.places[at as usize].reach.moved(r.x, r.y).intersect(clip), Fade::Starts) } else { (r.intersect(clip), Fade::Ends) };
+        self.boxes.push(VisibleBox { at, rect: r, area, place: 0, leaving: true, pins: 0, lets_go: 0, fade });
+    }
+    /// Where transformed box `at` (`El::scale` / `El::rotate`), lying at `r`, starts or ends.
+    pub(crate) fn transform(&mut self, tree: &Tree, at: u32, r: Rect, clip: Rect, starts: bool) {
+        let (area, fade) = if starts { (tree.places[at as usize].reach.moved(r.x, r.y).intersect(clip), Fade::TransformStarts) } else { (r.intersect(clip), Fade::TransformEnds) };
         self.boxes.push(VisibleBox { at, rect: r, area, place: 0, leaving: true, pins: 0, lets_go: 0, fade });
     }
 }

@@ -6,7 +6,8 @@
 //! so a tall window can be drawn through a short buffer, strip by strip, and memory does not
 //! grow with the window.
 use crate::color::{Blend, Color};
-use crate::geom::{Point, Rect, pt, rect};
+use crate::geom::{Corners, Insets, Point, Rect, pt, rect};
+use crate::layout::Shadow;
 use crate::path::Path;
 use crate::union_fill::UnionFill;
 use std::cell::RefCell;
@@ -1091,6 +1092,185 @@ impl<'a> Canvas<'a> {
             src += width;
         }
     }
+
+    /// Draws a filled rectangle with individual corner radii (`Corners`).
+    #[cold]
+    #[inline(never)]
+    pub fn rounded_corners(&mut self, r: Rect, corners: Corners, color: Color) {
+        if corners.is_uniform() {
+            return self.rounded(r, corners.top_left, color);
+        }
+        #[cfg(feature = "gpu-draw")]
+        if self.list.is_some() {
+            let (area, clip, scale) = (self.pixels_of(r), self.clip, self.scale);
+            return self.list.as_deref_mut().unwrap().patch(area, clip, scale, |canvas| canvas.rounded_corners(r, corners, color));
+        }
+        if color.is_none() || r.is_empty() {
+            return;
+        }
+        let s = self.scale;
+        let bounds = [(r.x * s).round(), (r.y * s).round(), (r.right() * s).round(), (r.bottom() * s).round()];
+        let [cx0, cy0, cx1, cy1] = self.clip;
+        let (left, top, right, bottom) = ((bounds[0] as i32).max(cx0), (bounds[1] as i32).max(cy0), (bounds[2] as i32).min(cx1), (bounds[3] as i32).min(cy1));
+        if left >= right || top >= bottom {
+            return;
+        }
+        let radii = clamp_corners(corners, s, bounds[2] - bounds[0], bounds[3] - bounds[1]);
+        let blend = Blend::new(color);
+        for y in top..bottom {
+            let py = y as f32 + 0.5;
+            fill_corners_row(self.row(y, left, right), left, py, bounds, radii, blend);
+        }
+    }
+
+    /// Draws individual per-side borders (`Insets { left, top, right, bottom }`) inside `r`,
+    /// respecting per-corner `corners`.
+    #[cold]
+    #[inline(never)]
+    pub fn border_sides(&mut self, r: Rect, corners: Corners, sides: Insets, color: Color) {
+        if corners.is_uniform() && sides.left == sides.top && sides.left == sides.right && sides.left == sides.bottom {
+            return self.border(r, corners.top_left, sides.left, color);
+        }
+        #[cfg(feature = "gpu-draw")]
+        if self.list.is_some() {
+            let (area, clip, scale) = (self.pixels_of(r), self.clip, self.scale);
+            return self.list.as_deref_mut().unwrap().patch(area, clip, scale, |canvas| canvas.border_sides(r, corners, sides, color));
+        }
+        if color.is_none() || r.is_empty() || sides.left.max(sides.top).max(sides.right).max(sides.bottom) <= 0.0 {
+            return;
+        }
+        let s = self.scale;
+        let bounds = [(r.x * s).round(), (r.y * s).round(), (r.right() * s).round(), (r.bottom() * s).round()];
+        let [bl, bt, br, bb] = [sides.left, sides.top, sides.right, sides.bottom].map(|v| if v > 0.0 { (v * s).round().max(1.0) } else { 0.0 });
+        let [cx0, cy0, cx1, cy1] = self.clip;
+        let (left, top, right, bottom) = ((bounds[0] as i32).max(cx0), (bounds[1] as i32).max(cy0), (bounds[2] as i32).min(cx1), (bounds[3] as i32).min(cy1));
+        if left >= right || top >= bottom {
+            return;
+        }
+        let blend = Blend::new(color);
+        if corners.max_radius() <= 0.0 {
+            let (ix0, iy0, ix1, iy1) = ((bounds[0] + bl) as i32, (bounds[1] + bt) as i32, (bounds[2] - br) as i32, (bounds[3] - bb) as i32);
+            self.fill_box([left, top, right, iy0.min(bottom)], blend);
+            self.fill_box([left, iy1.max(top).max(iy0), right, bottom], blend);
+            let (mt, mb) = (iy0.max(top), iy1.min(bottom));
+            if mt < mb {
+                self.fill_box([left, mt, ix0.min(right), mb], blend);
+                self.fill_box([ix1.max(left).max(ix0), mt, right, mb], blend);
+            }
+            return;
+        }
+        let out_r = clamp_corners(corners, s, bounds[2] - bounds[0], bounds[3] - bounds[1]);
+        let inner = [bounds[0] + bl, bounds[1] + bt, bounds[2] - br, bounds[3] - bb];
+        let has_in = inner[0] < inner[2] && inner[1] < inner[3];
+        let in_r = if has_in {
+            let raw = Corners {
+                top_left: (out_r[0] - bl.max(bt)).max(0.0),
+                top_right: (out_r[1] - br.max(bt)).max(0.0),
+                bottom_right: (out_r[2] - br.max(bb)).max(0.0),
+                bottom_left: (out_r[3] - bl.max(bb)).max(0.0),
+            };
+            clamp_corners(raw, 1.0, inner[2] - inner[0], inner[3] - inner[1])
+        } else {
+            [0.0; 4]
+        };
+        for y in top..bottom {
+            let py = y as f32 + 0.5;
+            fill_border_row(self.row(y, left, right), left, py, bounds, out_r, has_in.then_some((inner, in_r)), blend);
+        }
+    }
+
+    /// Draws a custom outer or inset shadow (`Shadow`) around or inside `r` with `corners`.
+    #[cold]
+    #[inline(never)]
+    pub fn shadow_custom(&mut self, r: Rect, corners: Corners, shadow: Shadow) {
+        #[cfg(feature = "gpu-draw")]
+        if self.list.is_some() {
+            let reach = shadow.outer_reach();
+            let (area, clip, scale) = (self.pixels_of(if reach > 0.0 { r.grow(reach + 1.0) } else { r }), self.clip, self.scale);
+            return self.list.as_deref_mut().unwrap().patch(area, clip, scale, |canvas| canvas.shadow_custom(r, corners, shadow));
+        }
+        if shadow.color.is_none() || r.is_empty() {
+            return;
+        }
+        match shadow.inset {
+            true => self.shadow_inset(r, corners, shadow),
+            false => self.shadow_outer(r, corners, shadow),
+        }
+    }
+
+    /// Draws an inset shadow inside `r`.
+    fn shadow_inset(&mut self, r: Rect, corners: Corners, shadow: Shadow) {
+        let s = self.scale;
+        let (ox, oy, blur, spread) = (shadow.offset[0] * s, shadow.offset[1] * s, shadow.blur.max(0.0) * s, shadow.spread * s);
+        let base = [r.x * s, r.y * s, r.right() * s, r.bottom() * s];
+        let [cx0, cy0, cx1, cy1] = self.clip;
+        let (left, top, right, bottom) = ((base[0].floor() as i32).max(cx0), (base[1].floor() as i32).max(cy0), (base[2].ceil() as i32).min(cx1), (base[3].ceil() as i32).min(cy1));
+        if left >= right || top >= bottom {
+            return;
+        }
+        let out_r = clamp_corners(corners, s, base[2] - base[0], base[3] - base[1]);
+        let lit = [base[0] + ox + spread, base[1] + oy + spread, base[2] + ox - spread, base[3] + oy - spread];
+        let lit_opt = (lit[0] < lit[2] && lit[1] < lit[3]).then(|| {
+            let lr = clamp_corners(Corners::from(out_r.map(|v| (v - spread).max(0.0))), 1.0, lit[2] - lit[0], lit[3] - lit[1]);
+            (lit, lr)
+        });
+        let blend = Blend::new(shadow.color);
+        for y in top..bottom {
+            let py = y as f32 + 0.5;
+            fill_inset_shadow_row(self.row(y, left, right), left, py, base, out_r, lit_opt, blur, blend);
+        }
+    }
+
+    /// Draws a custom outer shadow around `r`.
+    fn shadow_outer(&mut self, r: Rect, corners: Corners, shadow: Shadow) {
+        let s = self.scale;
+        let (ox, oy, blur, spread) = (shadow.offset[0] * s, shadow.offset[1] * s, shadow.blur.max(0.0) * s, shadow.spread * s);
+        let shape = [r.x * s + ox - spread, r.y * s + oy - spread, r.right() * s + ox + spread, r.bottom() * s + oy + spread];
+        if shape[0] >= shape[2] || shape[1] >= shape[3] {
+            return;
+        }
+        let [cx0, cy0, cx1, cy1] = self.clip;
+        let (left, top) = (((shape[0] - blur - 1.0).floor() as i32).max(cx0), ((shape[1] - blur - 1.0).floor() as i32).max(cy0));
+        let (right, bottom) = (((shape[2] + blur + 1.0).ceil() as i32).min(cx1), ((shape[3] + blur + 1.0).ceil() as i32).min(cy1));
+        if left >= right || top >= bottom {
+            return;
+        }
+        let adj = Corners::from(corners.array().map(|v| if v > 0.0 { (v * s + spread).max(0.0) } else { 0.0 }));
+        let radii = clamp_corners(adj, 1.0, shape[2] - shape[0], shape[3] - shape[1]);
+        let blend = Blend::new(shadow.color);
+        for y in top..bottom {
+            let py = y as f32 + 0.5;
+            fill_outer_shadow_row(self.row(y, left, right), left, py, shape, radii, blur, blend);
+        }
+    }
+
+    /// Blits premultiplied offscreen `src` (`src_area` in window pixels) onto `self` with
+    /// bilinear filtering, scaled by `scale_xy` and rotated `rotate_deg` clockwise around
+    /// `center_px`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn blit_transformed(&mut self, src: &[u32], src_area: [i32; 4], dst_area: [i32; 4], center_px: [f32; 2], scale_xy: [f32; 2], rotate_deg: f32) {
+        let (sw, sh) = ((src_area[2] - src_area[0]).max(0), (src_area[3] - src_area[1]).max(0));
+        if sw == 0 || sh == 0 || scale_xy[0].abs() < 1e-4 || scale_xy[1].abs() < 1e-4 {
+            return;
+        }
+        let [cx0, cy0, cx1, cy1] = self.clip;
+        let (left, top, right, bottom) = (dst_area[0].max(cx0), dst_area[1].max(cy0), dst_area[2].min(cx1), dst_area[3].min(cy1));
+        if left >= right || top >= bottom {
+            return;
+        }
+        let (sin, cos) = rotate_deg.to_radians().sin_cos();
+        let (inv_sx, inv_sy) = (1.0 / scale_xy[0], 1.0 / scale_xy[1]);
+        let (cx, cy, ox, oy) = (center_px[0], center_px[1], src_area[0] as f32, src_area[1] as f32);
+        let (dux, duy) = (cos * inv_sx, -sin * inv_sy);
+        for y in top..bottom {
+            let dy = (y as f32 + 0.5) - cy;
+            let dx0 = (left as f32 + 0.5) - cx;
+            let ux = (dx0 * cos + dy * sin) * inv_sx + cx - ox - 0.5;
+            let uy = (-dx0 * sin + dy * cos) * inv_sy + cy - oy - 0.5;
+            blit_transformed_row(self.row(y, left, right), src, sw, sh, [ux, uy], [dux, duy]);
+        }
+    }
 }
 
 /// Blurs an ARGB pixel buffer `buf` (`w`×`h`) in place using a 3-pass separable box blur
@@ -1235,6 +1415,117 @@ fn mix_cover(dst: u32, px: u32, cov: u32) -> u32 {
     } else {
         between(dst, px, cov)
     }
+}
+
+/// Clamps `corners` (scaled by `scale`) to fit within `w × h` without adjacent arcs overlapping.
+#[inline]
+fn clamp_corners(corners: Corners, scale: f32, w: f32, h: f32) -> [f32; 4] {
+    let mut r = corners.array().map(|v| (v * scale).max(0.0));
+    let k =
+        (w / (r[0] + r[1]).max(f32::MIN_POSITIVE)).min(w / (r[3] + r[2]).max(f32::MIN_POSITIVE)).min(h / (r[0] + r[3]).max(f32::MIN_POSITIVE)).min(h / (r[1] + r[2]).max(f32::MIN_POSITIVE)).min(1.0);
+    if k < 1.0 {
+        r = r.map(|v| v * k);
+    }
+    r
+}
+
+/// Signed distance from `(px, py)` to a rounded rectangle `[x0, y0, x1, y1]` with corner radii
+/// `[top_left, top_right, bottom_right, bottom_left]` (negative inside, positive outside).
+#[inline(always)]
+fn sdf_corners(px: f32, py: f32, [x0, y0, x1, y1]: [f32; 4], [tl, tr, br, bl]: [f32; 4]) -> f32 {
+    let (mx, my) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+    let rad = if py < my {
+        if px < mx { tl } else { tr }
+    } else if px < mx {
+        bl
+    } else {
+        br
+    };
+    let qx = (px - mx).abs() - ((x1 - x0) * 0.5 - rad);
+    let qy = (py - my).abs() - ((y1 - y0) * 0.5 - rad);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+}
+
+fn fill_corners_row(row: &mut [u32], left: i32, py: f32, bounds: [f32; 4], radii: [f32; 4], blend: Blend) {
+    for (i, dst) in row.iter_mut().enumerate() {
+        let cov = ((0.5 - sdf_corners((left + i as i32) as f32 + 0.5, py, bounds, radii)).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        if cov != 0 {
+            *dst = blend.over(*dst, cov);
+        }
+    }
+}
+
+fn fill_border_row(row: &mut [u32], left: i32, py: f32, bounds: [f32; 4], out_r: [f32; 4], inner: Option<([f32; 4], [f32; 4])>, blend: Blend) {
+    for (i, dst) in row.iter_mut().enumerate() {
+        let px = (left + i as i32) as f32 + 0.5;
+        let c_out = (0.5 - sdf_corners(px, py, bounds, out_r)).clamp(0.0, 1.0);
+        let c_in = inner.map_or(0.0, |(ib, ir)| (0.5 - sdf_corners(px, py, ib, ir)).clamp(0.0, 1.0));
+        let cov = ((c_out - c_in).max(0.0) * 255.0 + 0.5) as u32;
+        if cov != 0 {
+            *dst = blend.over(*dst, cov);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_inset_shadow_row(row: &mut [u32], left: i32, py: f32, base: [f32; 4], out_r: [f32; 4], lit: Option<([f32; 4], [f32; 4])>, blur: f32, blend: Blend) {
+    let inv_blur = 1.0 / blur.max(1.0);
+    for (i, dst) in row.iter_mut().enumerate() {
+        let px = (left + i as i32) as f32 + 0.5;
+        let c_box = (0.5 - sdf_corners(px, py, base, out_r)).clamp(0.0, 1.0);
+        if c_box <= 0.0 {
+            continue;
+        }
+        let strength = match lit {
+            None => 1.0,
+            Some((lb, lr)) if blur <= 0.0 => (sdf_corners(px, py, lb, lr) + 0.5).clamp(0.0, 1.0),
+            Some((lb, lr)) => {
+                let t = ((sdf_corners(px, py, lb, lr) + blur) * inv_blur).clamp(0.0, 1.0);
+                t * t
+            }
+        };
+        let cov = (c_box * strength * 255.0 + 0.5) as u32;
+        if cov != 0 {
+            *dst = blend.over(*dst, cov);
+        }
+    }
+}
+
+fn fill_outer_shadow_row(row: &mut [u32], left: i32, py: f32, shape: [f32; 4], radii: [f32; 4], blur: f32, blend: Blend) {
+    let inv_blur = 1.0 / blur.max(1.0);
+    for (i, dst) in row.iter_mut().enumerate() {
+        let d = sdf_corners((left + i as i32) as f32 + 0.5, py, shape, radii);
+        let strength = if blur <= 0.0 { (0.5 - d).clamp(0.0, 1.0) } else { (1.0 - d * inv_blur).clamp(0.0, 1.0).powi(2) };
+        let cov = (strength * 255.0 + 0.5) as u32;
+        if cov != 0 {
+            *dst = blend.over(*dst, cov);
+        }
+    }
+}
+
+fn blit_transformed_row(row: &mut [u32], src: &[u32], sw: i32, sh: i32, [mut ux, mut uy]: [f32; 2], [dux, duy]: [f32; 2]) {
+    for dst in row.iter_mut() {
+        let px = sample_premul_bilinear(src, sw, sh, ux, uy);
+        if px >> 24 != 0 {
+            *dst = laid(px, *dst);
+        }
+        ux += dux;
+        uy += duy;
+    }
+}
+
+/// Bilinearly samples a premultiplied `0xAARRGGBB` buffer (`w × h`), returning `0` outside bounds.
+#[inline(always)]
+fn sample_premul_bilinear(src: &[u32], w: i32, h: i32, ux: f32, uy: f32) -> u32 {
+    if ux <= -1.0 || uy <= -1.0 || ux >= w as f32 || uy >= h as f32 {
+        return 0;
+    }
+    let (ix, iy) = (ux.floor() as i32, uy.floor() as i32);
+    let (wx, wy) = (((ux - ix as f32) * 255.0 + 0.5) as u32, ((uy - iy as f32) * 255.0 + 0.5) as u32);
+    let at = |x: i32, y: i32| if x >= 0 && x < w && y >= 0 && y < h { src[(y * w + x) as usize] } else { 0 };
+    let top = between(at(ix, iy), at(ix + 1, iy), wx);
+    let bot = between(at(ix, iy + 1), at(ix + 1, iy + 1), wx);
+    between(top, bot, wy)
 }
 
 /// Interpolates from pixel `from` to pixel `to` by `along` (0 none, 255 all): each channel in

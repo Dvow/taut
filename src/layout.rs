@@ -11,7 +11,7 @@
 //! positions are relative to the parent. So a run where nothing layout reads changed keeps
 //! every `Place`, and scrolling moves content without any relayout.
 use crate::color::Color;
-use crate::geom::{Insets, Rect, rect};
+use crate::geom::{Corners, Insets, Rect, rect};
 use crate::id::{ById, Id, hash, mix};
 use crate::text::{Font, Line, TextSystem, wrap};
 
@@ -423,6 +423,93 @@ impl Frame {
     }
 }
 
+/// A custom shadow around or inside a box: colour, offset, blur reach, spread, and whether it
+/// sits inside the box (`inset`). Pass to [`El::shadow_with`](crate::El::shadow_with).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    /// Shadow colour, alpha included.
+    pub color: Color,
+    /// Horizontal and vertical shift from the box, in units.
+    pub offset: [f32; 2],
+    /// Soft blur reach, in units.
+    pub blur: f32,
+    /// Expansion (positive) or contraction (negative) in units before blurring.
+    pub spread: f32,
+    /// Drawn inside the box rather than outside.
+    pub inset: bool,
+}
+
+impl Default for Shadow {
+    fn default() -> Self {
+        Shadow { color: Color::BLACK.with_alpha(0.4), offset: [0.0, 2.0], blur: 8.0, spread: 0.0, inset: false }
+    }
+}
+
+impl Shadow {
+    /// A drop shadow shifted slightly down, matching [`El::shadow`](crate::El::shadow) with a
+    /// custom colour.
+    pub fn drop(blur: f32, color: Color) -> Self {
+        Shadow { color, offset: [0.0, blur * 0.25], blur, spread: 0.0, inset: false }
+    }
+    /// An even halo centred on the box.
+    pub fn glow(blur: f32, color: Color) -> Self {
+        Shadow { color, offset: [0.0, 0.0], blur, spread: 0.0, inset: false }
+    }
+    /// An inner shadow drawn inside the box's edges.
+    pub fn inset(blur: f32, color: Color) -> Self {
+        Shadow { color, offset: [0.0, 0.0], blur, spread: 0.0, inset: true }
+    }
+    /// Conservative outer reach beyond the box's edges, in units (0 for an inset shadow).
+    #[inline]
+    pub(crate) fn outer_reach(self) -> f32 {
+        if self.inset {
+            return 0.0;
+        }
+        (self.blur.max(0.0) + self.spread.max(0.0) + self.offset[0].abs().max(self.offset[1].abs())).max(0.0)
+    }
+}
+
+/// A 2D transform around a box's centre: scale along x and y, and clockwise rotation in degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BoxTransform {
+    pub scale: [f32; 2],
+    pub rotate: f32,
+}
+
+impl Default for BoxTransform {
+    fn default() -> Self {
+        BoxTransform { scale: [1.0, 1.0], rotate: 0.0 }
+    }
+}
+
+impl BoxTransform {
+    #[inline]
+    pub fn is_identity(self) -> bool {
+        self.scale == [1.0, 1.0] && self.rotate == 0.0
+    }
+    /// Axis-aligned bounding rectangle of `local` (relative to the box's top left) after scaling
+    /// and rotating around the box's centre (`dim * 0.5`), grown by 2 units for edge filtering.
+    pub fn bounds(self, local: Rect, dim: [f32; 2]) -> Rect {
+        let (cx, cy) = (dim[0] * 0.5, dim[1] * 0.5);
+        let (sin, cos) = self.rotate.to_radians().sin_cos();
+        let (sx, sy) = (self.scale[0], self.scale[1]);
+        let corners = [(local.x - cx, local.y - cy), (local.right() - cx, local.y - cy), (local.right() - cx, local.bottom() - cy), (local.x - cx, local.bottom() - cy)];
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (dx, dy) in corners {
+            let (xs, ys) = (dx * sx, dy * sy);
+            let (rx, ry) = (xs * cos - ys * sin + cx, xs * sin + ys * cos + cy);
+            (min_x, min_y, max_x, max_y) = (min_x.min(rx), min_y.min(ry), max_x.max(rx), max_y.max(ry));
+        }
+        rect(min_x - 2.0, min_y - 2.0, (max_x - min_x) + 4.0, (max_y - min_y) + 4.0)
+    }
+}
+
+/// `Spec::extra` bitflags for cold per-box visual styles kept beside the tree.
+pub(crate) const EXTRA_RADII: u8 = 1;
+pub(crate) const EXTRA_BORDERS: u8 = 2;
+pub(crate) const EXTRA_SHADOW: u8 = 4;
+pub(crate) const EXTRA_TRANSFORM: u8 = 8;
+
 /// What the app set on a box this run.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Spec {
@@ -449,6 +536,10 @@ pub(crate) struct Spec {
     /// Backdrop blur radius in units: 0 none, 1..=64 frosted glass behind this box
     /// (see [`El::backdrop_blur`](crate::El::backdrop_blur)). Fits in `Spec`'s trailing padding.
     pub blur: u8,
+    /// Bitflags (`EXTRA_*`) for cold per-box visual styles stored beside `Tree::specs`
+    /// (per-corner radii, per-side borders, custom shadows, 2D transforms). Fits in `Spec`'s
+    /// final padding byte.
+    pub extra: u8,
 }
 
 /// A fade's contribution to the layout hash: a box hidden or shown is surveyed again, and one
@@ -722,6 +813,12 @@ pub(crate) struct Tree {
     /// boxes, not in them: every box is copied as it is described, and its record has no room
     /// for a value nearly every box leaves unset.)
     pub line_gaps: Vec<(u32, f32)>,
+    /// Cold per-box visual styles kept in index order, populated only when `Spec::extra` sets the
+    /// matching `EXTRA_*` bit.
+    pub radii: Vec<(u32, Corners)>,
+    pub border_sides: Vec<(u32, Color, Insets)>,
+    pub shadows: Vec<(u32, Shadow)>,
+    pub transforms: Vec<(u32, BoxTransform)>,
     /// What sticky headings need, once a box sticks (see `Sticks`).
     pub sticks: Option<&'static Sticks>,
     /// What grids need, once a grid is described (see `GridHooks`).
@@ -738,6 +835,43 @@ impl Tree {
         self.wrapping.clear();
         self.shifted.clear();
         self.line_gaps.clear();
+        self.radii.clear();
+        self.border_sides.clear();
+        self.shadows.clear();
+        self.transforms.clear();
+    }
+    /// Per-corner radii for box `at`, falling back to its uniform `radius`.
+    #[inline]
+    pub fn corners_of(&self, at: u32) -> Corners {
+        let spec = &self.specs[at as usize];
+        if spec.extra & EXTRA_RADII == 0 {
+            return Corners::from(spec.radius);
+        }
+        self.radii.binary_search_by_key(&at, |(of, _)| *of).map_or(Corners::from(spec.radius), |i| self.radii[i].1)
+    }
+    /// Per-side border for box `at`, if set (`EXTRA_BORDERS`).
+    #[inline]
+    pub fn border_sides_of(&self, at: u32) -> Option<(Color, Insets)> {
+        if self.specs[at as usize].extra & EXTRA_BORDERS == 0 {
+            return None;
+        }
+        self.border_sides.binary_search_by_key(&at, |(of, ..)| *of).ok().map(|i| (self.border_sides[i].1, self.border_sides[i].2))
+    }
+    /// Custom shadow for box `at`, if set (`EXTRA_SHADOW`).
+    #[inline]
+    pub fn shadow_of(&self, at: u32) -> Option<Shadow> {
+        if self.specs[at as usize].extra & EXTRA_SHADOW == 0 {
+            return None;
+        }
+        self.shadows.binary_search_by_key(&at, |(of, _)| *of).ok().map(|i| self.shadows[i].1)
+    }
+    /// 2D transform for box `at`, if set (`EXTRA_TRANSFORM`).
+    #[inline]
+    pub fn transform_of(&self, at: u32) -> Option<BoxTransform> {
+        if self.specs[at as usize].extra & EXTRA_TRANSFORM == 0 {
+            return None;
+        }
+        self.transforms.binary_search_by_key(&at, |(of, _)| *of).ok().map(|i| self.transforms[i].1)
     }
     /// The gap between lines of box `at` (a wrapping row) or between a grid's rows: its gap,
     /// unless set otherwise ([`El::line_gap`](crate::El::line_gap)).
@@ -936,7 +1070,11 @@ impl Tree {
     /// text changes, the redraw covers all of it: nothing of the old glyphs is left.)
     #[inline]
     pub fn drawn(&self, at: u32) -> Rect {
-        drawn_box(&self.specs[at as usize], &self.places[at as usize])
+        let own = drawn_box(&self.specs[at as usize], &self.places[at as usize]);
+        if self.specs[at as usize].extra & EXTRA_TRANSFORM == 0 {
+            return own;
+        }
+        self.transform_of(at).map_or(own, |tf| tf.bounds(own, self.places[at as usize].dim))
     }
 
     /// How far box `at`'s text may reach out of the box at the top and bottom, from being drawn
@@ -1408,11 +1546,16 @@ impl Tree {
     /// than itself.)
     fn reach(&mut self) {
         let n = self.specs.len();
-        let (specs, places) = (&self.specs[..n], &mut self.places[..n]);
+        let (specs, places, transforms) = (&self.specs[..n], &mut self.places[..n], &self.transforms);
         for i in (0..n).rev() {
             let spec = &specs[i];
             let own = drawn_box(spec, &places[i]);
-            let reach = if spec.frame.clip || spec.end == i as u32 + 1 { own } else { own.union(places[i].reach) };
+            let mut reach = if spec.frame.clip || spec.end == i as u32 + 1 { own } else { own.union(places[i].reach) };
+            if spec.extra & EXTRA_TRANSFORM != 0
+                && let Ok(idx) = transforms.binary_search_by_key(&(i as u32), |(of, _)| *of)
+            {
+                reach = transforms[idx].1.bounds(reach, places[i].dim);
+            }
             places[i].reach = reach;
             let (parent, pos) = (spec.frame.parent as usize, places[i].pos);
             if let Some(around) = specs.get(parent)

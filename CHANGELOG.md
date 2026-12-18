@@ -5,6 +5,20 @@ code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
 ## 0.4.0 (2026-12-18)
 
+- **Closure-scoped containers:** `El::with(|ui| …)` opens a box, runs its body and closes it,
+  returning its `Response` so early returns and branches cannot leave a box open.
+- **Per-corner radii, per-side borders, custom shadows and 2D transforms:** `El::radii(Corners)`,
+  `El::border_sides(color, Insets)`, `El::shadow_with(Shadow)` (custom colour, offset, blur,
+  spread and `inset` inner shadows) and `El::scale` / `El::scale_xy` / `El::rotate(degrees)`
+  around box centres; stored beside the tree with zero size growth on `Spec` and link-stripped
+  when unused.
+- **Native window backdrop vibrancy:** `Window::backdrop` (`Backdrop::System`, `Mica`, `MicaAlt`,
+  `Acrylic`) enables Windows 11 DWM system backdrops and macOS `NSVisualEffectView` vibrancy,
+  falling back cleanly where unsupported.
+- **Virtualized 2D tile grid, reorder list and DevTools:** `Ui::tile_grid` virtualizes responsive
+  2D grids of tens of thousands of tiles; `Ui::reorder_list` adds spring-animated drag-to-reorder
+  and `Alt+Up`/`Alt+Down` keyboard reordering; `Ui::devtools_toggle` / `Ui::devtools` provides an
+  in-app F12 live box inspector and dirty-region overlay (all link-stripped when unused).
 - **Frosted glass:** `El::backdrop_blur(radius)` blurs what lies behind a box within its shape
   (rounded corners included) before its fill, border and content are drawn; cached per frame across
   paint strips, link-stripped when unused.

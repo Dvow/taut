@@ -255,6 +255,7 @@ struct Showcase {
     liss_fy: f32,
     strokes: Vec<(Color, Vec<[f32; 2]>)>,
     drawing_now: bool,
+    devtools: bool,
 }
 
 impl Showcase {
@@ -333,6 +334,7 @@ impl Showcase {
             liss_fy: 4.0,
             strokes: Vec::new(),
             drawing_now: false,
+            devtools: false,
         };
         for i in 0..12 {
             let (nx, ny) = (app.next_rand(), app.next_rand());
@@ -958,6 +960,7 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     ui.scope("hud", |ui| draw_studio_hud(ui, app, pal, emblem, total_tris));
 
     ui.close();
+    ui.devtools_toggle(&mut app.devtools);
 }
 
 fn draw_ambient_bokeh(ui: &mut Ui, app: &Showcase, w: f32, h: f32, px_norm: f32, py_norm: f32, pal: Palette) {
