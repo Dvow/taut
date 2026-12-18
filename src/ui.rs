@@ -99,7 +99,7 @@ pub struct Picture(pub(crate) u32);
 pub(crate) struct Stored {
     pub width: usize,
     pub pixels: Vec<u32>,
-    version: u32,
+    pub(crate) version: u32,
     /// Smaller copies, each half as wide and high as the one before, with their widths: made
     /// when the picture is first shown that small (mipmaps).
     smaller: Vec<(usize, Vec<u32>)>,
@@ -941,9 +941,12 @@ pub struct Ui {
     pub(crate) pending_border_sides: (Color, Insets),
     pub(crate) pending_shadow: Shadow,
     pub(crate) pending_transform: BoxTransform,
-    /// Per-`Ui` lazy state for [`Ui::reorder_list`] and [`Ui::devtools`], link-stripped when unused.
+    /// Per-`Ui` lazy state for [`Ui::reorder_list`], [`Ui::devtools`], creative controls, and
+    /// gamepad polling, link-stripped when unused.
     pub(crate) reorder_state: Option<Box<dyn std::any::Any>>,
     pub(crate) devtools_state: Option<Box<dyn std::any::Any>>,
+    pub(crate) creative_state: Option<Box<dyn std::any::Any>>,
+    pub(crate) gamepad_state: Option<Box<dyn std::any::Any>>,
     /// A box was hidden this run ([`El::hidden`](crate::El::hidden)): what keeps focus out of
     /// it, set by that box and reached no other way.
     pub(crate) hiding: Option<fn(&mut Ui)>,
@@ -1145,6 +1148,8 @@ impl Ui {
             pending_transform: BoxTransform::default(),
             reorder_state: None,
             devtools_state: None,
+            creative_state: None,
+            gamepad_state: None,
             hiding: None,
             stops: Vec::new(),
         };
@@ -2792,6 +2797,11 @@ impl Ui {
     /// blended from corner to corner.
     pub fn color_mesh(&mut self, mesh: crate::scene::Mesh, colors: Vec<Color>) {
         self.scenes.color(mesh, colors);
+    }
+    /// Sets UV texture coordinates per vertex (`[u, v]` in `0..=1`) on `mesh`, used when drawn
+    /// with [`MeshInstance::textured`](crate::MeshInstance::textured).
+    pub fn set_mesh_uvs(&mut self, mesh: crate::scene::Mesh, uvs: Vec<[f32; 2]>) {
+        self.scenes.set_uvs(mesh, uvs);
     }
     /// Replaces a picture's pixels: wherever it shows, these show from now on.
     pub fn set_picture(&mut self, picture: Picture, width: usize, pixels: Vec<u32>) {

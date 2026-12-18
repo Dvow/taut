@@ -15,6 +15,21 @@ code changes; a new patch version (0.1.0 → 0.1.1) never does.
 - **Native window backdrop vibrancy:** `Window::backdrop` (`Backdrop::System`, `Mica`, `MicaAlt`,
   `Acrylic`) enables Windows 11 DWM system backdrops and macOS `NSVisualEffectView` vibrancy,
   falling back cleanly where unsupported.
+- **Creative, audio and game-tool controls:** `Ui::knob` (rotary dial with Shift fine-tune and
+  double-click reset), `Ui::xy_pad`, `Ui::curve_editor` (draggable Catmull-Rom spline), and
+  `Ui::timeline` (multi-track draggable keyframes with playhead scrubbing).
+- **Textured 3D meshes and Blinn-Phong specular lighting:** `Ui::set_mesh_uvs`,
+  `MeshInstance::textured(picture)` (perspective-correct UV sampling) and
+  `MeshInstance::specular(strength, shininess)` on all CPU cores with zero overhead on untextured
+  meshes.
+- **Gamepad / controller navigation:** `Ui::gamepad_button(GamepadButton)` routes D-pad/stick,
+  South/East and shoulder buttons into spatial focus and activation; `Ui::poll_gamepad()` loads
+  XInput dynamically on Windows with zero static dependencies.
+- **Editable rich text (WYSIWYG):** `RichDoc`, `Ui::rich_toolbar` and `Ui::rich_editor` with
+  bold, italic, underline, strike, inline code, headings, quotes, bullets, clipboard and undo/redo.
+- **GPU-drawn backdrop blur & transforms and C header:** `backdrop_blur` and `scale`/`rotate` now
+  upload premultiplied patches directly under `gpu-draw` without full-window CPU fallback; added
+  `include/taut.h` C99 header matching `examples/overlay.rs`.
 - **Virtualized 2D tile grid, reorder list and DevTools:** `Ui::tile_grid` virtualizes responsive
   2D grids of tens of thousands of tiles; `Ui::reorder_list` adds spring-animated drag-to-reorder
   and `Alt+Up`/`Alt+Down` keyboard reordering; `Ui::devtools_toggle` / `Ui::devtools` provides an

@@ -14,8 +14,9 @@ use crate::canvas::Canvas;
 use crate::color::Color;
 use crate::geom::{Point, Rect, pt};
 use crate::id::{fold, hash};
-use crate::scene_raster::{Matrix, Piece, Target, edges_of, shades_of};
+use crate::scene_raster::{Matrix, Piece, Target, edges_of, shades_of, specs_of};
 use crate::slots::Slots;
+use crate::ui::{Picture, Stored};
 
 /// A mesh the interface keeps for scenes: points, and triangles between them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +28,8 @@ pub(crate) struct Body {
     points: Vec<[f32; 3]>,
     /// A colour per point, or none.
     colors: Vec<u32>,
+    /// Optional UV texture coordinates per point (`[u, v]` in `0..=1`).
+    uvs: Vec<[f32; 2]>,
     triangles: Vec<[u32; 3]>,
     /// How often it was replaced or recoloured.
     version: u32,
@@ -35,6 +38,8 @@ pub(crate) struct Body {
     /// Each triangle's brightness in the light that last fell on it, and that light's direction
     /// (in the mesh's own axes).
     shades: Option<([u32; 3], Vec<u8>)>,
+    /// Each triangle's Blinn-Phong specular highlight, keyed by `(light, eye, strength, shininess)`.
+    specs: Option<([u32; 8], Vec<u8>)>,
 }
 
 /// How the view is projected onto the picture.
@@ -163,6 +168,9 @@ pub struct MeshInstance {
     edges: Color,
     lit: bool,
     one_sided: bool,
+    texture: Option<Picture>,
+    specular: f32,
+    shininess: f32,
 }
 
 impl Mesh {
@@ -170,7 +178,17 @@ impl Mesh {
     /// [`Ui::color_mesh`](crate::Ui::color_mesh) is filled in those instead, unless `color` is
     /// fully clear.)
     pub fn filled(self, color: Color) -> MeshInstance {
-        MeshInstance { mesh: self, place: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], fill: color, edges: Color::NONE, lit: true, one_sided: false }
+        MeshInstance {
+            mesh: self,
+            place: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            fill: color,
+            edges: Color::NONE,
+            lit: true,
+            one_sided: false,
+            texture: None,
+            specular: 0.0,
+            shininess: 32.0,
+        }
     }
     /// The mesh as its triangles' outlines only, in `color`.
     pub fn outlined(self, color: Color) -> MeshInstance {
@@ -202,6 +220,14 @@ impl MeshInstance {
     pub fn one_sided(self) -> MeshInstance {
         MeshInstance { one_sided: true, ..self }
     }
+    /// Samples `picture` using the mesh's UV coordinates ([`Ui::set_mesh_uvs`](crate::Ui::set_mesh_uvs)).
+    pub fn textured(self, picture: Picture) -> MeshInstance {
+        MeshInstance { texture: Some(picture), ..self }
+    }
+    /// Adds Blinn-Phong specular highlights (`strength` in `0..=1`, `shininess` e.g. `16.0..=128.0`).
+    pub fn specular(self, strength: f32, shininess: f32) -> MeshInstance {
+        MeshInstance { specular: strength.max(0.0), shininess: shininess.max(1.0), ..self }
+    }
 }
 
 /// A scene of this run: its view, which of the run's meshes it shows, and a number that changes
@@ -223,7 +249,7 @@ struct Drawn {
 /// What draws scene `scene` of a run into `within` on `ground`: set by the first mesh taken in
 /// and reached no other way, so a program that never takes one in carries nothing of scenes or the
 /// triangle rasterizer (including their drop glue).
-type ShowScene = fn(&mut Scenes, u32, Rect, Option<Color>, &mut Canvas);
+type ShowScene = fn(&mut Scenes, u32, Rect, Option<Color>, &Slots<Stored>, &mut Canvas);
 type SettleScene = fn(&mut Scenes);
 
 /// Everything the interface keeps for scenes.
@@ -262,6 +288,13 @@ impl Scenes {
         let fits = colors.len() == body.points.len();
         (body.colors, body.version) = (colors.into_iter().filter(|_| fits).map(|color| color.0).collect(), body.version + 1);
     }
+    /// Gives a mesh UV texture coordinates per point (`[u, v]` in `0..=1`); with a mismatched
+    /// count, clears UVs.
+    pub fn set_uvs(&mut self, mesh: Mesh, uvs: Vec<[f32; 2]>) {
+        let Some(body) = self.bodies.get_mut(mesh.0) else { return };
+        let fits = uvs.len() == body.points.len();
+        (body.uvs, body.version) = (if fits { uvs } else { Vec::new() }, body.version + 1);
+    }
 
     /// Swaps the meshes taken in (and what draws them) with another window's scenes: called
     /// twice, all is back. (Meshes belong to every window; a run's scenes and pictures to each
@@ -277,13 +310,27 @@ impl Scenes {
         self.shown.clear();
     }
     /// A scene the app describes: its index in this run.
-    pub fn note(&mut self, view: &Camera, shown: &[MeshInstance]) -> u32 {
+    pub fn note(&mut self, view: &Camera, shown: &[MeshInstance], pictures: &Slots<Stored>) -> u32 {
         let Scenes { bodies, scenes, shown: all, .. } = self;
         let first = all.len();
         // A mesh the app let go is in no scene.
         all.extend(shown.iter().filter(|shown| bodies.get(shown.mesh.0).is_some()));
         let version = |shown: &MeshInstance| bodies.get(shown.mesh.0).map_or(0, |body| body.version);
-        let part = |shown: &MeshInstance| hash((shown.mesh.0, version(shown), shown.place.map(|row| row.map(f32::to_bits)), shown.fill.0, shown.edges.0, shown.lit, shown.one_sided));
+        let tex_key = |shown: &MeshInstance| shown.texture.map(|p| (p.0, pictures.get(p.0).map_or(0, |s| s.version)));
+        let part = |shown: &MeshInstance| {
+            hash((
+                shown.mesh.0,
+                version(shown),
+                shown.place.map(|row| row.map(f32::to_bits)),
+                shown.fill.0,
+                shown.edges.0,
+                shown.lit,
+                shown.one_sided,
+                tex_key(shown),
+                shown.specular.to_bits(),
+                shown.shininess.to_bits(),
+            ))
+        };
         let key = all[first..].iter().map(part).fold(view.key(), fold);
         scenes.push(Scene { view: *view, shown: [first, all.len()], key });
         scenes.len() as u32 - 1
@@ -297,9 +344,9 @@ impl Scenes {
     /// the scene, its size or the background differs from what it was drawn for. `ground` is
     /// the box's colour if opaque: the picture then has it wherever no mesh is, and is copied
     /// as is; over any other background it is blended pixel by pixel.
-    pub fn show(&mut self, scene: u32, within: Rect, ground: Option<Color>, canvas: &mut Canvas) {
+    pub fn show(&mut self, scene: u32, within: Rect, ground: Option<Color>, pictures: &Slots<Stored>, canvas: &mut Canvas) {
         if let Some((show, _)) = self.afresh {
-            show(self, scene, within, ground, canvas);
+            show(self, scene, within, ground, pictures, canvas);
         }
     }
 
@@ -309,7 +356,7 @@ impl Scenes {
     }
 
     /// Draws scene `scene`, redrawing its kept picture when needed.
-    fn show_drawn(&mut self, scene: u32, within: Rect, ground: Option<Color>, canvas: &mut Canvas) {
+    fn show_drawn(&mut self, scene: u32, within: Rect, ground: Option<Color>, pictures: &Slots<Stored>, canvas: &mut Canvas) {
         let scale = canvas.scale();
         let corner = |x: f32, y: f32| ((x * scale).round() as i32, (y * scale).round() as i32);
         let ((left, top), (right, bottom)) = (corner(within.x, within.y), corner(within.right(), within.bottom()));
@@ -323,14 +370,14 @@ impl Scenes {
         let kept = &drawn[scene as usize];
         let stale = (kept.key, kept.ground, [kept.target.width, kept.target.height]) != (key, ground_pixel, size);
         if stale {
-            self.draw(scene as usize, size, ground_pixel);
+            self.draw(scene as usize, size, ground_pixel, pictures);
         }
         let drawn = self.drawn();
         canvas.pixels(&drawn[scene as usize].target.pixels, size[0], [left, top], ground.is_some());
     }
 
     /// Redraws the picture of scene `scene`.
-    fn draw(&mut self, scene: usize, size: [usize; 2], ground: u32) {
+    fn draw(&mut self, scene: usize, size: [usize; 2], ground: u32, pictures: &Slots<Stored>) {
         let workers = std::thread::available_parallelism().map_or(1, |count| count.get());
         let Scene { view, shown: [first, end], key } = self.scenes[scene];
         let table = view.table(size[0] as f32 / size[1] as f32);
@@ -338,9 +385,9 @@ impl Scenes {
         // scene was described is skipped.)
         for shown in &self.shown[first..end] {
             let body = self.bodies.get_mut(shown.mesh.0);
-            body.into_iter().for_each(|body| body.ready(shown, united(view.light), workers));
+            body.into_iter().for_each(|body| body.ready(shown, united(view.light), view.from, workers));
         }
-        let piece = |shown: &MeshInstance| self.bodies.get(shown.mesh.0).map(|body| body.piece(shown, &table));
+        let piece = |shown: &MeshInstance| self.bodies.get(shown.mesh.0).map(|body| body.piece(shown, &table, pictures));
         let pieces: Vec<Piece> = self.shown[first..end].iter().filter_map(piece).collect();
         let drawn = self.drawn.as_mut().and_then(|any| any.downcast_mut::<Vec<Drawn>>()).expect("scene pictures");
         let kept = &mut drawn[scene];
@@ -372,9 +419,16 @@ impl Body {
         united([x[0] * light[0] + y[0] * light[1] + z[0] * light[2], x[1] * light[0] + y[1] * light[1] + z[1] * light[2], x[2] * light[0] + y[2] * light[1] + z[2] * light[2]]).map(f32::to_bits)
     }
 
+    /// The eye position transformed into mesh space (using transpose of the 3×3 placement).
+    fn eye_local(shown: &MeshInstance, eye: [f32; 3]) -> [f32; 3] {
+        let [x, y, z] = shown.place;
+        let d = [eye[0] - x[3], eye[1] - y[3], eye[2] - z[3]];
+        [x[0] * d[0] + y[0] * d[1] + z[0] * d[2], x[1] * d[0] + y[1] * d[1] + z[1] * d[2], x[2] * d[0] + y[2] * d[1] + z[2] * d[2]]
+    }
+
     /// Works out what showing it so needs and is missing: its edges for outlines, each
-    /// triangle's brightness in that light.
-    fn ready(&mut self, shown: &MeshInstance, light: [f32; 3], workers: usize) {
+    /// triangle's brightness in that light, and optional Blinn-Phong specular highlights.
+    fn ready(&mut self, shown: &MeshInstance, light: [f32; 3], eye: [f32; 3], workers: usize) {
         if !shown.edges.is_none() && self.edges.is_none() {
             self.edges = Some(edges_of(&self.triangles));
         }
@@ -382,19 +436,60 @@ impl Body {
         if shown.lit && self.shades.as_ref().is_none_or(|(lit_from, _)| *lit_from != from) {
             self.shades = Some((from, shades_of(&self.points, &self.triangles, from.map(f32::from_bits), workers)));
         }
+        if shown.lit && shown.specular > 0.0 {
+            let local_eye = Body::eye_local(shown, eye);
+            let eb = local_eye.map(f32::to_bits);
+            let key = [from[0], from[1], from[2], eb[0], eb[1], eb[2], shown.specular.to_bits(), shown.shininess.to_bits()];
+            if self.specs.as_ref().is_none_or(|(was, _)| *was != key) {
+                let s = specs_of(&self.points, &self.triangles, from.map(f32::from_bits), local_eye, shown.specular, shown.shininess, workers);
+                self.specs = Some((key, s));
+            }
+        }
     }
 
     /// The mesh as drawn for `shown`, through the scene's matrix.
-    fn piece(&self, shown: &MeshInstance, table: &Matrix) -> Piece<'_> {
+    fn piece<'a>(&'a self, shown: &MeshInstance, table: &Matrix, pictures: &'a Slots<Stored>) -> Piece<'a> {
         // The mesh's points go through its placement, then the scene's matrix: both at once, as
         // one matrix.
         let placed = [shown.place[0], shown.place[1], shown.place[2], [0.0, 0.0, 0.0, 1.0]];
         let through = |row: &[f32; 4], part: usize| row[0] * placed[0][part] + row[1] * placed[1][part] + row[2] * placed[2][part] + row[3] * placed[3][part];
         let to_view = table.map(|row| [through(&row, 0), through(&row, 1), through(&row, 2), through(&row, 3)]);
         let shades = self.shades.as_ref().filter(|_| shown.lit).map_or(&[][..], |(_, shades)| shades);
+        let specs = self.specs.as_ref().filter(|_| shown.lit && shown.specular > 0.0).map_or(&[][..], |(_, specs)| specs);
         let lines = self.edges.as_ref().filter(|_| !shown.edges.is_none()).map_or(&[][..], |edges| edges);
+        let texture = shown.texture.and_then(|p| pictures.get(p.0)).map(|s| (&s.pixels[..], s.width, s.pixels.len() / s.width.max(1)));
         // A mesh with its own colours is hidden by a fully clear fill, as any is.
         let colors = if shown.fill.is_none() { &[][..] } else { &self.colors[..] };
-        Piece { points: &self.points, colors, triangles: &self.triangles, shades, lines, to_view, ink: shown.fill.0, edges: shown.edges.0, one_sided: shown.one_sided }
+        Piece { points: &self.points, colors, uvs: &self.uvs, texture, triangles: &self.triangles, shades, specs, lines, to_view, ink: shown.fill.0, edges: shown.edges.0, one_sided: shown.one_sided }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Camera;
+    use crate::color::Color;
+    use crate::geom::Size;
+    use crate::platform::LocalClipboard;
+    use crate::surface::Surface;
+    use crate::text::BuiltInFont;
+    use crate::ui::Ui;
+
+    #[test]
+    fn textured_and_specular_3d_mesh_draws_distinct_texels_and_highlights() {
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 120.0, h: 120.0 }, 1.0);
+        // 2×2 red/blue checkerboard texture.
+        let tex = ui.add_picture(2, vec![0xffff_0000, 0xff00_00ff, 0xff00_00ff, 0xffff_0000]);
+        let quad = ui.add_mesh(vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], vec![[0, 1, 2], [0, 2, 3]]);
+        ui.set_mesh_uvs(quad, vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let view = Camera::look_at([0.0, 0.0, -2.8], [0.0, 0.0, 0.0]).light_from([0.0, 0.0, -1.0]);
+
+        ui.run(&mut |ui| {
+            ui.el().grow().scene(&view, &[quad.filled(Color::WHITE).textured(tex).specular(0.45, 24.0)]).show();
+        });
+        let img = Surface::draw(&mut ui, 120);
+        let red_px = img.pixels.iter().filter(|&&p| ((p >> 16) & 255) > ((p & 255) + 40)).count();
+        let blue_px = img.pixels.iter().filter(|&&p| (p & 255) > (((p >> 16) & 255) + 40)).count();
+        assert!(red_px > 200 && blue_px > 200, "expected both checkerboard colours, got red={red_px}, blue={blue_px}");
     }
 }

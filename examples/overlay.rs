@@ -9,7 +9,7 @@
 //! texture (pixels are blue, green, red, alpha, premultiplied).
 use std::time::{Duration, Instant};
 use taut::geom::{Size, pt};
-use taut::{Button, Color, Event, Key, Length, LocalClipboard, Mods, Surface, Ui};
+use taut::{Button, Color, Event, GamepadButton, Key, Length, LocalClipboard, Mods, Surface, Ui};
 
 /// What the overlay's own parts are set to.
 #[derive(Default)]
@@ -79,15 +79,78 @@ pub unsafe extern "C" fn overlay_button(overlay: *mut Overlay, down: u32) {
     overlay.waiting |= overlay.ui.event(event);
 }
 
-/// A key went down: 0 for Tab, 1 for Space, 2 for Enter, 3 and 4 for the left and right arrows.
+/// Resizes the overlay in pixels and updates DPI `scale`.
+///
+/// # Safety
+/// `overlay` came from `overlay_open` and has not been closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn overlay_resize(overlay: *mut Overlay, width: u32, height: u32, scale: f32) {
+    let overlay = unsafe { &mut *overlay };
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    overlay.ui.resize(Size { w: width as f32 / scale, h: height as f32 / scale }, scale);
+    overlay.surface = Surface::draw(&mut overlay.ui, 64);
+    overlay.waiting = true;
+}
+
+/// Mouse wheel scroll delta in logical units.
+///
+/// # Safety
+/// `overlay` came from `overlay_open` and has not been closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn overlay_wheel(overlay: *mut Overlay, dx: f32, dy: f32) {
+    let overlay = unsafe { &mut *overlay };
+    overlay.waiting |= overlay.ui.event(Event::Wheel(dx, dy));
+}
+
+/// A key went down (see `TautKey` in `include/taut.h`).
 ///
 /// # Safety
 /// `overlay` came from `overlay_open` and has not been closed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn overlay_key(overlay: *mut Overlay, key: u32) {
     let overlay = unsafe { &mut *overlay };
-    let Some(key) = [Key::Tab, Key::Space, Key::Enter, Key::Left, Key::Right].get(key as usize) else { return };
+    let keys = [Key::Tab, Key::Space, Key::Enter, Key::Left, Key::Right, Key::Up, Key::Down, Key::Escape, Key::Backspace];
+    let Some(key) = keys.get(key as usize) else { return };
     overlay.waiting |= overlay.ui.event(Event::Key(*key, Mods::NONE));
+}
+
+/// UTF-8 text input (`len` bytes, need not be NUL-terminated).
+///
+/// # Safety
+/// `overlay` came from `overlay_open` and has not been closed; `utf8` is valid for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn overlay_text(overlay: *mut Overlay, utf8: *const u8, len: usize) {
+    if utf8.is_null() || len == 0 {
+        return;
+    }
+    let overlay = unsafe { &mut *overlay };
+    let bytes = unsafe { std::slice::from_raw_parts(utf8, len) };
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        overlay.waiting |= overlay.ui.event(Event::Text(text.into()));
+    }
+}
+
+/// Routes a gamepad button press into focus navigation / activation (see `TautGamepadButton`).
+///
+/// # Safety
+/// `overlay` came from `overlay_open` and has not been closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn overlay_gamepad(overlay: *mut Overlay, button: u32) {
+    let overlay = unsafe { &mut *overlay };
+    let btns = [
+        GamepadButton::Up,
+        GamepadButton::Down,
+        GamepadButton::Left,
+        GamepadButton::Right,
+        GamepadButton::South,
+        GamepadButton::East,
+        GamepadButton::LeftShoulder,
+        GamepadButton::RightShoulder,
+        GamepadButton::Start,
+    ];
+    let Some(&btn) = btns.get(button as usize) else { return };
+    overlay.ui.gamepad_button(btn);
+    overlay.waiting = true;
 }
 
 /// A message that the program's window got from Windows: mouse, keyboard, focus. (Instead of

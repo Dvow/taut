@@ -122,6 +122,7 @@ mod combo;
 mod compositors;
 #[cfg(target_vendor = "apple")]
 mod core_text;
+mod creative;
 mod date;
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
 mod decorations;
@@ -142,6 +143,7 @@ mod frameless;
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
 mod freedesktop;
 mod functions;
+mod gamepad;
 pub mod geom;
 pub mod gif;
 #[cfg(all(target_os = "android", feature = "gpu"))]
@@ -287,6 +289,7 @@ mod print_linux;
 #[cfg(windows)]
 mod print_windows;
 mod reorder;
+mod rich_editor;
 #[cfg(feature = "ruby")]
 mod rich_ruby;
 mod rich_text;
@@ -443,6 +446,7 @@ pub use clock::Time;
 pub use code_editor::{CodeEditor, StringSyntax, Syntax, TokenKind};
 pub use color::Color;
 pub use color_picker::RecentColors;
+pub use creative::TimelineTrack;
 pub use date::{CalendarWords, Date};
 pub use dock::{Dock, DockNode};
 pub use drag_drop::{DragData, DropEffect};
@@ -452,6 +456,7 @@ pub use event::{Button, Cursor, Event, Key, Mods};
 pub use file_dialog::{FileDialog, FileDialogRequest, FileWords};
 pub use font_file::{AppFonts, FontFile};
 pub use frameless::HitTest;
+pub use gamepad::GamepadButton;
 pub use geom::{Corners, Insets, Point, Rect, Size, Transform};
 pub use id::Id;
 pub use inspect::{Field, Fields, Inspect, Inspector, InspectorRow};
@@ -471,6 +476,7 @@ pub use platform::{Backdrop, Clipboard, LocalClipboard, Renderer, Waker, Window,
 pub use popups::FrameWords;
 pub use preferences::Preferences;
 pub use print::{PrintJob, PrintOutcome, print, print_laid};
+pub use rich_editor::{RichBlock, RichBlockKind, RichDoc, RichSpan, RichStyle};
 pub use rich_text::Span;
 pub use scene::{Camera, Mesh, MeshInstance};
 pub use screens::Screen;

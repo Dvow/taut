@@ -32,9 +32,15 @@ pub(crate) struct Piece<'a> {
     pub points: &'a [[f32; 3]],
     /// A colour per point (`0xAARRGGBB`), or none: then `ink` colours it all.
     pub colors: &'a [u32],
+    /// Optional UV texture coordinates per point (`[u, v]` in `0..=1`), paired with `texture`.
+    pub uvs: &'a [[f32; 2]],
+    /// Optional texture `(pixels, width, height)` in `0xAARRGGBB`.
+    pub texture: Option<(&'a [u32], usize, usize)>,
     pub triangles: &'a [[u32; 3]],
     /// Each triangle's brightness, 255 for full colour (see `shades_of`); empty for all full.
     pub shades: &'a [u8],
+    /// Each triangle's Blinn-Phong specular highlight (`0..=255`); empty for none.
+    pub specs: &'a [u8],
     /// The edges to outline, each once (see `edges_of`); empty for none.
     pub lines: &'a [[u32; 2]],
     /// From the mesh's own coordinates to clip space: x and y from -w (left, bottom) to w, z
@@ -86,6 +92,47 @@ fn shade_of([a, b, c]: [[f32; 3]; 3], light: [f32; 3]) -> u8 {
     let long = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
     let facing = if long > 0.0 { (up[0] * light[0] + up[1] * light[1] + up[2] * light[2]).abs() / long } else { 0.0 };
     (255.0 * (0.34 + 0.66 * facing.min(1.0))) as u8
+}
+
+/// Each triangle's Blinn-Phong specular highlight (`0..=255`) from `light` and `eye` in mesh space.
+pub(crate) fn specs_of(points: &[[f32; 3]], triangles: &[[u32; 3]], light: [f32; 3], eye: [f32; 3], strength: f32, shininess: f32, workers: usize) -> Vec<u8> {
+    let mut specs = vec![0u8; triangles.len()];
+    let share = triangles.len().div_ceil(workers.max(1)).max(1);
+    let shares = triangles.chunks(share).zip(specs.chunks_mut(share));
+    let some = |(tris, out): (&[[u32; 3]], &mut [u8])| {
+        for (corners, slot) in tris.iter().zip(out) {
+            *slot = spec_of(corners.map(|corner| points[corner as usize]), light, eye, strength, shininess);
+        }
+    };
+    match triangles.len() < ALONE || workers < 2 {
+        true => shares.for_each(some),
+        false => std::thread::scope(|scope| shares.for_each(|share| drop(scope.spawn(move || some(share))))),
+    }
+    specs
+}
+
+/// One triangle's Blinn-Phong specular intensity (`0..=255`).
+fn spec_of([a, b, c]: [[f32; 3]; 3], light: [f32; 3], eye: [f32; 3], strength: f32, shininess: f32) -> u8 {
+    let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+    let up = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let n_len = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+    if n_len <= 0.0 {
+        return 0;
+    }
+    let n = up.map(|p| p / n_len);
+    let mid = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
+    let to_eye = [eye[0] - mid[0], eye[1] - mid[1], eye[2] - mid[2]];
+    let v_len = (to_eye[0] * to_eye[0] + to_eye[1] * to_eye[1] + to_eye[2] * to_eye[2]).sqrt();
+    if v_len <= 0.0 {
+        return 0;
+    }
+    let half = [light[0] + to_eye[0] / v_len, light[1] + to_eye[1] / v_len, light[2] + to_eye[2] / v_len];
+    let h_len = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
+    if h_len <= 0.0 {
+        return 0;
+    }
+    let ndh = ((n[0] * half[0] + n[1] * half[1] + n[2] * half[2]).abs() / h_len).min(1.0);
+    (ndh.powf(shininess.max(1.0)) * strength.clamp(0.0, 2.0) * 255.0).min(255.0) as u8
 }
 
 /// What a core binned for the bands: the triangles and edges touching each, and those with a
@@ -640,12 +687,17 @@ fn fill_band(piece: &Piece, shown: &[Corner], sorted: &[Sorted], size: [usize; 2
     }
     let wide = size[0];
     let shaded = piece.shades.len() >= piece.triangles.len();
-    if !piece.colors.is_empty() {
+    let has_spec = piece.specs.len() >= piece.triangles.len();
+    if let Some(tex) = piece.texture.filter(|_| !piece.uvs.is_empty() && piece.ink >> 24 != 0) {
+        each_tri(sorted, rows.number, |number| whole_textured(piece, number, shown, tex, wide, rows));
+    } else if !piece.colors.is_empty() {
         each_tri(sorted, rows.number, |number| whole_blend(piece, number, shown, wide, rows));
-    } else if piece.ink >> 24 == 255 && shaded {
+    } else if piece.ink >> 24 == 255 && shaded && !has_spec {
         each_tri(sorted, rows.number, |number| whole_solid::<true>(piece, number, shown, wide, rows));
-    } else if piece.ink >> 24 == 255 {
+    } else if piece.ink >> 24 == 255 && !has_spec {
         each_tri(sorted, rows.number, |number| whole_solid::<false>(piece, number, shown, wide, rows));
+    } else if piece.ink >> 24 == 255 {
+        each_tri(sorted, rows.number, |number| whole_solid_spec(piece, number, shown, wide, rows));
     } else if piece.ink >> 24 != 0 {
         each_tri(sorted, rows.number, |number| whole_sheer(piece, number, shown, wide, rows, needs_depth));
     }
@@ -708,6 +760,23 @@ fn whole_solid<const SHADED: bool>(piece: &Piece, number: u32, shown: &[Corner],
     fill_solid(at, || if SHADED { dimmed(piece.ink, unsafe { *piece.shades.get_unchecked(number as usize) } as u32 + 1) } else { piece.ink }, wide, rows);
 }
 
+/// Fills one unclipped opaque triangle of the mesh with specular highlight.
+#[inline]
+fn whole_solid_spec(piece: &Piece, number: u32, shown: &[Corner], wide: usize, rows: &mut Band) {
+    let (_, at) = tri_at(piece, number, shown);
+    fill_solid(at, || shaded_ink(piece, number), wide, rows);
+}
+
+/// Fills one unclipped textured triangle of the mesh (perspective-correct UVs + lighting).
+#[inline]
+fn whole_textured(piece: &Piece, number: u32, shown: &[Corner], tex: (&[u32], usize, usize), wide: usize, rows: &mut Band) {
+    let ([a, b, c], at) = tri_at(piece, number, shown);
+    let uvs = [piece.uvs[a as usize], piece.uvs[b as usize], piece.uvs[c as usize]];
+    let shade = piece.shades.get(number as usize).map_or(256, |shade| *shade as u32 + 1);
+    let spec = piece.specs.get(number as usize).copied().unwrap_or(0) as u32;
+    fill_textured(at, uvs, tex, shade, spec, wide, rows);
+}
+
 /// Fills one unclipped translucent triangle of the mesh.
 #[inline]
 fn whole_sheer(piece: &Piece, number: u32, shown: &[Corner], wide: usize, rows: &mut Band, needs_depth: bool) {
@@ -721,16 +790,30 @@ fn whole_blend(piece: &Piece, number: u32, shown: &[Corner], wide: usize, rows: 
     let ([a, b, c], at) = tri_at(piece, number, shown);
     let colors = || {
         let shade = piece.shades.get(number as usize).map_or(256, |shade| *shade as u32 + 1);
-        [dimmed(piece.colors[a as usize], shade), dimmed(piece.colors[b as usize], shade), dimmed(piece.colors[c as usize], shade)]
+        let spec = piece.specs.get(number as usize).copied().unwrap_or(0) as u32;
+        [add_spec(dimmed(piece.colors[a as usize], shade), spec), add_spec(dimmed(piece.colors[b as usize], shade), spec), add_spec(dimmed(piece.colors[c as usize], shade), spec)]
     };
     fill_blend(at, colors, wide, rows);
 }
 
-/// Single-colour fill shaded by triangle `number`'s brightness.
+/// Single-colour fill shaded by triangle `number`'s brightness and specular highlight.
 #[inline(always)]
 fn shaded_ink(piece: &Piece, number: u32) -> u32 {
     let shade = piece.shades.get(number as usize).map_or(256, |shade| *shade as u32 + 1);
-    dimmed(piece.ink, shade)
+    let spec = piece.specs.get(number as usize).copied().unwrap_or(0) as u32;
+    add_spec(dimmed(piece.ink, shade), spec)
+}
+
+/// Saturating-adds white specular highlight `spec` (`0..=255`) to R, G and B, preserving alpha.
+#[inline(always)]
+fn add_spec(color: u32, spec: u32) -> u32 {
+    if spec == 0 {
+        return color;
+    }
+    let r = ((color >> 16 & 255) + spec).min(255);
+    let g = ((color >> 8 & 255) + spec).min(255);
+    let b = ((color & 255) + spec).min(255);
+    (color & 0xff00_0000) | r << 16 | g << 8 | b
 }
 
 /// A colour with red, green and blue scaled by `shade`/256.
@@ -946,6 +1029,74 @@ fn blend_planes(at: &[Corner; 3], colors: [u32; 3]) -> Option<(Even, Blend)> {
     let solid = colors[0] >> 24 == 255 && colors[1] >> 24 == 255 && colors[2] >> 24 == 255;
     let alpha = if solid { Even { at: 0.0, across: 0.0, down: 0.0 } } else { part(24) };
     Some((deep, Blend { parts: [part(0), part(8), part(16), alpha, near], solid }))
+}
+
+/// Perspective-correct textured triangle rasterizer with diffuse shade and specular highlight.
+fn fill_textured(at: [Corner; 3], uvs: [[f32; 2]; 3], (tex, tw, th): (&[u32], usize, usize), shade: u32, spec: u32, wide: usize, rows: &mut Band) {
+    if tw == 0 || th == 0 {
+        return;
+    }
+    let (dx1, dy1) = (at[1][0] - at[0][0], at[1][1] - at[0][1]);
+    let (dx2, dy2) = (at[2][0] - at[0][0], at[2][1] - at[0][1]);
+    let turn = dx1 * dy2 - dx2 * dy1;
+    if turn == 0.0 {
+        return;
+    }
+    let per = 1.0 / turn;
+    let basis = [dy2 * per, -dy1 * per, -dx2 * per, dx1 * per];
+    let (x0, y0) = (at[0][0], at[0][1]);
+    let deep = Even::from_basis(x0, y0, basis, [at[0][2], at[1][2], at[2][2]]);
+    let pu = Even::from_basis(x0, y0, basis, [0, 1, 2].map(|c| uvs[c][0] * at[c][3]));
+    let pv = Even::from_basis(x0, y0, basis, [0, 1, 2].map(|c| uvs[c][1] * at[c][3]));
+    let pw = Even::from_basis(x0, y0, basis, [at[0][3], at[1][3], at[2][3]]);
+    let (tw_f, th_f) = (tw as f32, th as f32);
+    scan_tri(at, wide, rows, |row, line, from, to, rows| {
+        let (x, y) = (from as f32, row as f32);
+        let (mut z, mut u, mut v, mut w) = (deep.in_pixel(x, y), pu.in_pixel(x, y), pv.in_pixel(x, y), pw.in_pixel(x, y));
+        let pixels = unsafe { rows.pixels.get_unchecked_mut(line + from..line + to) };
+        let depth = unsafe { rows.depth.get_unchecked_mut(line + from..line + to) };
+        draw_tex_span(pixels, depth, (tex, tw, th, tw_f, th_f), shade, spec, (&mut z, deep.across), (&mut u, pu.across), (&mut v, pv.across), (&mut w, pw.across));
+        true
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn draw_tex_span(
+    pixels: &mut [u32],
+    depth: &mut [f32],
+    (tex, tw, th, tw_f, th_f): (&[u32], usize, usize, f32, f32),
+    shade: u32,
+    spec: u32,
+    (z, dz): (&mut f32, f32),
+    (u, du): (&mut f32, f32),
+    (v, dv): (&mut f32, f32),
+    (w, dw): (&mut f32, f32),
+) {
+    for (pixel, kept) in pixels.iter_mut().zip(depth) {
+        if *z < *kept {
+            put_texel(pixel, kept, *z, tex, (tw, th, tw_f, th_f), (*u, *v, *w), shade, spec);
+        }
+        (*z, *u, *v, *w) = (*z + dz, *u + du, *v + dv, *w + dw);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn put_texel(pixel: &mut u32, kept: &mut f32, z: f32, tex: &[u32], (tw, th, tw_f, th_f): (usize, usize, f32, f32), (u, v, w): (f32, f32, f32), shade: u32, spec: u32) {
+    let inv = if w > 0.0 { 1.0 / w } else { 0.0 };
+    let tx = (((u * inv).rem_euclid(1.0) * tw_f) as usize).min(tw - 1);
+    let ty = (((v * inv).rem_euclid(1.0) * th_f) as usize).min(th - 1);
+    let texel = unsafe { *tex.get_unchecked(ty * tw + tx) };
+    if texel >> 24 == 0 {
+        return;
+    }
+    let lit = add_spec(dimmed(texel, shade), spec);
+    if lit >> 24 == 255 {
+        (*pixel, *kept) = (lit, z);
+    } else {
+        *pixel = Color(lit).over(*pixel, 255);
+    }
 }
 
 /// A row span in one opaque colour: written where nothing nearer is, updating depth.
@@ -1167,13 +1318,20 @@ fn inside(side: &[f32; 4], at: &[f32]) -> f32 {
 fn cut_to_fit(piece: &Piece, number: u32, [wide, high]: [usize; 2], rows: &mut Band, needs_depth: bool) {
     let (corners, size) = (piece.triangles[number as usize], [wide as f32, high as f32]);
     let shade = piece.shades.get(number as usize).map_or(256, |shade| *shade as u32 + 1);
-    let colour = |point: u32| dimmed(piece.colors.get(point as usize).copied().unwrap_or(piece.ink), shade);
-    let with_colour = |point: u32| {
-        let (at, colour) = (loose(piece, point), colour(point));
-        [at[0], at[1], at[2], at[3], (colour & 255) as f32, (colour >> 8 & 255) as f32, (colour >> 16 & 255) as f32, (colour >> 24) as f32]
+    let spec = piece.specs.get(number as usize).copied().unwrap_or(0) as u32;
+    let textured = piece.texture.filter(|_| !piece.uvs.is_empty() && piece.ink >> 24 != 0);
+    let colour = |point: u32| add_spec(dimmed(piece.colors.get(point as usize).copied().unwrap_or(piece.ink), shade), spec);
+    let with_attr = |point: u32| {
+        let at = loose(piece, point);
+        if textured.is_some() {
+            let uv = piece.uvs[point as usize];
+            return [at[0], at[1], at[2], at[3], uv[0], uv[1], 0.0, 255.0];
+        }
+        let c = colour(point);
+        [at[0], at[1], at[2], at[3], (c & 255) as f32, (c >> 8 & 255) as f32, (c >> 16 & 255) as f32, (c >> 24) as f32]
     };
     let (mut kept, mut count) = ([[0.0f32; 8]; 8], 3);
-    kept[..3].copy_from_slice(&corners.map(with_colour));
+    kept[..3].copy_from_slice(&corners.map(with_attr));
     for side in sides(size) {
         (kept, count) = cut_by(&kept[..count], side);
     }
@@ -1185,10 +1343,16 @@ fn cut_to_fit(piece: &Piece, number: u32, [wide, high]: [usize; 2], rows: &mut B
     let coloured = |at: &Loose| (at[7] as u32) << 24 | (at[6] as u32) << 16 | (at[5] as u32) << 8 | at[4] as u32;
     for next in 2..count {
         let three = [&kept[0], &kept[next - 1], &kept[next]];
-        let (at, colours) = (three.map(shown), three.map(coloured));
+        let at = three.map(shown);
         if facing(&at, piece.one_sided).is_none() {
             continue;
         }
+        if let Some(tex) = textured {
+            let uvs = three.map(|v| [v[4], v[5]]);
+            fill_textured(at, uvs, tex, shade, spec, wide, rows);
+            continue;
+        }
+        let colours = three.map(coloured);
         if !piece.colors.is_empty() {
             fill_blend(at, || colours, wide, rows);
         } else if colours[0] >> 24 == 255 {
@@ -1248,7 +1412,7 @@ mod tests {
     }
 
     fn piece<'a>(points: &'a [[f32; 3]], triangles: &'a [[u32; 3]], to_view: Matrix, ink: u32) -> Piece<'a> {
-        Piece { points, colors: &[], triangles, shades: &[], lines: &[], to_view, ink, edges: 0, one_sided: false }
+        Piece { points, colors: &[], uvs: &[], texture: None, triangles, shades: &[], specs: &[], lines: &[], to_view, ink, edges: 0, one_sided: false }
     }
 
     /// The image of some meshes, drawn on so many cores.

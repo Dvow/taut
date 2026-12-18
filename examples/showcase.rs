@@ -7,8 +7,8 @@
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 use taut::{
-    Align, Camera, Chart, CodeEditor, Color, Column, Date, Drawing, Field, Flow, Font, Graph, Inspector, Key, Length, Markdown, Mesh, MeshInstance, Mods, Node, Paper, Path, Pen, Role, Selection,
-    Series, Spring, Syntax, Table, Theme, Time, Ui, Window, geom::rect,
+    Align, Camera, Chart, CodeEditor, Color, Column, Date, Drawing, Field, Flow, Font, Graph, Inspector, Key, Length, Markdown, Mesh, MeshInstance, Mods, Node, Paper, Path, Pen, RichDoc, Role,
+    Selection, Series, Shadow, Spring, Syntax, Table, Theme, Time, TimelineTrack, Ui, Window, geom::rect,
 };
 
 #[derive(Clone, Copy)]
@@ -66,7 +66,7 @@ const PALETTES: [Palette; 4] = [
     },
 ];
 
-const TABS: [&str; 6] = ["3D & Springs", "Charts & 10k", "Node Graph", "Code & Inspect", "Widgets & PDF", "Vector & SVG"];
+const TABS: [&str; 7] = ["3D & Springs", "Charts & 10k", "Node Graph", "Code & Inspect", "Widgets & PDF", "Vector & SVG", "Studio Lab"];
 const SCULPTURES: [&str; 3] = ["Torus Knot", "DNA Helix", "Crystal Star"];
 const GRID: usize = 38;
 const KNOT_SEGS: usize = 108;
@@ -256,6 +256,15 @@ struct Showcase {
     strokes: Vec<(Color, Vec<[f32; 2]>)>,
     drawing_now: bool,
     devtools: bool,
+    // Studio Lab tab state
+    lab_knob: f32,
+    lab_xy: [f32; 2],
+    lab_curve: Vec<[f32; 2]>,
+    lab_playhead: f32,
+    lab_tracks: Vec<TimelineTrack>,
+    lab_inset_shadow: bool,
+    lab_order: Vec<&'static str>,
+    lab_doc: RichDoc,
 }
 
 impl Showcase {
@@ -335,6 +344,18 @@ impl Showcase {
             strokes: Vec::new(),
             drawing_now: false,
             devtools: false,
+            lab_knob: 0.35,
+            lab_xy: [0.65, 0.72],
+            lab_curve: vec![[0.0, 0.15], [0.35, 0.85], [0.7, 0.45], [1.0, 0.92]],
+            lab_playhead: 1.4,
+            lab_tracks: vec![
+                TimelineTrack::new("Opacity", PALETTES[0].primary, vec![0.4, 1.8, 3.2]),
+                TimelineTrack::new("Scale", PALETTES[0].secondary, vec![0.8, 2.5]),
+                TimelineTrack::new("Glow", PALETTES[0].tertiary, vec![0.2, 1.4, 2.9, 3.7]),
+            ],
+            lab_inset_shadow: false,
+            lab_order: vec!["Bloom Pass", "Frosted Glass", "Spring Physics", "50k Tile Grid"],
+            lab_doc: RichDoc::from_plain("Editable WYSIWYG rich text\nTry Ctrl+B, Ctrl+I, Ctrl+1, or the toolbar above."),
         };
         for i in 0..12 {
             let (nx, ny) = (app.next_rand(), app.next_rand());
@@ -830,7 +851,7 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     ui.wake_after(Duration::from_millis(8));
 
     // Global hotkeys (only when no text/code box is focused).
-    let typing = app.tab == 3 || app.tab == 4;
+    let typing = app.tab == 3 || app.tab == 4 || app.tab == 6;
     if !typing {
         if ui.key(Key::Space, Mods::NONE) {
             app.paused = !app.paused;
@@ -1240,7 +1261,8 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
             2 => room_node_graph(ui, app, pal, room_blur, slide_y, zen_vis),
             3 => room_code_and_inspector(ui, app, pal, room_blur, slide_y, zen_vis),
             4 => room_widgets_and_pdf(ui, app, pal, room_blur, slide_y, zen_vis),
-            _ => room_vector_and_svg(ui, app, pal, emblem, room_blur, slide_y, zen_vis),
+            5 => room_vector_and_svg(ui, app, pal, emblem, room_blur, slide_y, zen_vis),
+            _ => room_studio_lab(ui, app, pal, room_blur, slide_y, zen_vis),
         });
     }
 }
@@ -1715,6 +1737,74 @@ fn build_pdf_snapshot(app: &Showcase) -> Vec<u8> {
     paper.link(rect(64.0, 310.0, 200.0, 20.0), "https://github.com/Dvow/taut");
     paper.text("Generated with zero third-party crates by taut::Paper", 64.0, 316.0, Font::new(11.0), Color::rgb(0x2563eb));
     paper.to_pdf()
+}
+
+fn room_studio_lab(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, slide_y: f32, vis: f32) {
+    let t = ui.theme;
+    ui.row().grow().pad((18.0, 70.0, 18.0, 18.0)).gap(14.0).offset(0.0, slide_y).opacity(vis.clamp(0.0, 1.0)).with(|ui| {
+        // Left column: Creative controls + Timeline + WYSIWYG Rich Editor
+        glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).scroll().with(|ui| {
+            ui.row().align(Align::Spread, Align::Center).with(|ui| {
+                ui.text("CREATIVE CONTROLS & WYSIWYG", t.small_font.bold(), pal.primary);
+                ui.text("Press F12 for live DevTools", t.small_font, Color::rgba(255, 255, 255, 130));
+            });
+            ui.row().gap(14.0).align(Align::Start, Align::Center).with(|ui| {
+                ui.column().gap(4.0).align(Align::Center, Align::Center).with(|ui| {
+                    ui.knob(&mut app.lab_knob, -1.0..=1.0, 0.35);
+                    ui.text(&format!("Tilt {:.0}°", app.lab_knob * 24.0), t.small_font, Color::rgba(255, 255, 255, 175));
+                });
+                ui.xy_pad(&mut app.lab_xy, 92.0);
+                ui.curve_editor(&mut app.lab_curve, 220.0, 92.0);
+            });
+            ui.timeline(&mut app.lab_playhead, 4.0, &mut app.lab_tracks, 108.0);
+            ui.rich_toolbar(&mut app.lab_doc);
+            ui.rich_editor(&mut app.lab_doc, 130.0);
+        });
+
+        // Right column: Per-corner radii / border_sides / shadow_with / 2D transform + Reorder + 50k Tile Grid
+        glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).with(|ui| {
+            ui.row().align(Align::Spread, Align::Center).with(|ui| {
+                ui.text("STYLING, REORDER & 50K TILE GRID", t.small_font.bold(), pal.secondary);
+                if ui.button(if app.lab_inset_shadow { "Shadow: Inset" } else { "Shadow: Glow" }).clicked {
+                    app.lab_inset_shadow = !app.lab_inset_shadow;
+                }
+            });
+            let sh = if app.lab_inset_shadow { Shadow::inset(12.0, pal.primary.with_alpha(0.65)) } else { Shadow::glow(14.0, pal.primary.with_alpha(0.50)) };
+            ui.row().w(Length::Grow(1.0)).h(Length::Px(74.0)).align(Align::Center, Align::Center).with(|ui| {
+                ui.row()
+                    .size(220.0, 48.0)
+                    .pad(10.0)
+                    .align(Align::Center, Align::Center)
+                    .radii((18.0, 4.0, 18.0, 4.0))
+                    .fill(pal.panel.with_alpha(0.88))
+                    .border_sides(pal.primary, (4.0, 1.0, 1.0, 1.0))
+                    .shadow_with(sh)
+                    .scale(0.92 + app.lab_xy[1] * 0.16)
+                    .rotate(app.lab_knob * 18.0)
+                    .with(|ui| {
+                        ui.text("radii · border_sides · transform", t.small_font.bold(), Color::WHITE);
+                    });
+            });
+
+            ui.reorder_list(&mut app.lab_order, 30.0, 5.0, |ui, idx, name, lifted| {
+                let bg = if lifted { pal.primary.with_alpha(0.32) } else { pal.bg.with_alpha(0.55) };
+                ui.row().grow().pad((10.0, 4.0)).gap(8.0).align(Align::Start, Align::Center).radius(7.0).fill(bg).border(Color::rgba(255, 255, 255, 26), 1.0).with(|ui| {
+                    ui.text(&format!("≡  {}.", idx + 1), t.small_font, pal.primary);
+                    ui.text(name, t.small_font.bold(), Color::WHITE);
+                });
+            });
+
+            ui.text("50,000 Virtualized Responsive Tiles (scroll!)", t.small_font.bold(), pal.tertiary);
+            ui.column().grow().scroll().radius(8.0).fill(pal.bg.with_alpha(0.45)).pad(6.0).with(|ui| {
+                ui.tile_grid(50_000, 96.0, 46.0, 6.0, |ui, idx, w| {
+                    let accent = [pal.primary, pal.secondary, pal.tertiary][idx % 3];
+                    ui.row().size(w, 46.0).pad((8.0, 6.0)).align(Align::Start, Align::Center).radius(7.0).fill(pal.panel.with_alpha(0.72)).border_sides(accent, (3.0, 0.0, 0.0, 0.0)).with(|ui| {
+                        ui.text(&format!("#{idx:05}"), t.small_font.bold(), Color::WHITE);
+                    });
+                });
+            });
+        });
+    });
 }
 
 fn main() {

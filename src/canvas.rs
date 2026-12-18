@@ -143,15 +143,6 @@ impl<'a> Canvas<'a> {
         self.with_clip(area, draw);
     }
 
-    /// Whether this canvas records for the GPU (marks the GPU pass as needing CPU fallback).
-    pub(crate) fn gpu_fallback(&mut self) -> bool {
-        #[cfg(feature = "gpu-draw")]
-        if let Some(list) = self.list.as_deref_mut() {
-            list.failed = true;
-            return true;
-        }
-        false
-    }
     /// The window pixels covered by box `r` (units), matching `rounded_picture`.
     pub(crate) fn backdrop_rect(&self, r: Rect) -> [i32; 4] {
         let s = self.scale;
@@ -159,6 +150,10 @@ impl<'a> Canvas<'a> {
     }
     /// Whether this canvas's buffer and clip completely cover window pixels `area`.
     pub(crate) fn covers_rect(&self, [x0, y0, x1, y1]: [i32; 4]) -> bool {
+        #[cfg(feature = "gpu-draw")]
+        if self.list.is_some() {
+            return false;
+        }
         let [cx0, cy0, cx1, cy1] = self.clip;
         x0 >= self.origin.0 && y0 >= self.origin.1 && x1 <= self.origin.0 + self.width && y1 <= self.origin.1 + self.height && x0 >= cx0 && y0 >= cy0 && x1 <= cx1 && y1 <= cy1
     }
@@ -188,6 +183,11 @@ impl<'a> Canvas<'a> {
         let rect_px = self.backdrop_rect(r);
         let cr = if rad > 0.0 { (rad.ceil() as i32 + 1).min((rect_px[3] - rect_px[1]) / 2 + 1) } else { 0 };
         let (covered, span) = (corners(rect_px, rad), (x1 - x0) as usize);
+        #[cfg(feature = "gpu-draw")]
+        if let Some(list) = self.list.as_deref_mut() {
+            let masked = mask_blurred_patch(src, area, [x0, y0, x1, y1], rect_px, cr, covered);
+            return list.pixels(&masked, span, [x0, y0], self.clip);
+        }
         for y in y0..y1 {
             let from = (y - ay0) as usize * aw + (x0 - ax0) as usize;
             let srow = &src[from..from + span];
@@ -1263,6 +1263,18 @@ impl<'a> Canvas<'a> {
         let (inv_sx, inv_sy) = (1.0 / scale_xy[0], 1.0 / scale_xy[1]);
         let (cx, cy, ox, oy) = (center_px[0], center_px[1], src_area[0] as f32, src_area[1] as f32);
         let (dux, duy) = (cos * inv_sx, -sin * inv_sy);
+        #[cfg(feature = "gpu-draw")]
+        if let Some(list) = self.list.as_deref_mut() {
+            let (pw, ph) = ((right - left) as usize, (bottom - top) as usize);
+            let mut patch = vec![0u32; pw * ph];
+            for (ry, y) in (top..bottom).enumerate() {
+                let (dy, dx0) = ((y as f32 + 0.5) - cy, (left as f32 + 0.5) - cx);
+                let ux = (dx0 * cos + dy * sin) * inv_sx + cx - ox - 0.5;
+                let uy = (-dx0 * sin + dy * cos) * inv_sy + cy - oy - 0.5;
+                blit_transformed_row(&mut patch[ry * pw..(ry + 1) * pw], src, sw, sh, [ux, uy], [dux, duy]);
+            }
+            return list.pixels(&patch, pw, [left, top], self.clip);
+        }
         for y in top..bottom {
             let dy = (y as f32 + 0.5) - cy;
             let dx0 = (left as f32 + 0.5) - cx;
@@ -1501,6 +1513,23 @@ fn fill_outer_shadow_row(row: &mut [u32], left: i32, py: f32, shape: [f32; 4], r
             *dst = blend.over(*dst, cov);
         }
     }
+}
+
+/// Packs rounded-corner masked blurred pixels into a tight premultiplied patch for `gpu-draw`.
+#[cfg(feature = "gpu-draw")]
+fn mask_blurred_patch(src: &[u32], [ax0, ay0, ax1, _]: [i32; 4], [x0, y0, x1, y1]: [i32; 4], rect_px: [i32; 4], cr: i32, covered: impl Fn(i32, i32) -> u32) -> Vec<u32> {
+    let (aw, span) = ((ax1 - ax0) as usize, (x1 - x0) as usize);
+    let mut masked = vec![0u32; span * (y1 - y0) as usize];
+    for (ry, y) in (y0..y1).enumerate() {
+        let from = (y - ay0) as usize * aw + (x0 - ax0) as usize;
+        let (srow, drow) = (&src[from..from + span], &mut masked[ry * span..(ry + 1) * span]);
+        if cr == 0 || (y >= rect_px[1] + cr && y < rect_px[3] - cr) {
+            drow.copy_from_slice(srow);
+            continue;
+        }
+        drow.iter_mut().zip(srow).enumerate().for_each(|(i, (d, &px))| *d = between(0, px, covered(x0 + i as i32, y)));
+    }
+    masked
 }
 
 fn blit_transformed_row(row: &mut [u32], src: &[u32], sw: i32, sh: i32, [mut ux, mut uy]: [f32; 2], [dux, duy]: [f32; 2]) {

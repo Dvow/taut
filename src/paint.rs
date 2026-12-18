@@ -304,9 +304,6 @@ pub(crate) fn draw_transform(painter: &mut Painter<'_>, seen: &[VisibleBox], at:
         return at + 1;
     }
     let Some(end) = transform_ends_of(seen, at) else { return at + 1 };
-    if canvas.gpu_fallback() {
-        return end + 1;
-    }
     let Some(tf) = painter.tree.transform_of(step.at) else { return at + 1 };
     let (scale, dst_area) = (canvas.scale(), canvas.pixels_of(step.area));
     let vis = canvas.within_clip(dst_area);
@@ -363,9 +360,6 @@ pub(crate) fn draw_transform(painter: &mut Painter<'_>, seen: &[VisibleBox], at:
 pub(crate) fn backdrop_blur(painter: &mut Painter<'_>, seen: &[VisibleBox], at: usize, canvas: &mut Canvas<'_>) {
     thread_local! {
         static CACHE: std::cell::RefCell<BlurCache> = std::cell::RefCell::new(BlurCache::default());
-    }
-    if canvas.gpu_fallback() {
-        return;
     }
     let (spec, r, scale) = (&painter.tree.specs[seen[at].at as usize], seen[at].rect, canvas.scale());
     let [win_w, win_h] = painter.tree.places[PAGE as usize].dim.map(|side| (side * scale).round() as i32);
@@ -905,7 +899,7 @@ impl Painter<'_> {
             Content::Animation { animation, frame, keep } => self.draw_animation(animation, frame, keep, inside, spec.radius, canvas),
             // A box with a solid fill, square corners and no border gets its scene drawn on
             // that colour and copied as is; any other has it blended over the box.
-            Content::Scene { scene } => self.scenes.show(scene, inside, (spec.fill.a() == 255 && spec.radius == 0.0 && spec.border_width == 0.0).then_some(spec.fill), canvas),
+            Content::Scene { scene } => self.scenes.show(scene, inside, (spec.fill.a() == 255 && spec.radius == 0.0 && spec.border_width == 0.0).then_some(spec.fill), self.pictures, canvas),
             // The app's own shape, clipped to its box.
             Content::Shape { shape } => self.draw_shape(shape, inside, r, canvas),
             _ => {}
@@ -1545,7 +1539,7 @@ mod gpu_tests {
     }
 
     #[test]
-    fn backdrop_blur_falls_back_cleanly_on_gpu() {
+    fn backdrop_blur_draws_as_gpu_patch_without_fallback() {
         let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
         ui.resize(Size { w: 160.0, h: 100.0 }, 1.0);
         ui.run(&mut |ui| {
@@ -1554,11 +1548,11 @@ mod gpu_tests {
         let mut list = DrawList::default();
         list.begin([160, 100]);
         ui.paint(&mut Canvas::recording(&mut list, 160, 100, (0, 0), 1.0));
-        assert!(list.failed, "backdrop_blur must request CPU fallback when recording for GPU");
+        assert!(!list.failed && list.quads.iter().any(|q| q.rows[5][0] == PATCH));
     }
 
     #[test]
-    fn extra_styles_and_transforms_record_or_fallback_cleanly_on_gpu() {
+    fn extra_styles_and_transforms_record_as_gpu_patches_without_fallback() {
         let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
         ui.resize(Size { w: 200.0, h: 120.0 }, 1.0);
         ui.run(&mut |ui| {
@@ -1575,12 +1569,12 @@ mod gpu_tests {
         ui.paint(&mut Canvas::recording(&mut list, 200, 120, (0, 0), 1.0));
         assert!(!list.failed && list.quads.iter().any(|q| q.rows[5][0] == PATCH));
 
-        // Transformed boxes request CPU fallback cleanly under gpu-draw.
+        // Transformed boxes upload their transformed patch directly to the GPU without fallback.
         ui.run(&mut |ui| {
             ui.el().size(80.0, 40.0).fill(Color::WHITE).rotate(15.0).show();
         });
         list.begin([200, 120]);
         ui.paint(&mut Canvas::recording(&mut list, 200, 120, (0, 0), 1.0));
-        assert!(list.failed);
+        assert!(!list.failed && list.quads.iter().any(|q| q.rows[5][0] == PATCH));
     }
 }

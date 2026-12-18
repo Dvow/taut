@@ -1170,7 +1170,7 @@ impl El<'_> {
     /// Holds a 3D scene: triangle meshes ([`Ui::add_mesh`]), each placed as `shown` says, seen
     /// from `view`. It fills the box at any size, and redraws only when something changed.
     pub fn scene(self, view: &Camera, shown: &[MeshInstance]) -> Self {
-        let scene = self.ui.scenes.note(view, shown);
+        let scene = self.ui.scenes.note(view, shown, &self.ui.pictures);
         self.holds(Content::Scene { scene })
     }
     /// Holds an image, at its pixel size unless a size is set after this.

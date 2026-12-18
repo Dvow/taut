@@ -134,6 +134,7 @@ impl Ui {
             let raw = ((top_y - state.list_top) / stride).round() as isize;
             state.target = raw.clamp(0, items.len().saturating_sub(1) as isize) as usize;
             self.set_cursor(Cursor::Move);
+            self.follow_pointer();
             return None;
         }
         let target = state.target;

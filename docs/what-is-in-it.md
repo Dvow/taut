@@ -35,6 +35,8 @@ Every feature, by area. Gaps: [what is missing](what-is-missing.md). Calls: the
 - **Overlays:** file dialog, tooltips, dialogs, command palette, toasts, popovers, splitters.
 - **Web and mobile:** breadcrumbs, steps, pagination, tags and tag input, ratings, search box,
   split button, avatar, card, banner, shortcut labels, loading placeholders.
+- **Creative & audio:** rotary knob (`ui.knob`), 2D XY pad (`ui.xy_pad`), interactive spline curve
+  editor (`ui.curve_editor`), multi-track keyframe timeline (`ui.timeline`).
 - **Status:** progress bars, spinners, sparklines.
 - Any part can be disabled.
 
@@ -101,7 +103,9 @@ Popovers anchored to their button.
   (`ui.check_spelling`), all told to readers; cost is the visible lines.
 - **Inspector:** an app value as name/editor rows; folding sections, editable lists, filter,
   changed marks, reset, undo, several values at once.
-- **Rich text:** styled pieces with links, icons and pictures in one wrapping paragraph.
+- **Rich text:** styled pieces with links, icons and pictures in one wrapping paragraph; editable
+  WYSIWYG rich text (`RichDoc`, `ui.rich_toolbar`, `ui.rich_editor`) with bold, italic, underline,
+  strike, inline code, headings, quotes, bullets, clipboard and undo/redo.
 - **Markdown:** CommonMark plus GitHub tables, task lists and strikethrough; highlighted code
   that scrolls sideways, app pictures, any nesting depth; Hebrew and Arabic right to left, with
   list markers, quote bars and code naming its language at the right (as GitHub has them);
@@ -221,8 +225,9 @@ Popovers anchored to their button.
   same however long it has played, and a seek back is exact for any number of events. Drawing
   cost is bounded by file length. Windows' system fonts are read a glyph at a time, `CFF` and
   `CFF2` ones too (a page of CJK text peaks at 6 MB, not 51; in a `CFF` font at 7 MB, not 18).
-- 3D meshes: filled, lit, coloured or outlined, with depth; all CPU cores, only on change; a
-  million triangles in about 14 ms at 1920×1080.
+- 3D meshes: filled, lit, vertex-coloured, perspective-correct UV textured (`set_mesh_uvs`,
+  `MeshInstance::textured`), Blinn-Phong specular (`MeshInstance::specular`), or outlined, with
+  depth; all CPU cores, only on change; a million triangles in ~7–14 ms at 1920×1080.
 - PDF: pages up to 200 inches, shapes, searchable shaped text with subset fonts (as their
   licences allow), colour emoji (`emoji`), pictures with their colour profiles, links, Markdown
   layout.
@@ -297,8 +302,9 @@ Popovers anchored to their button.
 
 ## Input and accessibility
 
-- **Keyboard:** Tab order, Enter and Space, arrows for menus, sliders and spatial focus; radio
-  groups and tab rows are one stop each.
+- **Keyboard & gamepad:** Tab order, Enter and Space, arrows for menus, sliders and spatial focus;
+  radio groups and tab rows are one stop each; `ui.gamepad_button` and dynamic XInput
+  `ui.poll_gamepad()` for controller navigation.
 - **Touch** (`touch`; Windows, X11, Wayland, iOS, Android): tap, long press, inertial scrolling, pinch zoom;
   pens with pressure, tilt and eraser; touchpad pinch.
 - **Screen readers** (UI Automation, AT-SPI, NSAccessibility, UIAccessibility, Android's `AccessibilityNodeProvider`): role, name, state, position and shortcut for every
@@ -314,7 +320,8 @@ Popovers anchored to their button.
 - `Surface`: draw into memory for any renderer, as a transparent overlay, or in tests;
   `ui.wants_pointer()` and `ui.wants_keyboard()` split input with the host.
 - Layers for Direct3D 9, 11 and 12, OpenGL, OpenGL ES, Vulkan and Metal; `Surface::upload` for
-  any other renderer's texture upload; a DLL with a C interface.
+  any other renderer's texture upload; a DLL with a C interface (`examples/overlay.rs` and
+  `include/taut.h`).
 - A whole desktop on a pixel buffer, pointer drawn by the library: a mouse move at 1280×720
   redraws about 0.1% of the screen in about 50 µs.
 - `testing::Trial`: a window with no screen, driven as a user would; parts found as a screen
