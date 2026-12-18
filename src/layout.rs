@@ -156,15 +156,8 @@ pub(crate) enum Content {
 }
 
 impl Content {
-    /// What layout reads of it besides the text: font, and whether it wraps.
-    pub fn shape(&self) -> Option<(Font, bool)> {
-        match *self {
-            Content::Text { font, wrap, .. } => Some((font, wrap)),
-            _ => None,
-        }
-    }
-    /// The same as a hash: equal for equal font and wrapping, 0 for non-text.
-    #[inline]
+    /// What layout reads of it besides the text: font and wrapping, as a hash; 0 for non-text.
+    #[inline(always)]
     pub fn shape_key(&self) -> u64 {
         let Content::Text { font, wrap, .. } = *self else { return 0 };
         mix(Part::Text as u64, (font.face.number() as u64) << 40 | (font.size.to_bits() as u64) << 8 | (font.decoration as u64) << 3 | wrap as u64)
@@ -276,6 +269,23 @@ pub(crate) struct Sticks {
     pub past: fn(u8, Rect) -> Rect,
 }
 pub(crate) static STICKING: Sticks = Sticks { shift: Tree::sticky_shift, over: Tree::stuck_over, pin: crate::visible_boxes::Lying::pin_past, past: crate::visible_boxes::past };
+
+/// What only grids need: measuring and seating their columns and rows. Set by the first grid
+/// ([`El::flow`](crate::El::flow)) and reached by nothing else: a program without one does not
+/// carry it.
+pub(crate) struct GridHooks {
+    pub measure: fn(&mut Tree, u32, usize, usize) -> f32,
+    pub seat: fn(&mut Tree, u32, usize, usize),
+}
+pub(crate) static GRID_HOOKS: GridHooks = GridHooks { measure: Tree::measure_tracks, seat: Tree::seat_grid };
+
+/// What only wrapping rows need: measuring and seating their lines. Set by the first wrapping row
+/// ([`El::flow`](crate::El::flow)) and reached by nothing else.
+pub(crate) struct WrapHooks {
+    pub measure: fn(&mut Tree, u32, usize) -> f32,
+    pub seat: fn(&mut Tree, u32, usize),
+}
+pub(crate) static WRAP_HOOKS: WrapHooks = WrapHooks { measure: Tree::measure_lines, seat: Tree::seat_lines };
 
 /// Whether any value in a frame is NaN: then the frame is unequal even to itself.
 #[cfg(debug_assertions)]
@@ -398,13 +408,16 @@ impl Frame {
         ];
         PARTS.iter().fold(0, |sum, part| sum ^ mix(*part as u64, self.part(*part)))
     }
+    #[inline(always)]
     fn pad_before(&self, axis: usize) -> f32 {
         if axis == 0 { self.pad.left } else { self.pad.top }
     }
+    #[inline(always)]
     fn pad_along(&self, axis: usize) -> f32 {
         if axis == 0 { self.pad.horizontal() } else { self.pad.vertical() }
     }
     /// Whether children follow one another along this axis.
+    #[inline(always)]
     fn flows(&self, axis: usize) -> bool {
         matches!((self.flow, axis), (Flow::Row, 0) | (Flow::Column, 1))
     }
@@ -451,6 +464,171 @@ impl Spec {
     }
 }
 
+/// Clears a leaf box's container outputs along `AXIS` without touching `Scratch`.
+#[inline(always)]
+fn reset_leaf<const AXIS: usize>(place: &mut Place) {
+    place.taken_up[AXIS] = 0.0;
+    if AXIS == 1 {
+        place.bands = [0.0; 2];
+    }
+}
+
+/// Gives box `i` its size and position along `AXIS` from its parent's room. (A root keeps what
+/// it was given; grids and wrapping rows seat their own children.)
+#[inline(always)]
+fn seat_box<const AXIS: usize>(i: usize, has_special: bool, specs: &[Spec], places: &mut [Place], scratch: &mut [Scratch]) {
+    let frame = &specs[i].frame;
+    let parent = frame.parent as usize;
+    let Some(around) = specs.get(parent).map(|spec| &spec.frame) else { return };
+    if has_special && matches!(around.flow, Flow::Grid(_) | Flow::Wrap) {
+        return;
+    }
+    let up = &mut scratch[parent];
+    let fit = places[i].fit[AXIS];
+    if around.flows(AXIS) {
+        // In sequence: at the pen, which then advances.
+        let dim = match frame.size[AXIS] {
+            Length::Grow(weight) if !around.scroll[AXIS] => (up.spare * weight / up.shares.max(f32::MIN_POSITIVE)).max(frame.min[AXIS]).min(frame.max[AXIS]),
+            _ if frame.yields(AXIS) != 0 && up.over > 0.0 => fit - up.takes(3 - frame.yields(AXIS), (fit - frame.min[AXIS]).max(0.0)),
+            _ => fit,
+        };
+        let (pos, between) = (up.room + frame.nudge[AXIS], up.between);
+        up.room += dim + between;
+        (places[i].dim[AXIS], places[i].pos[AXIS]) = (dim, pos);
+        places[parent].taken_up[AXIS] += dim + around.gap;
+        // A kept-in-view box takes its height, and the gap after it, from the scrolled area.
+        if AXIS == 1 && frame.pinned & FROZEN != 0 {
+            places[parent].bands[(frame.pinned & FROZEN_BOTTOM != 0) as usize] += dim + between;
+        }
+        return;
+    }
+    // Across the flow, and in a stack: each child on its own.
+    let room = up.room;
+    let own = frame.place.map(|place| if AXIS == 0 { place.horizontal() } else { place.vertical() });
+    let how = own.unwrap_or(if AXIS == 0 && around.flow == Flow::Stack { around.along } else { around.across });
+    let fills = matches!(frame.size[AXIS], Length::Grow(_)) || (how == Align::Spread && frame.size[AXIS] == Length::Fit);
+    let keeps = around.scroll[AXIS] || matches!(frame.size[AXIS], Length::Px(_));
+    // In a box scrolling this way, a filling child is no smaller than its content.
+    let want = if fills && around.scroll[AXIS] {
+        room.max(fit)
+    } else if fills {
+        room
+    } else if keeps {
+        fit
+    } else {
+        fit.min(room)
+    };
+    let dim = want.max(frame.min[AXIS]).min(frame.max[AXIS]);
+    let spare = match how {
+        Align::Center => (room - dim) / 2.0,
+        Align::End => room - dim,
+        _ => 0.0,
+    };
+    (places[i].dim[AXIS], places[i].pos[AXIS]) = (dim, around.pad_before(AXIS) + spare + frame.nudge[AXIS]);
+    places[parent].taken_up[AXIS] = places[parent].taken_up[AXIS].max(dim);
+}
+
+/// Computes what container box `i` has for its children along `AXIS`; returns `Some((spare,
+/// weight))` only when a growing child has a min or max so `Tree::held` must run.
+#[inline(always)]
+fn share_box<const AXIS: usize>(i: usize, room: f32, specs: &[Spec], places: &mut [Place], scratch: &mut [Scratch]) -> Option<(f32, f32)> {
+    let (frame, place, s) = (&specs[i].frame, &mut places[i], &mut scratch[i]);
+    place.taken_up[AXIS] = 0.0;
+    if AXIS == 1 {
+        (place.reach, place.bands) = (Rect::EMPTY, [0.0; 2]);
+    }
+    if !frame.flows(AXIS) {
+        s.room = room;
+        return None;
+    }
+    let (count, clamped, fixed, weight) = (s.count & !CLAMPED, s.count & CLAMPED != 0, s.fixed, s.weight);
+    let gaps = frame.gap * count.saturating_sub(1) as f32;
+    let spare = (room - fixed - gaps).max(0.0);
+    // Spare room no child takes goes before the children, or between them.
+    let (mut pen, mut between) = (frame.pad_before(AXIS), frame.gap);
+    // In a scroll box too, while the content is smaller than it: a chat's few messages at the
+    // bottom. Once larger, nothing is spare.
+    match frame.along {
+        _ if weight > 0.0 => {}
+        Align::Center => pen += spare / 2.0,
+        Align::End => pen += spare,
+        Align::Spread if count > 1 => between += spare / (count - 1) as f32,
+        _ => {}
+    }
+    // How much the children overflow, where they flow this way and nothing scrolls: the
+    // shrinking ones make up for it between them.
+    s.over = if !frame.scroll[AXIS] { (fixed + gaps - room).max(0.0) } else { 0.0 };
+    (s.room, s.spare, s.shares, s.between, s.gave) = (pen, spare, weight, between, s.give);
+    // The children's reports are used up.
+    (s.count, s.fixed, s.weight, s.give) = (0, 0.0, 0.0, [0.0; 3]);
+    (clamped && weight > 0.0 && !frame.scroll[AXIS]).then_some((spare, weight))
+}
+
+/// Reports box `i`'s requested size `want` along `AXIS` up to its parent's scratch slot.
+#[inline(always)]
+fn report_up_box<const AXIS: usize>(i: usize, want: f32, specs: &[Spec], scratch: &mut [Scratch]) {
+    let frame = &specs[i].frame;
+    let parent = frame.parent as usize;
+    let Some(around) = specs.get(parent) else { return };
+    let up = &mut scratch[parent];
+    if !around.frame.flows(AXIS) {
+        up.most = up.most.max(want);
+        return;
+    }
+    up.sum += want;
+    up.count += 1;
+    // A growing box takes a share of what the others leave, by weight.
+    if let Length::Grow(weight) = frame.size[AXIS]
+        && !around.frame.scroll[AXIS]
+    {
+        up.weight += weight;
+        up.count |= if frame.min[AXIS] != 0.0 || frame.max[AXIS].is_finite() { CLAMPED } else { 0 };
+    } else {
+        up.fixed += want;
+    }
+    // A shrinking box reports how much it can give, readiest first: 3, then 2, then 1.
+    if frame.yields(AXIS) != 0 {
+        up.give[3 - frame.yields(AXIS) as usize] += (want - frame.min[AXIS]).max(0.0);
+    }
+}
+
+/// Drawn bounds of a box from its own corner, given its `Spec` and `Place` directly.
+#[inline(always)]
+fn drawn_box(spec: &Spec, place: &Place) -> Rect {
+    let (dim, frame) = (place.dim, &spec.frame);
+    let pad_out = (frame.shadow * 1.25).max(if frame.edited { 4.0 } else { 0.0 });
+    let around = if pad_out == 0.0 { rect(0.0, 0.0, dim[0], dim[1]) } else { rect(0.0, 0.0, dim[0], dim[1]).grow(pad_out) };
+    let Content::Text { wrap, .. } = spec.content else { return around };
+    let wider = if wrap || place.fit[0] <= dim[0] { 0.0 } else { (place.fit[0] - dim[0]).ceil() };
+    let (past, [up, down]) = (if frame.clip { 0.0 } else { (OVERHANG - frame.pad.left.min(frame.pad.right)).max(0.0) + wider }, lifted_box(spec, place));
+    let spill = if wrap || frame.clip || place.line_height <= dim[1] - frame.pad.vertical() { 0.0 } else { ((place.line_height - dim[1] + frame.pad.vertical()) / 2.0).ceil() };
+    if past == 0.0 && up == 0.0 && down == 0.0 && spill == 0.0 {
+        return around;
+    }
+    around.union(rect(-past, -up - spill, dim[0] + 2.0 * past, dim[1] + up + down + 2.0 * spill))
+}
+
+/// Vertical overhang of a text box's lifted glyphs beyond its padding and line slack.
+#[inline(always)]
+fn lifted_box(spec: &Spec, place: &Place) -> [f32; 2] {
+    let Content::Text { wrap, .. } = spec.content else { return [0.0; 2] };
+    if place.lift == 0.0 {
+        return [0.0; 2];
+    }
+    let over = if wrap { 0.0 } else { ((place.dim[1] - spec.frame.pad.vertical() - place.line_height) / 2.0).max(0.0) };
+    let (up, down) = (place.lift.max(0.0).ceil(), (-place.lift).max(0.0).ceil());
+    [(up - spec.frame.pad.top - over).max(0.0), (down - spec.frame.pad.bottom - over).max(0.0)]
+}
+
+/// High bit of `Scratch::count`: a growing child along this axis has a non-zero `min` or finite
+/// `max`, so `Tree::share` must run `Tree::held`.
+const CLAMPED: u32 = 1 << 31;
+
+/// Small direct-mapped cache of single-line text measurements during one horizontal `fit` pass:
+/// `(start, end, font_tag, [width, line_height, lift])` referencing `Tree::strings`. `u64::MAX`
+/// marks an empty slot.
+type TextCache = [(u32, u32, u64, [f32; 3]); 64];
+
 /// What layout computed for a box.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Place {
@@ -474,19 +652,26 @@ pub(crate) struct Place {
     /// The room its kept-in-view boxes take at its top and bottom: scrolled content shows
     /// between.
     pub bands: [f32; 2],
+}
+
+/// Per-container scratch state used only during `fit` and `place`, kept out of `Place` so leaves
+/// never touch it and `Place` stays compact in cache.
+#[derive(Clone, Copy, Default)]
+struct Scratch {
     // What its children report on the way up:
     sum: f32,
     most: f32,
-    count: f32,
+    /// Direct child count, plus `CLAMPED` if any growing child has a min or max.
+    count: u32,
     fixed: f32,
     weight: f32,
     /// How much its shrinking children can give, at each of the three readiness levels.
     give: [f32; 3],
     // What it has for its children on the way down:
-    available: f32,
+    /// Along the flow: where the next child starts (`pen`). Across it: available room.
+    room: f32,
     spare: f32,
     shares: f32,
-    pen: f32,
     between: f32,
     /// How much its children overflow its room; and how much the shrinking ones can give, as
     /// reported on the way up.
@@ -494,7 +679,7 @@ pub(crate) struct Place {
     gave: [f32; 3],
 }
 
-impl Place {
+impl Scratch {
     /// How much a child of this box shrinks with readiness `gives` and `can` to give: nothing
     /// until the readier ones have given all they can; then its share, with others as ready, of
     /// the remaining overflow.
@@ -511,6 +696,7 @@ impl Place {
 pub(crate) struct Tree {
     pub specs: Vec<Spec>,
     pub places: Vec<Place>,
+    scratch: Vec<Scratch>,
     /// All the run's text, back to back.
     pub strings: String,
     /// The lines of every wrapping text.
@@ -535,6 +721,10 @@ pub(crate) struct Tree {
     pub line_gaps: Vec<(u32, f32)>,
     /// What sticky headings need, once a box sticks (see `Sticks`).
     pub sticks: Option<&'static Sticks>,
+    /// What grids need, once a grid is described (see `GridHooks`).
+    pub grid: Option<&'static GridHooks>,
+    /// What wrapping rows need, once a wrapping row is described (see `WrapHooks`).
+    pub wrap_flow: Option<&'static WrapHooks>,
 }
 
 impl Tree {
@@ -673,9 +863,10 @@ impl Tree {
     /// The room box `at` has for its children along `axis`. (Less the scroll bar gutter:
     /// vertically the bottom one, if it scrolls sideways; horizontally the side one, if it
     /// keeps that free.)
+    #[inline]
     pub fn available(&self, at: u32, axis: usize) -> f32 {
         let frame = &self.specs[at as usize].frame;
-        let strip = if axis == 1 && self.has_bar(at, 0) || axis == 0 && frame.reserve_gutter { BAR } else { 0.0 };
+        let strip = if axis == 1 && (frame.scroll[0] || at == PAGE) && self.has_bar(at, 0) || axis == 0 && frame.reserve_gutter { BAR } else { 0.0 };
         self.places[at as usize].dim[axis] - frame.pad_along(axis) - strip
     }
     /// The part of box `at` (at `r`) its content shows in: all but those gutters.
@@ -694,25 +885,33 @@ impl Tree {
         rect(view.x, view.y + top, view.w, (view.h - top - bottom).max(0.0))
     }
     /// The room box `at`'s children take along `axis`: more than it has, in a scroll box.
+    #[inline]
     pub fn extent(&self, at: u32, axis: usize) -> f32 {
         let (frame, taken) = (&self.specs[at as usize].frame, self.places[at as usize].taken_up[axis]);
         if frame.flows(axis) { (taken - frame.gap).max(0.0) } else { taken }
     }
     /// Whether box `at` has more content along `axis` than room, so it scrolls. (The page, by
     /// more than half a unit: its children's shares may add up to a little more than it.)
+    #[inline]
     pub fn overflows(&self, at: u32, axis: usize) -> bool {
-        self.specs[at as usize].frame.scroll[axis] && self.extent(at, axis) > self.available(at, axis) || at == PAGE && self.extent(at, axis) > self.available(at, axis) + 0.5
+        let scroll = self.specs[at as usize].frame.scroll[axis];
+        if !scroll && at != PAGE {
+            return false;
+        }
+        self.extent(at, axis) > self.available(at, axis) + if scroll { 0.0 } else { 0.5 }
     }
     /// Whether box `at` scrolls along `axis`: a box set to ([`El::scroll`](crate::El::scroll)),
     /// and the page both ways. The page is laid out as a non-scrolling box, so growing children
     /// share the window as usual; only if its content still comes out larger than the window is
     /// there more to scroll to.
+    #[inline]
     pub fn scrolls(&self, at: u32, axis: usize) -> bool {
         self.specs[at as usize].frame.scroll[axis] || at == PAGE
     }
     /// Whether box `at` shows a scroll bar along `axis`: when it overflows that way, unless too
     /// thin for one: a box one text line high has no room for a horizontal bar, and scrolls by
     /// wheel (and typing).
+    #[inline]
     pub fn has_bar(&self, at: u32, axis: usize) -> bool {
         self.overflows(at, axis) && self.places[at as usize].dim[1 - axis] >= 4.0 * BAR
     }
@@ -732,33 +931,18 @@ impl Tree {
     /// line taller than its box (large text in a fixed-height part) overflows above and below
     /// alike; a wider one (large text in a fixed-width column), on either side. (So when only
     /// text changes, the redraw covers all of it: nothing of the old glyphs is left.)
+    #[inline]
     pub fn drawn(&self, at: u32) -> Rect {
-        let (spec, place) = (&self.specs[at as usize], &self.places[at as usize]);
-        let (dim, frame) = (place.dim, &spec.frame);
-        let around = rect(0.0, 0.0, dim[0], dim[1]).grow((frame.shadow * 1.25).max(if frame.edited { 4.0 } else { 0.0 }));
-        let Content::Text { wrap, .. } = spec.content else { return around };
-        // Horizontally, only where the box doesn't clip its text, and only beyond what its
-        // padding already absorbs: a button's text ends well inside the button. A line wider
-        // than an unclipped box overflows by that much, on either side, as it may be aligned to
-        // either.
-        let wider = if wrap { 0.0 } else { (place.fit[0] - dim[0]).max(0.0).ceil() };
-        let (past, [up, down]) = (if frame.clip { 0.0 } else { (OVERHANG - frame.pad.left.min(frame.pad.right)).max(0.0) + wider }, self.lifted(at));
-        let spill = if wrap || frame.clip { 0.0 } else { ((place.line_height - dim[1] + frame.pad.vertical()) / 2.0).max(0.0).ceil() };
-        around.union(rect(-past, -up - spill, dim[0] + 2.0 * past, dim[1] + up + down + 2.0 * spill))
+        drawn_box(&self.specs[at as usize], &self.places[at as usize])
     }
 
     /// How far box `at`'s text may reach out of the box at the top and bottom, from being drawn
     /// above or below its line slot (see [`Metrics::lift`](crate::text::Metrics::lift)): beyond
     /// what the box's room around its text absorbs (its padding, and for one line in a taller
     /// box, half the excess). Zero for a box without text.
+    #[inline]
     pub fn lifted(&self, at: u32) -> [f32; 2] {
-        let (spec, place) = (&self.specs[at as usize], &self.places[at as usize]);
-        let Content::Text { wrap, .. } = spec.content else { return [0.0; 2] };
-        let over = if wrap { 0.0 } else { ((place.dim[1] - spec.frame.pad.vertical() - place.line_height) / 2.0).max(0.0) };
-        // A line is placed on whole pixels: lifted by a fraction, it may draw a whole pixel
-        // higher.
-        let (up, down) = (place.lift.max(0.0).ceil(), (-place.lift).max(0.0).ceil());
-        [(up - spec.frame.pad.top - over).max(0.0), (down - spec.frame.pad.bottom - over).max(0.0)]
+        lifted_box(&self.specs[at as usize], &self.places[at as usize])
     }
 
     /// Walks `root`'s subtree in pre-order. `visit(box, true)` is called entering a box and
@@ -790,18 +974,19 @@ impl Tree {
     /// Lays out every box. `roots` are boxes in no other box: each gets all of `size`.
     pub fn layout(&mut self, roots: impl Iterator<Item = u32>, size: [f32; 2], text: &mut dyn TextSystem, scale: f32) {
         self.places.resize(self.specs.len(), Place::default());
+        self.scratch.resize(self.specs.len(), Scratch::default());
         for root in roots {
             (self.places[root as usize].pos, self.places[root as usize].dim) = ([0.0; 2], size);
         }
         if self.sizes.len() > 8192 {
             self.sizes.clear(); // kept small: forgetting only costs measuring again
         }
-        self.fit(0, text, scale);
-        self.place(0);
+        self.fit::<0>(text, scale);
+        self.place::<0>();
         self.measure_page_width();
         self.wrap(text, scale);
-        self.fit(1, text, scale);
-        self.place(1);
+        self.fit::<1>(text, scale);
+        self.place::<1>();
         self.reach();
     }
 
@@ -832,61 +1017,97 @@ impl Tree {
         page.taken_up[0] = page.taken_up[0].max(far - self.specs[PAGE as usize].frame.pad.left);
     }
 
-    /// Bottom-up: the size each box wants along `axis`. Each, once it knows, tells its parent.
-    fn fit(&mut self, axis: usize, text: &mut dyn TextSystem, scale: f32) {
-        for i in (0..self.specs.len()).rev() {
-            let own = self.text_size(i, axis, text, scale);
-            // Grids and wrapping rows compute their children's sizes themselves.
-            let grid = match self.specs[i].frame.flow {
-                Flow::Grid(columns) => Some(self.measure_tracks(i as u32, axis, columns as usize)),
-                Flow::Wrap => Some(self.measure_lines(i as u32, axis)),
-                _ => None,
-            };
-            // A box fitting its content is taller by a horizontal bar's gutter if it overflows
-            // sideways; one fitting its width is wider by the side gutter it keeps free.
-            let strip = if axis == 1 && self.overflows(i as u32, 0) || axis == 0 && self.specs[i].frame.reserve_gutter { BAR } else { 0.0 };
-            let (frame, place) = (&self.specs[i].frame, &mut self.places[i]);
-            // The content: along the flow sizes add up, across it the largest wins.
-            let inside = if frame.flows(axis) { own + place.sum + frame.gap * (place.count - 1.0).max(0.0) } else { own.max(place.most) };
-            let want = match frame.size[axis] {
-                Length::Px(size) => size,
-                _ => grid.unwrap_or(inside) + frame.pad_along(axis) + if axis == 0 || inside + frame.pad_along(axis) >= 3.0 * BAR { strip } else { 0.0 },
-            };
-            let want = want.max(frame.min[axis]).min(frame.max[axis]);
-            (place.fit[axis], place.sum, place.most) = (want, 0.0, 0.0);
-            let Some(around) = self.specs.get(frame.parent as usize) else { continue };
-            let up = &mut self.places[frame.parent as usize];
-            (up.sum, up.most, up.count) = (up.sum + want, up.most.max(want), up.count + 1.0);
-            // A growing box takes a share of what the others leave, by weight.
-            match frame.size[axis] {
-                Length::Grow(weight) if !around.frame.scroll[axis] => up.weight += weight,
-                _ => up.fixed += want,
-            }
-            // A shrinking box reports how much it can give, readiest first: 3, then 2, then 1.
-            if frame.yields(axis) != 0 && around.frame.flows(axis) {
-                up.give[3 - frame.yields(axis) as usize] += (want - frame.min[axis]).max(0.0);
-            }
+    /// Bottom-up: the size each box wants along `AXIS`. Each, once it knows, tells its parent.
+    fn fit<const AXIS: usize>(&mut self, text: &mut dyn TextSystem, scale: f32) {
+        let mut cache = [(0u32, 0u32, u64::MAX, [0.0f32; 3]); 64];
+        let (n, has_special) = (self.specs.len(), self.grid.is_some() || self.wrap_flow.is_some());
+        for i in (0..n).rev() {
+            let own = if AXIS == 0 { self.text_width_x(i, text, scale, &mut cache) } else { self.text_height_y(i) };
+            let grid = if has_special { self.measure_special::<AXIS>(i) } else { None };
+            let want = self.fit_want::<AXIS>(i, own, grid);
+            self.places[i].fit[AXIS] = want;
+            report_up_box::<AXIS>(i, want, &self.specs[..n], &mut self.scratch[..n]);
         }
     }
 
-    /// The size of box `i`'s own text along `axis`: its single-line width, or its lines'
-    /// height. The system is asked only about text not measured before.
-    fn text_size(&mut self, i: usize, axis: usize, text: &mut dyn TextSystem, scale: f32) -> f32 {
-        let Content::Text { start, end, font, wrap, .. } = self.specs[i].content else { return 0.0 };
-        let place = &mut self.places[i];
-        if axis == 1 {
-            return if wrap { (place.lines.1 - place.lines.0) as f32 * place.line_height } else { place.line_height };
+    /// Grids and wrapping rows compute their children's sizes themselves, via lazy hooks.
+    #[inline(always)]
+    fn measure_special<const AXIS: usize>(&mut self, i: usize) -> Option<f32> {
+        match self.specs[i].frame.flow {
+            Flow::Grid(columns) => self.grid.map(|grid| (grid.measure)(self, i as u32, AXIS, columns as usize)),
+            Flow::Wrap => self.wrap_flow.map(|wrap| (wrap.measure)(self, i as u32, AXIS)),
+            _ => None,
         }
-        let piece = &self.strings[start as usize..end as usize];
-        let key = hash((piece, font.face, font.size.to_bits(), scale.to_bits()));
-        // With the line's lift in its slot, which is a whole number of units tall.
-        let sized = |metrics: crate::text::Metrics, wide: f32| {
-            let height = metrics.height().ceil();
-            [wide.ceil(), height, metrics.lift(height)]
+    }
+
+    /// Computes box `i`'s requested size along `AXIS` and resets its container accumulators.
+    #[inline(always)]
+    fn fit_want<const AXIS: usize>(&mut self, i: usize, own: f32, grid: Option<f32>) -> f32 {
+        let spec = &self.specs[i];
+        let frame = &spec.frame;
+        let inside = if spec.end == i as u32 + 1 {
+            own
+        } else {
+            let s = &mut self.scratch[i];
+            let (sum, most, count) = (s.sum, s.most, s.count & !CLAMPED);
+            (s.sum, s.most) = (0.0, 0.0);
+            if frame.flows(AXIS) { own + sum + frame.gap * count.saturating_sub(1) as f32 } else { own.max(most) }
         };
-        let size = self.sizes.entry(key).or_insert_with(|| sized(text.metrics(font, scale), text.measure(piece, font, scale, None)));
+        if let Length::Px(size) = frame.size[AXIS] {
+            return size.max(frame.min[AXIS]).min(frame.max[AXIS]);
+        }
+        let pad = frame.pad_along(AXIS);
+        let has_strip = AXIS == 0 && frame.reserve_gutter || AXIS == 1 && (frame.scroll[0] || i == 0) && inside + pad >= 3.0 * BAR && self.overflows(i as u32, 0);
+        let strip = if has_strip { BAR } else { 0.0 };
+        (grid.unwrap_or(inside) + pad + strip).max(frame.min[AXIS]).min(frame.max[AXIS])
+    }
+
+    /// Box `i`'s single-line text width (and line metrics), using a tiny direct-mapped cache to
+    /// skip hashing and table lookups for repeated labels during one layout pass.
+    #[inline(always)]
+    fn text_width_x(&mut self, i: usize, text: &mut dyn TextSystem, scale: f32, cache: &mut TextCache) -> f32 {
+        let Content::Text { start, end, font, .. } = self.specs[i].content else { return 0.0 };
+        let font_tag = (font.face.number() as u64) << 32 | font.size.to_bits() as u64;
+        let bytes = self.strings.as_bytes();
+        let piece = &bytes[start as usize..end as usize];
+        let len = piece.len();
+        let sig = if len == 0 { 0 } else { piece[0] as usize ^ ((piece[len - 1] as usize) << 3) ^ ((piece[len >> 1] as usize) << 1) ^ (len * 17) };
+        let slot = &mut cache[(sig ^ (font.size.to_bits() >> 19) as usize ^ font.face.number() as usize) & 63];
+        let size = if slot.2 == font_tag && (slot.1 - slot.0) as usize == len && &bytes[slot.0 as usize..slot.1 as usize] == piece {
+            slot.3
+        } else {
+            let size = self.measure_text_slow(start, end, font, scale, text);
+            *slot = (start, end, font_tag, size);
+            size
+        };
+        let place = &mut self.places[i];
         (place.line_height, place.lift) = (size[1], size[2]);
         size[0]
+    }
+
+    /// Fallback when a text box misses the per-pass direct-mapped cache: looks up `self.sizes`
+    /// and measures via the system only on a cold miss.
+    #[inline(never)]
+    fn measure_text_slow(&mut self, start: u32, end: u32, font: Font, scale: f32, text: &mut dyn TextSystem) -> [f32; 3] {
+        let piece = &self.strings[start as usize..end as usize];
+        let key = hash((piece, font.face, font.size.to_bits(), scale.to_bits()));
+        if let Some(&size) = self.sizes.get(&key) {
+            return size;
+        }
+        // With the line's lift in its slot, which is a whole number of units tall.
+        let (metrics, wide) = (text.metrics(font, scale), text.measure(piece, font, scale, None));
+        let height = metrics.height().ceil();
+        let size = [wide.ceil(), height, metrics.lift(height)];
+        self.sizes.insert(key, size);
+        size
+    }
+
+    /// Box `i`'s text height along the vertical axis: one line, or its wrapped lines.
+    #[inline(always)]
+    fn text_height_y(&self, i: usize) -> f32 {
+        let Content::Text { wrap, .. } = self.specs[i].content else { return 0.0 };
+        let place = &self.places[i];
+        if wrap { (place.lines.1 - place.lines.0) as f32 * place.line_height } else { place.line_height }
     }
 
     /// Forgets all text sizes: text is to be drawn with another font.
@@ -901,106 +1122,37 @@ impl Tree {
         self.sizes.get(&hash((piece, font.face, font.size.to_bits(), scale.to_bits()))).map(|size| size[0])
     }
 
-    /// Top-down: each box takes its size and position along `axis` from its parent, then
+    /// Top-down: each box takes its size and position along `AXIS` from its parent, then
     /// computes what that leaves for its own children.
-    fn place(&mut self, axis: usize) {
-        for i in 0..self.specs.len() {
-            self.seat(i, axis);
-            self.share(i, axis);
-        }
-    }
-
-    /// Gives box `i` its size and position along `axis` from its parent's room. (A root keeps
-    /// what it was given; grids and wrapping rows seat their own children.)
-    fn seat(&mut self, i: usize, axis: usize) {
-        let frame = &self.specs[i].frame;
-        let Some(around) = self.specs.get(frame.parent as usize).map(|spec| &spec.frame) else { return };
-        if matches!(around.flow, Flow::Grid(_) | Flow::Wrap) {
-            return;
-        }
-        let (before, from) = self.places.split_at_mut(i);
-        let (up, place) = (&mut before[frame.parent as usize], &mut from[0]);
-        if around.flows(axis) {
-            // In sequence: at the pen, which then advances.
-            place.dim[axis] = match frame.size[axis] {
-                Length::Grow(weight) if !around.scroll[axis] => (up.spare * weight / up.shares.max(f32::MIN_POSITIVE)).max(frame.min[axis]).min(frame.max[axis]),
-                _ if frame.yields(axis) != 0 && up.over > 0.0 => place.fit[axis] - up.takes(3 - frame.yields(axis), (place.fit[axis] - frame.min[axis]).max(0.0)),
-                _ => place.fit[axis],
-            };
-            place.pos[axis] = up.pen + frame.nudge[axis];
-            (up.pen, up.taken_up[axis]) = (up.pen + place.dim[axis] + up.between, up.taken_up[axis] + place.dim[axis] + around.gap);
-            // A kept-in-view box takes its height, and the gap after it, from the scrolled
-            // area.
-            if frame.pinned & FROZEN != 0 && axis == 1 {
-                up.bands[(frame.pinned & FROZEN_BOTTOM != 0) as usize] += place.dim[1] + up.between;
+    fn place<const AXIS: usize>(&mut self) {
+        let (n, has_special) = (self.specs.len(), self.grid.is_some() || self.wrap_flow.is_some());
+        for i in 0..n {
+            seat_box::<AXIS>(i, has_special, &self.specs[..n], &mut self.places[..n], &mut self.scratch[..n]);
+            if self.specs[i].end == i as u32 + 1 {
+                reset_leaf::<AXIS>(&mut self.places[i]);
+                continue;
             }
-            return;
+            if has_special && matches!(self.specs[i].frame.flow, Flow::Grid(_) | Flow::Wrap) {
+                self.seat_special::<AXIS>(i);
+                continue;
+            }
+            let room = self.available(i as u32, AXIS);
+            if let Some((spare, weight)) = share_box::<AXIS>(i, room, &self.specs[..n], &mut self.places[..n], &mut self.scratch[..n]) {
+                (self.scratch[i].spare, self.scratch[i].shares) = self.held(i as u32, AXIS, spare, weight);
+            }
         }
-        // Across the flow, and in a stack: each child on its own.
-        let own = frame.place.map(|place| [place.horizontal(), place.vertical()][axis]);
-        let how = own.unwrap_or(if around.flow == Flow::Stack && axis == 0 { around.along } else { around.across });
-        let fills = matches!(frame.size[axis], Length::Grow(_)) || (how == Align::Spread && frame.size[axis] == Length::Fit);
-        let keeps = around.scroll[axis] || matches!(frame.size[axis], Length::Px(_));
-        // In a box scrolling this way, a filling child is no smaller than its content.
-        let want = if fills && around.scroll[axis] {
-            up.available.max(place.fit[axis])
-        } else if fills {
-            up.available
-        } else if keeps {
-            place.fit[axis]
-        } else {
-            place.fit[axis].min(up.available)
-        };
-        place.dim[axis] = want.max(frame.min[axis]).min(frame.max[axis]);
-        let spare = match how {
-            Align::Center => (up.available - place.dim[axis]) / 2.0,
-            Align::End => up.available - place.dim[axis],
-            _ => 0.0,
-        };
-        place.pos[axis] = around.pad_before(axis) + spare + frame.nudge[axis];
-        up.taken_up[axis] = up.taken_up[axis].max(place.dim[axis]);
     }
 
-    /// Computes what box `i` has for its children along `axis`: room, spare room, and the first
-    /// child's position.
-    fn share(&mut self, i: usize, axis: usize) {
+    /// Seats a grid's or wrapping row's children along `AXIS` via its lazy hook.
+    #[inline(always)]
+    fn seat_special<const AXIS: usize>(&mut self, i: usize) {
         match self.specs[i].frame.flow {
-            Flow::Grid(columns) => self.seat_grid(i as u32, axis, columns as usize),
-            Flow::Wrap => self.seat_lines(i as u32, axis),
+            Flow::Grid(columns) => _ = self.grid.map(|grid| (grid.seat)(self, i as u32, AXIS, columns as usize)),
+            Flow::Wrap => _ = self.wrap_flow.map(|wrap| (wrap.seat)(self, i as u32, AXIS)),
             _ => {}
         }
-        let room = self.available(i as u32, axis);
-        let (frame, place) = (&self.specs[i].frame, &mut self.places[i]);
-        let spare = (room - place.fixed - frame.gap * (place.count - 1.0).max(0.0)).max(0.0);
-        // Spare room no child takes goes before the children, or between them.
-        let (mut pen, mut between) = (frame.pad_before(axis), frame.gap);
-        // In a scroll box too, while the content is smaller than it: a chat's few messages at
-        // the bottom. Once larger, nothing is spare.
-        match frame.along {
-            _ if place.weight > 0.0 => {}
-            Align::Center => pen += spare / 2.0,
-            Align::End => pen += spare,
-            Align::Spread if place.count > 1.0 => between += spare / (place.count - 1.0),
-            _ => {}
-        }
-        (place.available, place.spare, place.shares, place.pen, place.between) = (room, spare, place.weight, pen, between);
-        // How much the children overflow, where they flow this way and nothing scrolls: the
-        // shrinking ones make up for it between them.
-        let over = place.fixed + frame.gap * (place.count - 1.0).max(0.0) - room;
-        place.over = if frame.flows(axis) && !frame.scroll[axis] { over.max(0.0) } else { 0.0 };
-        place.gave = std::mem::take(&mut place.give);
-        // The children's reports are used up; grids and wrapping rows have just reported their
-        // content size, the others will as they are seated.
-        (place.count, place.fixed, place.weight) = (0.0, 0.0, 0.0);
-        if !matches!(frame.flow, Flow::Grid(_) | Flow::Wrap) {
-            place.taken_up[axis] = 0.0;
-        }
-        if axis == 1 {
-            (place.reach, place.bands) = (Rect::EMPTY, [0.0; 2]);
-        }
-        let (spare, shares) = (self.places[i].spare, self.places[i].shares);
-        if shares > 0.0 && self.specs[i].frame.flows(axis) && !self.specs[i].frame.scroll[axis] {
-            (self.places[i].spare, self.places[i].shares) = self.held(i as u32, axis, spare, shares);
+        if AXIS == 1 {
+            (self.places[i].reach, self.places[i].bands) = (Rect::EMPTY, [0.0; 2]);
         }
     }
 
@@ -1009,6 +1161,7 @@ impl Tree {
     /// out of theirs. (The breakpoints where a child starts or stops being clamped are swept
     /// once, in order.) Returns the spare room and shares to seat them by: units per weight,
     /// and 1; or `spare` and `shares` unchanged where no child is clamped.
+    #[cold]
     fn held(&mut self, i: u32, axis: usize, spare: f32, shares: f32) -> (f32, f32) {
         let (mut turns, mut least) = (std::mem::take(&mut self.tracks), 0.0);
         turns.clear();
@@ -1215,6 +1368,9 @@ impl Tree {
     /// Wraps every wrapping text into lines that fit the width it got.
     fn wrap(&mut self, text: &mut dyn TextSystem, scale: f32) {
         self.lines.clear();
+        if self.wrapping.is_empty() {
+            return;
+        }
         for at in 0..self.wrapping.len() {
             let i = self.wrapping[at] as usize;
             let Content::Text { start, end, font, .. } = self.specs[i].content else { continue };
@@ -1240,12 +1396,18 @@ impl Tree {
     /// Bottom-up: the bounds of each box and its content. (A clipping box reaches no further
     /// than itself.)
     fn reach(&mut self) {
-        for i in (0..self.specs.len()).rev() {
-            let (frame, place, own) = (&self.specs[i].frame, self.places[i], self.drawn(i as u32));
-            let reach = if frame.clip { own } else { own.union(place.reach) };
-            self.places[i].reach = reach;
-            if let Some(up) = self.places.get_mut(frame.parent as usize) {
-                up.reach = up.reach.union(reach.moved(place.pos[0], place.pos[1]));
+        let n = self.specs.len();
+        let (specs, places) = (&self.specs[..n], &mut self.places[..n]);
+        for i in (0..n).rev() {
+            let spec = &specs[i];
+            let own = drawn_box(spec, &places[i]);
+            let reach = if spec.frame.clip || spec.end == i as u32 + 1 { own } else { own.union(places[i].reach) };
+            places[i].reach = reach;
+            let (parent, pos) = (spec.frame.parent as usize, places[i].pos);
+            if let Some(around) = specs.get(parent)
+                && !around.frame.clip
+            {
+                places[parent].reach = places[parent].reach.union(reach.moved(pos[0], pos[1]));
             }
         }
     }
@@ -1258,6 +1420,11 @@ mod tests {
 
     /// A box in box `parent`, as `frame` says.
     fn add(tree: &mut Tree, parent: u32, frame: Frame) -> u32 {
+        match frame.flow {
+            Flow::Grid(_) => tree.grid = Some(&GRID_HOOKS),
+            Flow::Wrap => tree.wrap_flow = Some(&WRAP_HOOKS),
+            _ => {}
+        }
         tree.specs.push(Spec { frame: Frame { parent, ..frame }, ..Default::default() });
         tree.specs.len() as u32 - 1
     }

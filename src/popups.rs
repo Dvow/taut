@@ -108,8 +108,8 @@ pub(crate) struct Framing {
     pub title_twice: bool,
     /// Work done after the app's description, once the app used a feature needing it (so an app
     /// that never does is built without it): tool bar overflow menus, popover arrows, focus
-    /// entering a dock panel.
-    pub later: [Option<fn(&mut Ui)>; 3],
+    /// entering a dock panel, notices.
+    pub later: [Option<fn(&mut Ui)>; 4],
     /// How many notices the app has posted: the next one's id.
     pub notices: u64,
 }
@@ -682,6 +682,7 @@ impl Ui {
     }
     /// The same, for `stays`.
     pub fn notice_for(&mut self, text: &str, stays: Duration) {
+        self.frame.later[3] = Some(Ui::show_notified);
         self.frame.notices += 1;
         self.notified.push((text.into(), self.now.saturating_add(stays), self.frame.notices));
         self.announce(text);
@@ -709,7 +710,6 @@ impl Ui {
         [&mut frame.marked, &mut frame.closable[1]].into_iter().for_each(Vec::clear);
         frame.panels[1].clear();
         self.again |= news;
-        self.show_notified();
     }
 
     /// Shows the app's `notice`s that have not expired, in the bottom right corner; and has the

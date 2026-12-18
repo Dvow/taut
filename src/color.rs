@@ -196,18 +196,201 @@ impl Color {
     /// anything.
     #[inline(always)]
     pub(crate) fn over(self, under: u32, cover: u32) -> u32 {
-        let a = self.a() as u32 * cover / 255;
+        Blend::new(self).over(under, cover)
+    }
+}
+
+/// A colour with its opaque pixel and split channel pairs precomputed once for a run or shape.
+#[derive(Clone, Copy)]
+pub(crate) struct Blend {
+    fill: u32,
+    rb: u32,
+    ag: u32,
+    alpha: u32,
+}
+
+impl Blend {
+    /// Precomputes the opaque pixel, split channel pairs and alpha of `color`.
+    #[inline(always)]
+    pub(crate) const fn new(color: Color) -> Self {
+        let fill = color.0 | 0xff00_0000;
+        Blend { fill, rb: fill & 0x00ff_00ff, ag: fill >> 8 & 0x00ff_00ff, alpha: color.a() as u32 }
+    }
+    /// Whether this colour is opaque (`alpha == 255`).
+    #[inline(always)]
+    pub(crate) const fn is_solid(self) -> bool {
+        self.alpha == 255
+    }
+    /// This colour as an opaque pixel (`0xffRRGGBB`).
+    #[inline(always)]
+    pub(crate) const fn fill(self) -> u32 {
+        self.fill
+    }
+    /// This colour's alpha (`0..=255`).
+    #[inline(always)]
+    pub(crate) const fn alpha(self) -> u32 {
+        self.alpha
+    }
+    /// Blends this colour over `under` at effective alpha `a` (`1..=254`).
+    #[inline(always)]
+    pub(crate) fn mix(self, under: u32, a: u32) -> u32 {
+        // Red and blue blend in one step, alpha and green in another, each in its own byte.
+        let (d_rb, d_ag) = (under & 0x00ff_00ff, under >> 8 & 0x00ff_00ff);
+        let rb = (d_rb + (self.rb.wrapping_sub(d_rb).wrapping_mul(a) >> 8)) & 0x00ff_00ff;
+        let ag = (d_ag + (self.ag.wrapping_sub(d_ag).wrapping_mul(a) >> 8)) & 0x00ff_00ff;
+        rb | ag << 8
+    }
+    /// This colour over pixel `under`, with coverage `cover` (`0..=255`).
+    #[inline(always)]
+    pub(crate) fn over(self, under: u32, cover: u32) -> u32 {
+        let a = if self.alpha == 255 { cover } else { div255(self.alpha * cover) };
         if a == 0 {
             return under;
         }
-        let (s, d) = (self.0 | 0xff00_0000, under);
-        if a == 255 {
-            return s;
-        }
-        // Red and blue blend in one step, alpha and green in another, each in its own byte.
-        let mix = |s: u32, d: u32| (d + (s.wrapping_sub(d).wrapping_mul(a) >> 8)) & 0x00ff_00ff;
-        mix(s & 0x00ff_00ff, d & 0x00ff_00ff) | mix(s >> 8 & 0x00ff_00ff, d >> 8 & 0x00ff_00ff) << 8
+        if a == 255 { self.fill } else { self.mix(under, a) }
     }
+    /// Fills or blends a full-coverage run of pixels (`cover == 255`).
+    #[inline(always)]
+    pub(crate) fn span(self, row: &mut [u32]) {
+        self.span_alpha(row, self.alpha);
+    }
+    /// Fills or blends a run of pixels at effective alpha `a` (`0..=255`).
+    #[inline(always)]
+    pub(crate) fn span_alpha(self, row: &mut [u32], a: u32) {
+        if a == 0 {
+            return;
+        }
+        if a == 255 {
+            return row.fill(self.fill);
+        }
+        for p in row {
+            *p = self.mix(*p, a);
+        }
+    }
+    /// Blends a run of pixels through a byte coverage mask (`0..=255`), opaque colour.
+    /// Skips 4 transparent pixels or stores 4 solid pixels at once.
+    #[inline]
+    pub(crate) fn mask_solid(self, dest: &mut [u32], cover: &[u8]) {
+        let n = dest.len().min(cover.len());
+        let (d_chunks, d_rem) = dest[..n].as_chunks_mut::<4>();
+        let (c_chunks, c_rem) = cover[..n].as_chunks::<4>();
+        for (dp, cp) in d_chunks.iter_mut().zip(c_chunks) {
+            match u32::from_ne_bytes(*cp) {
+                0 => {}
+                u32::MAX => *dp = [self.fill; 4],
+                _ => self.mask_solid_tail(dp, cp),
+            }
+        }
+        self.mask_solid_tail(d_rem, c_rem);
+    }
+    /// Scalar fallback for mixed or trailing pixels of `mask_solid`.
+    #[inline]
+    fn mask_solid_tail(self, dest: &mut [u32], cover: &[u8]) {
+        for (p, &cov) in dest.iter_mut().zip(cover) {
+            if cov != 0 {
+                *p = if cov == 255 { self.fill } else { self.mix(*p, cov as u32) };
+            }
+        }
+    }
+    /// Blends a run of pixels through a byte coverage mask (`0..=255`), translucent colour.
+    #[inline]
+    pub(crate) fn mask_alpha(self, dest: &mut [u32], cover: &[u8]) {
+        let n = dest.len().min(cover.len());
+        let (d_chunks, d_rem) = dest[..n].as_chunks_mut::<4>();
+        let (c_chunks, c_rem) = cover[..n].as_chunks::<4>();
+        for (dp, cp) in d_chunks.iter_mut().zip(c_chunks) {
+            match u32::from_ne_bytes(*cp) {
+                0 => {}
+                u32::MAX => self.span(dp),
+                _ => self.mask_alpha_tail(dp, cp),
+            }
+        }
+        self.mask_alpha_tail(d_rem, c_rem);
+    }
+    /// Branchless fallback for mixed or trailing pixels of `mask_alpha`.
+    #[inline]
+    fn mask_alpha_tail(self, dest: &mut [u32], cover: &[u8]) {
+        for (p, &cov) in dest.iter_mut().zip(cover) {
+            *p = self.mix(*p, div255(self.alpha * cov as u32));
+        }
+    }
+    /// Blends a short coverage mask (such as a rounded corner `<= 16` px wide) without code bloat.
+    #[inline]
+    pub(crate) fn mask_short(self, dest: &mut [u32], cover: &[u8]) {
+        for (p, &cov) in dest.iter_mut().zip(cover) {
+            if cov != 0 {
+                *p = self.over(*p, cov as u32);
+            }
+        }
+    }
+    /// Blends a short coverage mask in reverse order (mirrored right corner).
+    #[inline]
+    pub(crate) fn mask_short_rev(self, dest: &mut [u32], cover: &[u8]) {
+        for (p, &cov) in dest.iter_mut().zip(cover.iter().rev()) {
+            if cov != 0 {
+                *p = self.over(*p, cov as u32);
+            }
+        }
+    }
+    /// Blends a run of pixels through pre-scaled effective alpha bytes (`0..=254`).
+    #[inline]
+    pub(crate) fn mask_scaled(self, dest: &mut [u32], alphas: &[u8]) {
+        let n = dest.len().min(alphas.len());
+        for (p, &a) in dest[..n].iter_mut().zip(&alphas[..n]) {
+            *p = self.mix(*p, a as u32);
+        }
+    }
+    /// Blends a run of pixels through a byte coverage mask in reverse order, opaque colour.
+    #[inline]
+    pub(crate) fn mask_solid_rev(self, dest: &mut [u32], cover: &[u8]) {
+        let n = dest.len().min(cover.len());
+        let (d_chunks, d_rem) = dest[..n].as_chunks_mut::<4>();
+        let (c_rem, c_chunks) = cover[..n].as_rchunks::<4>();
+        for (dp, cp) in d_chunks.iter_mut().zip(c_chunks.iter().rev()) {
+            match u32::from_ne_bytes(*cp) {
+                0 => {}
+                u32::MAX => *dp = [self.fill; 4],
+                _ => self.mask_solid_rev_tail(dp, cp),
+            }
+        }
+        self.mask_solid_rev_tail(d_rem, c_rem);
+    }
+    #[inline]
+    fn mask_solid_rev_tail(self, dest: &mut [u32], cover: &[u8]) {
+        for (p, &cov) in dest.iter_mut().zip(cover.iter().rev()) {
+            if cov != 0 {
+                *p = if cov == 255 { self.fill } else { self.mix(*p, cov as u32) };
+            }
+        }
+    }
+    /// Blends a run of pixels through a byte coverage mask in reverse order, translucent colour.
+    #[inline]
+    pub(crate) fn mask_alpha_rev(self, dest: &mut [u32], cover: &[u8]) {
+        let n = dest.len().min(cover.len());
+        let (d_chunks, d_rem) = dest[..n].as_chunks_mut::<4>();
+        let (c_rem, c_chunks) = cover[..n].as_rchunks::<4>();
+        for (dp, cp) in d_chunks.iter_mut().zip(c_chunks.iter().rev()) {
+            match u32::from_ne_bytes(*cp) {
+                0 => {}
+                u32::MAX => self.span(dp),
+                _ => self.mask_alpha_rev_tail(dp, cp),
+            }
+        }
+        self.mask_alpha_rev_tail(d_rem, c_rem);
+    }
+    #[inline]
+    fn mask_alpha_rev_tail(self, dest: &mut [u32], cover: &[u8]) {
+        for (p, &cov) in dest.iter_mut().zip(cover.iter().rev()) {
+            *p = self.mix(*p, div255(self.alpha * cov as u32));
+        }
+    }
+}
+
+/// Exact `p / 255` for all `0 <= p <= 65025` (`255 * 255`), using pure 32-bit shifts/adds so
+/// loops stay auto-vectorizable.
+#[inline(always)]
+pub(crate) const fn div255(p: u32) -> u32 {
+    (p + 1 + (p >> 8)) >> 8
 }
 
 /// Linear red, green and blue of an OKLab point; out of gamut, some fall outside 0 to 1.
@@ -386,5 +569,55 @@ mod tests {
         // Repeats after eight; the same set on any light ground, and on any dark one.
         assert_eq!((Color::series(9, Color::WHITE), Color::series(3, Color::rgb(0xf5f6f8))), (Color::series(1, Color::WHITE), Color::series(3, Color::WHITE)));
         assert_ne!(Color::series(0, Color::WHITE), Color::series(0, Color::BLACK));
+    }
+
+    #[test]
+    fn blend_helpers_match_color_over_to_the_bit() {
+        for a in 0..=255u32 {
+            for b in 0..=255u32 {
+                assert_eq!(div255(a * b), a * b / 255, "{a} * {b}");
+            }
+        }
+        let ref_over = |color: Color, under: u32, cover: u32| -> u32 {
+            let a = color.a() as u32 * cover / 255;
+            if a == 0 {
+                return under;
+            }
+            let (s, d) = (color.0 | 0xff00_0000, under);
+            if a == 255 {
+                return s;
+            }
+            let mix = |s: u32, d: u32| (d + (s.wrapping_sub(d).wrapping_mul(a) >> 8)) & 0x00ff_00ff;
+            mix(s & 0x00ff_00ff, d & 0x00ff_00ff) | mix(s >> 8 & 0x00ff_00ff, d >> 8 & 0x00ff_00ff) << 8
+        };
+        let colors = [Color::NONE, Color::BLACK, Color::WHITE, Color::rgb(0x8b93ff), Color::rgb(0x123456).with_alpha(0.5), Color(0x01ff_0080), Color(0xfe11_2233)];
+        let bg: Vec<u32> = (0..21u32).map(|i| 0xff00_0000 | (i * 11) << 16 | (255 - i * 9) << 8 | ((i * 37) & 255)).collect();
+        let masks: &[&[u8]] = &[&[0, 0, 0, 0, 255, 255, 255, 255, 1, 128, 254, 0, 255, 42, 0, 17, 255, 255, 255, 255, 3], &[255, 255, 255, 255, 0, 0, 0, 0, 255, 1, 0, 255, 127], &[0, 12, 255], &[]];
+        for color in colors {
+            let blend = Blend::new(color);
+            for mask in masks {
+                for n in 0..=mask.len() {
+                    let (mut got_f, mut want_f) = (bg[..n].to_vec(), bg[..n].to_vec());
+                    let (mut got_r, mut want_r) = (bg[..n].to_vec(), bg[..n].to_vec());
+                    if blend.is_solid() {
+                        blend.mask_solid(&mut got_f, &mask[..n]);
+                        blend.mask_solid_rev(&mut got_r, &mask[..n]);
+                    } else {
+                        blend.mask_alpha(&mut got_f, &mask[..n]);
+                        blend.mask_alpha_rev(&mut got_r, &mask[..n]);
+                    }
+                    for i in 0..n {
+                        want_f[i] = ref_over(color, want_f[i], mask[i] as u32);
+                        want_r[i] = ref_over(color, want_r[i], mask[n - 1 - i] as u32);
+                    }
+                    assert_eq!(got_f, want_f, "forward {color} len {n}");
+                    assert_eq!(got_r, want_r, "reverse {color} len {n}");
+                }
+            }
+            let (mut got_s, mut want_s) = (bg.clone(), bg.clone());
+            blend.span(&mut got_s);
+            want_s.iter_mut().for_each(|p| *p = ref_over(color, *p, 255));
+            assert_eq!(got_s, want_s, "span {color}");
+        }
     }
 }

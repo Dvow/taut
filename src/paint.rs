@@ -3,11 +3,12 @@ use crate::canvas::{Canvas, coverage};
 use crate::color::Color;
 use crate::geom::{Point, Rect, pt, rect};
 use crate::id::{Id, fold};
-use crate::layout::{Align, BAR, Content, FROZEN, Flow, Tree, fade_key};
+use crate::layout::{Align, BAR, Content, FROZEN, Flow, PAGE, Tree, fade_key};
 use crate::path::Path;
 use crate::scene::Scenes;
 use crate::slots::Slots;
-use crate::text::{Decoration, Font, Line, Paragraph, TextSystem};
+use crate::spell::Wavy;
+use crate::text::{Carets, Decoration, Font, Line, Paragraph, TextSystem};
 use crate::theme::Theme;
 use crate::ui::{Icon, Stored};
 use crate::visible_boxes::{Fade, VisibleBox};
@@ -32,12 +33,12 @@ pub(crate) struct Mask {
 pub(crate) fn stand_in(painter: &mut Painter, at: u32, inside: Rect, canvas: &mut Canvas) {
     let tree = painter.tree;
     if !crate::pan_zoom::in_view_content(tree, at) {
-        return painter.words(at, inside, canvas);
+        return painter.words(at, inside, visible_bounds(canvas), painter.spelling.hooks().map(|hooks| hooks.wavy), canvas);
     }
     let (scale, spec, place) = (canvas.scale(), &tree.specs[at as usize], &tree.places[at as usize]);
     let Content::Text { start, end, font, color, wrap, side } = spec.content else { return };
     let pixel = |units: f32| (units * scale).round() / scale;
-    let whole = [single_line(tree, at, scale)];
+    let whole = if wrap { [Line { start: 0, end: 0, width: 0.0 }] } else { [single_line(tree, at, scale)] };
     let lines = if wrap { &tree.lines[place.lines.0 as usize..place.lines.1 as usize] } else { &whole[..] };
     let (own, first, top) = (&tree.strings[start as usize..end as usize], start as usize, first_line_top(tree, at, inside));
     for (i, line) in lines.iter().enumerate() {
@@ -50,14 +51,32 @@ pub(crate) fn stand_in(painter: &mut Painter, at: u32, inside: Rect, canvas: &mu
     }
 }
 
+/// The canvas clip in units as `[left, top, right, bottom]`, or an empty sentinel when clipped
+/// away, so boxes test visibility without building an intersection rect.
+#[inline(always)]
+fn visible_bounds(canvas: &Canvas) -> [f32; 4] {
+    let v = canvas.visible();
+    if v.w > 0.0 && v.h > 0.0 { [v.x, v.y, v.x + v.w, v.y + v.h] } else { [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY] }
+}
+
+/// Whether non-empty `a` overlaps `v` (`[left, top, right, bottom]` from `visible_bounds`).
+#[inline(always)]
+fn intersects(a: Rect, v: [f32; 4]) -> bool {
+    a.x < v[2] && a.x + a.w > v[0] && a.y < v[3] && a.y + a.h > v[1]
+}
+
+/// The width of text box `at`'s single line, when it does not wrap.
+fn single_width(tree: &Tree, at: u32, scale: f32, side: Align) -> f32 {
+    let (spec, place) = (&tree.specs[at as usize], &tree.places[at as usize]);
+    let asked = place.fit[0] - spec.frame.pad.horizontal();
+    if side == Align::Start { asked } else { tree.text_width(at, scale).unwrap_or(asked) }
+}
+
 /// Text box `at`'s one line, where it does not wrap. (Its real width matters only where it does
 /// not start at the start.)
 fn single_line(tree: &Tree, at: u32, scale: f32) -> Line {
-    let (spec, place) = (&tree.specs[at as usize], &tree.places[at as usize]);
-    let Content::Text { start, end, side, .. } = spec.content else { return Line { start: 0, end: 0, width: 0.0 } };
-    let asked = place.fit[0] - spec.frame.pad.horizontal();
-    let wide = if side == Align::Start { asked } else { tree.text_width(at, scale).unwrap_or(asked) };
-    Line { start: start as usize, end: end as usize, width: wide }
+    let Content::Text { start, end, side, .. } = tree.specs[at as usize].content else { return Line { start: 0, end: 0, width: 0.0 } };
+    Line { start: start as usize, end: end as usize, width: single_width(tree, at, scale, side) }
 }
 
 /// Where text box `at`'s first line starts down from the top of `inside`: one line is centred in
@@ -227,7 +246,11 @@ pub(crate) struct Layer {
 impl Layer {
     /// Whether it holds all of window pixels `part`.
     fn holds(&self, [left, top, right, bottom]: [i32; 4]) -> bool {
-        (top..bottom).all(|y| self.filled.get((y - self.area[1]) as usize).is_some_and(|[from, to]| *from <= left && right <= *to))
+        if left >= right || top >= bottom || top < self.area[1] || bottom > self.area[3] {
+            return false;
+        }
+        let Some(rows) = self.filled.get((top - self.area[1]) as usize..(bottom - self.area[1]) as usize) else { return false };
+        rows.iter().all(|[from, to]| *from <= left && right <= *to)
     }
     /// Notes that it now holds window pixels `part` too. (Where a row's pixels so far and these
     /// don't meet, it keeps the wider.)
@@ -289,6 +312,14 @@ impl Fading {
         }
     }
 
+    /// Where see-through box `seen[at]` ends, if passing over it drops no sticky clip for what
+    /// follows it.
+    fn ends_of(seen: &[VisibleBox], at: usize) -> Option<usize> {
+        let of = seen[at].at;
+        let ends = at + seen[at..].iter().position(|step| step.fade == Fade::Ends && step.at == of)?;
+        (!seen[at..ends].iter().any(|step| step.at == of && step.pins != 0)).then_some(ends)
+    }
+
     /// The layer of see-through box `seen[at]`, if it holds all of window pixels `part` of the
     /// box's `area` as they would be drawn now; and where in `seen` the box ends. (None where
     /// the box's end lets what follows it show only past it: passing over that would lose it.)
@@ -296,8 +327,7 @@ impl Fading {
         let of = seen[at].at;
         let &(_, id, key) = self.keys.iter().find(|(box_at, ..)| *box_at == of)?;
         let layer = self.layers.iter().position(|layer| layer.id == id && layer.key == key && layer.area == area && layer.holds(part))?;
-        let ends = at + seen[at..].iter().position(|step| step.fade == Fade::Ends && step.at == of)?;
-        (!seen[at..ends].iter().any(|step| step.at == of && step.pins != 0)).then_some((layer, ends))
+        Some((layer, Self::ends_of(seen, at)?))
     }
 
     /// Keeps what see-through box `at` drew over window pixels `part` of its `area` in its
@@ -366,35 +396,42 @@ impl Painter<'_> {
     /// screenful.
     pub fn draw(&mut self, seen: &[VisibleBox], canvas: &mut Canvas) {
         self.clips.clear();
-        let mut at = 0;
+        let (mut vis, wavy, mut at) = (visible_bounds(canvas), self.spelling.hooks().map(|hooks| hooks.wavy), 0);
         while let Some(step) = seen.get(at) {
             at = match (step.leaving, step.fade) {
-                (false, _) => (self.enter(step, canvas), at + 1).1,
-                (true, Fade::No) => (self.leave(step, canvas), at + 1).1,
+                (false, _) => (self.enter(step, &mut vis, wavy, canvas), at + 1).1,
+                (true, Fade::No) => (self.leave(step, &mut vis, canvas), at + 1).1,
                 (true, _) => self.shows.fade.map_or(at + 1, |fades| (fades.draw)(self, seen, at, canvas)),
             };
         }
     }
 
     /// The box itself, under its content.
-    fn enter(&mut self, step: &VisibleBox, canvas: &mut Canvas) {
+    fn enter(&mut self, step: &VisibleBox, vis: &mut [f32; 4], wavy: Option<Wavy>, canvas: &mut Canvas) {
         let (spec, r) = (&self.tree.specs[step.at as usize], step.rect);
         if spec.frame.pinned & FROZEN != 0 {
             self.widen(step.at, canvas);
+            *vis = visible_bounds(canvas);
         }
-        if !step.area.intersect(canvas.visible()).is_empty() {
+        if intersects(step.area, *vis) {
             if spec.frame.shadow > 0.0 {
                 self.shadow(r, spec.radius, spec.frame.shadow, canvas);
             }
             match spec.content {
                 Content::Gradient { stops, turn } => self.gradient(r, spec.radius, stops, turn, canvas),
-                _ => canvas.rounded(r, spec.radius, spec.fill),
+                _ if !spec.fill.is_none() => canvas.rounded(r, spec.radius, spec.fill),
+                _ => {}
             }
-            canvas.border(r, spec.radius, spec.border_width, spec.border);
-            self.content(step.at, r, canvas);
+            if spec.border_width > 0.0 && !spec.border.is_none() {
+                canvas.border(r, spec.radius, spec.border_width, spec.border);
+            }
+            if !matches!(spec.content, Content::None | Content::Gradient { .. }) {
+                self.content(step.at, r, *vis, wavy, canvas);
+            }
         }
         if spec.frame.clip {
             self.clips.push(canvas.clip(self.tree.scrolled_view(step.at, r)));
+            *vis = visible_bounds(canvas);
         }
     }
 
@@ -427,19 +464,25 @@ impl Painter<'_> {
     /// What lies over a box's content: its scroll bars and focus ring. (And the clip sticky
     /// boxes in it set is released; or, for such a box, what follows it in its box is clipped
     /// to past it, as the survey has it: see `Lying::pin`.)
-    fn leave(&mut self, step: &VisibleBox, canvas: &mut Canvas) {
-        let (spec, r) = (&self.tree.specs[step.at as usize], step.rect);
-        if let Some(before) = (0..step.lets_go).filter_map(|_| self.clips.pop()).last() {
-            canvas.restore_clip(before);
+    fn leave(&mut self, step: &VisibleBox, vis: &mut [f32; 4], canvas: &mut Canvas) {
+        let (spec, r, mut clipped) = (&self.tree.specs[step.at as usize], step.rect, false);
+        if step.lets_go != 0 && !self.clips.is_empty() {
+            let keep = self.clips.len().saturating_sub(step.lets_go as usize);
+            canvas.restore_clip(self.clips[keep]);
+            self.clips.truncate(keep);
+            clipped = true;
         }
         if let Some(before) = self.clips.pop_if(|_| spec.frame.clip) {
             canvas.restore_clip(before);
+            clipped = true;
         }
-        for axis in 0..2 {
-            let Some((strip, from, long)) = bar(self.tree, step.at, r, axis) else { continue };
-            let color = if self.bar == bar_id(spec.id, axis) { self.theme.text_faint } else { self.theme.line_strong };
-            let part = [rect(from + 2.0, strip.y + 2.0, long - 4.0, 6.0), rect(strip.x + 2.0, from + 2.0, 6.0, long - 4.0)][axis];
-            canvas.rounded(part, 3.0, color);
+        if spec.frame.scroll != [false; 2] || step.at == PAGE {
+            for axis in 0..2 {
+                let Some((strip, from, long)) = bar(self.tree, step.at, r, axis) else { continue };
+                let color = if self.bar == bar_id(spec.id, axis) { self.theme.text_faint } else { self.theme.line_strong };
+                let part = [rect(from + 2.0, strip.y + 2.0, long - 4.0, 6.0), rect(strip.x + 2.0, from + 2.0, 6.0, long - 4.0)][axis];
+                canvas.rounded(part, 3.0, color);
+            }
         }
         // On a box filled with the accent, the ring takes the colour of text on it, to be seen.
         if self.focus != 0 && spec.id == self.focus {
@@ -448,10 +491,15 @@ impl Painter<'_> {
         }
         if let Some(before) = self.clips.pop_if(|_| spec.frame.pinned & FROZEN != 0) {
             canvas.restore_clip(before);
+            clipped = true;
         }
         // What follows a stuck box shows only past it, as the survey has it.
         if let Some(sticks) = self.tree.sticks.filter(|_| step.pins != 0) {
             self.clips.push(canvas.clip((sticks.past)(step.pins, r)));
+            clipped = true;
+        }
+        if clipped {
+            *vis = visible_bounds(canvas);
         }
     }
 
@@ -472,6 +520,13 @@ impl Painter<'_> {
         let (step, Some(fading)) = (&seen[at], fading_of(self.fading)) else { return at + 1 };
         let (area, fade) = (canvas.pixels_of(step.area), self.tree.specs[step.at as usize].fade);
         let part = canvas.within_clip(area);
+        if part[0] >= part[2] || part[1] >= part[3] {
+            if let Some(ends) = Fading::ends_of(seen, at) {
+                return ends + 1;
+            }
+            fading.parts.push((part, area));
+            return at + 1;
+        }
         if let Some((layer, ends)) = fading.layer_for(seen, at, area, part) {
             canvas.blend_layer(part, &fading.layers[layer].pixels, area, fade);
             return ends + 1;
@@ -490,26 +545,27 @@ impl Painter<'_> {
     }
 
     /// What a box at `r` holds: a picture, a shape, an icon, or text.
-    fn content(&mut self, at: u32, r: Rect, canvas: &mut Canvas) {
+    fn content(&mut self, at: u32, r: Rect, vis: [f32; 4], wavy: Option<Wavy>, canvas: &mut Canvas) {
         let spec = &self.tree.specs[at as usize];
-        if matches!(spec.content, Content::None | Content::Gradient { .. }) {
-            return;
-        }
-        let (inside, scale) = (r.inset(spec.frame.pad), canvas.scale());
+        let inside = r.inset(spec.frame.pad);
         // A clipping box (a table cell) keeps its own content inside too, but for its text's
         // lift: an accent is not cut off by it.
-        let [up, down] = self.tree.lifted(at);
-        let held = spec.frame.clip.then(|| canvas.clip(rect(r.x, r.y - up, r.w, r.h + up + down)));
+        let held = spec.frame.clip.then(|| {
+            let [up, down] = self.tree.lifted(at);
+            canvas.clip(rect(r.x, r.y - up, r.w, r.h + up + down))
+        });
+        let vis = if held.is_some() { visible_bounds(canvas) } else { vis };
         match spec.content {
             Content::None | Content::Gradient { .. } => {}
             Content::Stripes { color, .. } => self.shows.stripes.map_or((), |stripes| stripes(self.tree, at, r, color, canvas)),
             // (Text too small to read, where a pan-zoom view shrinks it, shows as bars.)
             Content::Text { font, .. } => match self.shows.stand_in {
                 Some(stand_in) if font.size < LEGIBLE => stand_in(self, at, inside, canvas),
-                _ => self.words(at, inside, canvas),
+                _ => self.words(at, inside, vis, wavy, canvas),
             },
             // A picture the app let go draws nothing.
             Content::Picture { picture, keep } => {
+                let scale = canvas.scale();
                 let to = self.pictures.get(picture).map_or(inside, |stored| fit_aspect(inside, [stored.width as f32, (stored.pixels.len() / stored.width.max(1)) as f32], keep));
                 // (A video's frame left on the GPU is drawn from there where the GPU records this
                 // paint and can.)
@@ -563,63 +619,135 @@ impl Painter<'_> {
     }
 
     /// A box's text line by line from the corner of `inside`, with its selection and cursor.
-    fn words(&mut self, at: u32, inside: Rect, canvas: &mut Canvas) {
-        let (tree, scale, visible) = (self.tree, canvas.scale(), canvas.visible());
+    fn words(&mut self, at: u32, inside: Rect, vis: [f32; 4], wavy: Option<Wavy>, canvas: &mut Canvas) {
+        let (tree, scale) = (self.tree, canvas.scale());
+        let (spec, place) = (&tree.specs[at as usize], &tree.places[at as usize]);
+        let Content::Text { start, end, font, color, wrap, side } = spec.content else { return };
+        if !wrap && spec.select.is_none() && !spec.frame.clip && font.decoration == Decoration::None {
+            let y = inside.y + ((inside.h - place.line_height) / 2.0).max(0.0);
+            if y < vis[3] && y + place.line_height > vis[1] {
+                let text = &tree.strings[start as usize..end as usize];
+                let paragraph = if cfg!(feature = "right-to-left") { Paragraph::of(text, 0..text.len()) } else { Paragraph::whole(false) };
+                let x = if !paragraph.right_to_left && side == Align::Start { inside.x } else { line_start(inside, single_width(tree, at, scale, side), side, paragraph.right_to_left) };
+                self.text.draw_line(canvas, text, x, y - place.lift, font, color, paragraph);
+            }
+        } else if wrap && spec.select.is_none() && font.decoration == Decoration::None {
+            self.words_wrapped(at, inside, vis, canvas);
+        } else {
+            self.words_styled(at, inside, vis, scale, canvas);
+        }
+        // And the wavy lines under misspelled words, where checked (see `spell`).
+        if let Some(wavy) = wavy {
+            wavy(canvas, self.spelling, at);
+        }
+    }
+
+    /// Wrapped, unedited, undecorated text: only the lines touching `vis` are drawn.
+    fn words_wrapped(&mut self, at: u32, inside: Rect, vis: [f32; 4], canvas: &mut Canvas) {
+        let (tree, place) = (self.tree, &self.tree.places[at as usize]);
+        let Content::Text { start, end, font, color, side, .. } = tree.specs[at as usize].content else { return };
+        let (lines, lh) = (&tree.lines[place.lines.0 as usize..place.lines.1 as usize], place.line_height);
+        let (own, first) = (&tree.strings[start as usize..end as usize], start as usize);
+        let skip = if lh > 0.0 && vis[1] > inside.y { (((vis[1] - inside.y) / lh).floor() as isize - 1).max(0) as usize } else { 0 };
+        let from = skip.min(lines.len());
+        for (offset, line) in lines[from..].iter().enumerate() {
+            let y = inside.y + (from + offset) as f32 * lh;
+            if y >= vis[3] {
+                break;
+            }
+            if y + lh <= vis[1] {
+                continue;
+            }
+            let paragraph = if cfg!(feature = "right-to-left") { Paragraph::of(own, line.start - first..line.end - first) } else { Paragraph::whole(false) };
+            let x = if !paragraph.right_to_left && side == Align::Start { inside.x } else { line_start(inside, line.width, side, paragraph.right_to_left) };
+            self.text.draw_line(canvas, &tree.strings[line.start..line.end], x, y - place.lift, font, color, paragraph);
+        }
+    }
+
+    /// Text with selection, cursor, decoration, or single-line ellipsis clipping.
+    fn words_styled(&mut self, at: u32, inside: Rect, vis: [f32; 4], scale: f32, canvas: &mut Canvas) {
+        let tree = self.tree;
         let (spec, place) = (&tree.specs[at as usize], &tree.places[at as usize]);
         let Content::Text { start, end, font, color, wrap, side } = spec.content else { return };
         // Text that does not wrap is one line.
-        let whole = [single_line(tree, at, scale)];
+        let whole = if wrap { [Line { start: 0, end: 0, width: 0.0 }] } else { [single_line(tree, at, scale)] };
         let lines = if wrap { &tree.lines[place.lines.0 as usize..place.lines.1 as usize] } else { &whole[..] };
         // The selection (from, to) and the cursor, as byte offsets in the run's text.
         let marked = spec.select.map(|[a, b]| (start as usize + a.min(b) as usize, start as usize + a.max(b) as usize, start as usize + b as usize));
         let cursor_line = marked.and_then(|(.., at)| lines.iter().rposition(|l| l.start <= at));
-        let top = first_line_top(tree, at, inside);
+        let (top, lh) = (first_line_top(tree, at, inside), place.line_height);
         // One line too long for a clipping box is cut and ends in "…".
         let cut = if wrap || marked.is_some() || !spec.frame.clip { None } else { self.cut(at, inside.w, scale) };
-        for (i, line) in lines.iter().enumerate() {
-            let y = top + i as f32 * place.line_height;
-            if y >= visible.bottom() || y + place.line_height <= visible.y {
+        let (own, first) = (&tree.strings[start as usize..end as usize], start as usize);
+        let mut selected = Vec::new();
+        let skip = if lh > 0.0 && vis[1] > top { (((vis[1] - top) / lh).floor() as isize - 1).max(0) as usize } else { 0 };
+        let from = skip.min(lines.len());
+        for (offset, line) in lines[from..].iter().enumerate() {
+            let (i, y) = (from + offset, top + (from + offset) as f32 * lh);
+            if y >= vis[3] {
+                break;
+            }
+            if y + lh <= vis[1] {
                 continue;
             }
             // A line runs in its paragraph's direction (see `Paragraph`); a right-to-left line
             // starts at the right.
-            let (own, first) = (&tree.strings[start as usize..end as usize], start as usize);
-            let paragraph = Paragraph::of(own, line.start - first..line.end - first);
+            let paragraph = if cfg!(feature = "right-to-left") { Paragraph::of(own, line.start - first..line.end - first) } else { Paragraph::whole(false) };
             let leftward = paragraph.right_to_left;
-            let x = line_start(inside, line.width, side, leftward);
+            let x = if !leftward && side == Align::Start { inside.x } else { line_start(inside, line.width, side, leftward) };
             // The line's selected part (several pieces where it runs both ways), and where the
             // cursor shows on it.
-            let (mut selected, text) = (Vec::new(), &tree.strings[line.start..line.end]);
-            let at = marked.filter(|_| spec.caret && cursor_line == Some(i)).map(|(.., at)| at);
-            let cursor = marked.and_then(|(from, to, _)| crate::text::marks(self.text, text, line.start, line.width, font, scale, paragraph, [from, to], at, self.after, &mut selected));
-            for [left, right] in selected {
-                canvas.rect(rect(x + left, y, right - left, place.line_height), self.theme.accent.with_alpha(0.35));
-            }
+            let caret = (spec.caret && cursor_line == Some(i)).then_some(());
+            let cursor = marked.and_then(|(lo, hi, cur)| self.draw_marks([lo, hi], caret.map(|()| cur), *line, [x, y], lh, font, scale, paragraph, &mut selected, canvas));
             // Letters are centred in the line's height (see `Metrics::lift`). A cut line keeps
             // its start (at the right for right-to-left) and the dots go at its end.
             let room = inside.x + inside.w;
             let ends = cut.map(|(_, wide)| if leftward { (room - wide, room - wide - self.text.measure("…", font, scale, None)) } else { (x, x + wide) });
-            let from = ends.map_or(x, |(from, _)| from);
-            let shown = cut.map_or(line.end, |(end, _)| end);
-            self.text.draw_line(canvas, &tree.strings[line.start..shown], from, y - place.lift, font, color, Paragraph::of(own, line.start - first..shown - first));
+            let (start_x, shown) = (ends.map_or(x, |(from, _)| from), cut.map_or(line.end, |(end, _)| end));
+            let drawn = if cfg!(feature = "right-to-left") && cut.is_some() { Paragraph::of(own, line.start - first..shown - first) } else { paragraph };
+            self.text.draw_line(canvas, &tree.strings[line.start..shown], start_x, y - place.lift, font, color, drawn);
             if let Some((_, dots)) = ends {
                 self.text.draw(canvas, "…", dots, y - place.lift, font, color);
             }
             if font.decoration != Decoration::None {
-                self.rule(canvas, rect(x, y - place.lift, cut.map_or(line.width, |_| inside.w), place.line_height), font, color);
+                self.rule(canvas, rect(x, y - place.lift, cut.map_or(line.width, |_| inside.w), lh), font, color);
             }
-            #[cfg(feature = "right-to-left")]
-            if let Some([at, other]) = cursor {
-                self.caret(canvas, [x + at, x + other], y, place.line_height);
-            }
-            #[cfg(not(feature = "right-to-left"))]
-            if let Some(at) = cursor {
-                canvas.rect(rect(x + at, y, 1.0, place.line_height), self.theme.text);
-            }
+            self.draw_cursor(cursor, x, y, lh, canvas);
         }
-        // And the wavy lines under misspelled words, where checked (see `spell`).
-        if let Some(hooks) = self.spelling.hooks() {
-            (hooks.wavy)(canvas, self.spelling, at);
+    }
+
+    /// Draws a line's selection background and returns its cursor position, if any.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_marks(
+        &mut self,
+        range: [usize; 2],
+        caret: Option<usize>,
+        line: Line,
+        at: [f32; 2],
+        lh: f32,
+        font: Font,
+        scale: f32,
+        paragraph: Paragraph<'_>,
+        selected: &mut Vec<[f32; 2]>,
+        canvas: &mut Canvas,
+    ) -> Option<Carets> {
+        let text = &self.tree.strings[line.start..line.end];
+        let cursor = crate::text::marks(self.text, text, line.start, line.width, font, scale, paragraph, range, caret, self.after, selected);
+        for &[left, right] in selected.iter() {
+            canvas.rect(rect(at[0] + left, at[1], right - left, lh), self.theme.accent.with_alpha(0.35));
+        }
+        cursor
+    }
+
+    /// Draws a text cursor at `cursor` on a line starting at `(x, y)` of height `high`.
+    fn draw_cursor(&self, cursor: Option<Carets>, x: f32, y: f32, high: f32, canvas: &mut Canvas) {
+        #[cfg(feature = "right-to-left")]
+        if let Some([at, other]) = cursor {
+            self.caret(canvas, [x + at, x + other], y, high);
+        }
+        #[cfg(not(feature = "right-to-left"))]
+        if let Some(at) = cursor {
+            canvas.rect(rect(x + at, y, 1.0, high), self.theme.text);
         }
     }
 }
@@ -805,6 +933,51 @@ mod tests {
         trial.press(crate::Role::Button, "Icon");
         assert!(!trial.app);
     }
+
+    #[test]
+    fn dirtying_a_box_beside_a_cached_opacity_box_neither_panics_nor_corrupts_pixels() {
+        use super::Layer;
+        use crate::Length;
+        use crate::geom::rect;
+        // `Layer::holds` must reject empty or inverted clip intersections (e.g. a dirty clip
+        // completely to the right of a cached opacity layer on the same Y band).
+        let layer = Layer { id: 1, key: 1, area: [0, 0, 100, 100], pixels: vec![0; 100 * 100], filled: vec![[0, 100]; 100] };
+        assert!(layer.holds([10, 10, 80, 50]));
+        assert!(!layer.holds([150, 10, 100, 50]), "inverted horizontal part (clip right of layer)");
+        assert!(!layer.holds([50, 10, 50, 50]), "zero-width part");
+        assert!(!layer.holds([10, 50, 80, 10]), "inverted vertical part");
+        assert!(!layer.holds([10, 50, 80, 50]), "zero-height part");
+        assert!(!layer.holds([10, -5, 80, 50]), "above layer area");
+        assert!(!layer.holds([10, 50, 80, 120]), "below layer area");
+
+        // End-to-end: a cached see-through box on the left, and a box on the right sharing the
+        // same Y band that changes independently.
+        let describe_pair = |ui: &mut Ui, lit: bool| {
+            ui.row().pad(10.0).gap(30.0).open();
+            ui.column().w(Length::Px(100.0)).h(Length::Px(80.0)).pad(8.0).fill(Color::rgb(0x2060c0)).opacity(0.5).open();
+            ui.label("Cached");
+            ui.close();
+            let right_fill = if lit { Color::rgb(0xd04040) } else { Color::rgb(0x40a040) };
+            ui.column().w(Length::Px(100.0)).h(Length::Px(80.0)).pad(8.0).fill(right_fill).open();
+            ui.label(if lit { "Lit" } else { "Dim" });
+            ui.close();
+            ui.close();
+        };
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 300.0, h: 120.0 }, 1.0);
+        ui.run(&mut |ui| describe_pair(ui, false));
+        // Full redraw populates the opacity box's cached layer.
+        let mut screen = Surface { width: 300, height: 120, pixels: vec![0; 300 * 120] };
+        screen.redraw(&mut ui, rect(0.0, 0.0, 300.0, 120.0));
+        assert_eq!(screen.pixels, Surface::draw(&mut ui, 64).pixels);
+        // Dirty only the right box (same Y band, strictly to the right of the cached opacity box).
+        for lit in [true, false, true] {
+            let changed = ui.run(&mut |ui| describe_pair(ui, lit));
+            assert!(!changed.is_empty() && changed.x > 115.0, "dirty rect should lie to the right of the opacity box: {changed:?}");
+            screen.redraw(&mut ui, changed);
+            assert_eq!(screen.pixels, Surface::draw(&mut ui, 64).pixels);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "gpu-draw"))]
@@ -848,5 +1021,12 @@ mod gpu_tests {
         // Its texels are the layer's at a quarter: the box's white over blue, a quarter of it.
         let white = list.staging.iter().filter(|texel| **texel == 0x4040_4040).count();
         assert!(white > 1000, "{white} quarter-white texels");
+        // Clipping to a dirty box strictly to the right of the cached opacity box on the same Y
+        // band must skip blending rather than indexing out of bounds.
+        list.begin([300, 200]);
+        let mut canvas = Canvas::recording(&mut list, 300, 200, (0, 0), 1.0);
+        canvas.clip(crate::geom::rect(220.0, 10.0, 60.0, 60.0));
+        ui.paint(&mut canvas);
+        assert!(!list.failed);
     }
 }

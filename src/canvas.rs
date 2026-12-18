@@ -5,10 +5,11 @@
 //! The buffer need not be the whole window. A canvas knows where its buffer sits in the window,
 //! so a tall window can be drawn through a short buffer, strip by strip, and memory does not
 //! grow with the window.
-use crate::color::Color;
+use crate::color::{Blend, Color, div255};
 use crate::geom::{Point, Rect, pt, rect};
 use crate::path::Path;
 use crate::union_fill::UnionFill;
+use std::cell::RefCell;
 
 /// A shape's edges: calls the given function once per straight edge, with its two ends in
 /// window pixels.
@@ -177,8 +178,18 @@ impl<'a> Canvas<'a> {
         }
         let wide = if left < right && top < bottom { (right - left) as usize } else { return };
         let from = kept.len().saturating_sub(wide * (bottom - top) as usize);
-        for (y, under) in (top..bottom).zip(kept[from..].chunks_exact(wide)) {
-            self.row(y, left, right).iter_mut().zip(under).for_each(|(drawn, under)| *drawn = between(*under, *drawn, 255 - fade as u32));
+        if fade == 0 {
+            return kept.truncate(from);
+        }
+        let (stride, w_src, w_dst) = (self.width as usize, fade as u32, 255 - fade as u32);
+        let mut at = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
+        for under in kept[from..].chunks_exact(wide) {
+            let row = &mut self.pixels[at..at + wide];
+            match fade {
+                255 => row.copy_from_slice(under),
+                _ => blend_between(row, under, w_dst, w_src),
+            }
+            at += stride;
         }
         kept.truncate(from);
     }
@@ -200,17 +211,29 @@ impl<'a> Canvas<'a> {
     /// of `part` by `fade`, as `let_through` does: what is drawn there now shows through it.
     pub(crate) fn blend_layer(&mut self, [left, top, right, bottom]: [i32; 4], layer: &[u32], area: [i32; 4], fade: u8) {
         let (wide, solid) = ((area[2] - area[0]) as usize, 255 - fade as u32);
-        let rows = (top..bottom.max(top)).map(|y| (y - area[1]) as usize * wide + (left - area[0]) as usize);
-        let rows = rows.map(|from| &layer[from..from + (right - left).max(0) as usize]);
         // For the GPU, the layer as see-through as the box, premultiplied: laid over what the
         // GPU drew under it, that is the blend.
         #[cfg(feature = "gpu-draw")]
         if let Some(list) = self.list.as_deref_mut() {
+            let rows = (top..bottom.max(top)).map(|y| (y - area[1]) as usize * wide + (left - area[0]) as usize);
+            let rows = rows.map(|from| &layer[from..from + (right - left).max(0) as usize]);
             let faded: Vec<u32> = rows.flat_map(|row| row.iter().map(|drawn| between(0, *drawn, solid))).collect();
             return list.pixels(&faded, (right - left).max(0) as usize, [left, top], self.clip);
         }
-        for (y, drawn) in (top..).zip(rows) {
-            self.row(y, left, right.max(left)).iter_mut().zip(drawn).for_each(|(under, drawn)| *under = between(*under, *drawn, solid));
+        if left >= right || top >= bottom || fade == 255 {
+            return;
+        }
+        let (span, stride, w_dst) = ((right - left) as usize, self.width as usize, fade as u32);
+        let mut dst = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
+        let mut src = (top - area[1]) as usize * wide + (left - area[0]) as usize;
+        for _ in top..bottom {
+            let (row, drawn) = (&mut self.pixels[dst..dst + span], &layer[src..src + span]);
+            match fade {
+                0 => row.copy_from_slice(drawn),
+                _ => blend_between(row, drawn, w_dst, solid),
+            }
+            dst += stride;
+            src += wide;
         }
     }
 
@@ -237,9 +260,36 @@ impl<'a> Canvas<'a> {
             return list.failed = true;
         }
         let [left, top, right, bottom] = self.clip;
-        for y in top..bottom.max(top) {
-            spread(self.row(y, left, right.max(left)), 0);
+        if left >= right || top >= bottom {
+            return;
         }
+        if left == self.origin.0 && right == self.origin.0 + self.width {
+            let from = ((top - self.origin.1) * self.width) as usize;
+            let to = ((bottom - self.origin.1) * self.width) as usize;
+            return spread(&mut self.pixels[from..to], 0);
+        }
+        let (stride, span) = (self.width as usize, (right - left) as usize);
+        let mut at = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
+        for _ in top..bottom {
+            spread(&mut self.pixels[at..at + span], 0);
+            at += stride;
+        }
+    }
+
+    /// Fills or blends a pixel-aligned rectangle already within the clip.
+    #[inline(always)]
+    fn fill_box(&mut self, [left, top, right, bottom]: [i32; 4], blend: Blend) {
+        if left >= right || top >= bottom {
+            return;
+        }
+        if left == self.origin.0 && right == self.origin.0 + self.width {
+            let from = ((top - self.origin.1) * self.width) as usize;
+            let to = ((bottom - self.origin.1) * self.width) as usize;
+            return blend.span(&mut self.pixels[from..to]);
+        }
+        let (stride, span, rows) = (self.width as usize, (right - left) as usize, (bottom - top) as usize);
+        let at = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
+        fill_rows(self.pixels, at, stride, span, rows, blend);
     }
 
     /// A square-cornered rectangle. Its edges snap to whole pixels, so it is crisp. (Most of
@@ -252,16 +302,10 @@ impl<'a> Canvas<'a> {
         let (s, [cx0, cy0, cx1, cy1]) = (self.scale, self.clip);
         let (left, top) = (((r.x * s).round() as i32).max(cx0), ((r.y * s).round() as i32).max(cy0));
         let (right, bottom) = (((r.right() * s).round() as i32).min(cx1), ((r.bottom() * s).round() as i32).min(cy1));
-        if color.is_none() || left >= right {
+        if color.is_none() || left >= right || top >= bottom {
             return;
         }
-        let (solid, fill) = (color.a() == 255, color.0 | 0xff00_0000);
-        for y in top..bottom {
-            match solid {
-                true => spread(self.row(y, left, right), fill),
-                false => self.row(y, left, right).iter_mut().for_each(|p| *p = color.over(*p, 255)),
-            }
-        }
+        self.fill_box([left, top, right, bottom], Blend::new(color));
     }
 
     /// A filled rectangle with rounded corners.
@@ -299,19 +343,141 @@ impl<'a> Canvas<'a> {
         if left >= right || top >= bottom {
             return;
         }
-        for y in top..bottom {
-            let py = y as f32 + 0.5;
-            let dy = (y0 + radius - py).max(py - (y1 - radius)).max(0.0);
-            for (i, p) in self.row(y, left, right).iter_mut().enumerate() {
-                let px = (left + i as i32) as f32 + 0.5;
-                let dx = (x0 + radius - px).max(px - (x1 - radius)).max(0.0);
-                // This pixel's distance outside the rectangle. Under the box nothing shows
-                // anyway; but the shadow hangs lower, and the strip showing below the box's
-                // bottom edge is darkest.
-                let away = (dx * dx + dy * dy).sqrt() - radius;
-                let near = if away > -1.0 { (1.0 - away / reach).clamp(0.0, 1.0) } else { (py >= y1 - drop - radius - 1.0) as u8 as f32 };
-                *p = color.over(*p, (near * near * 255.0) as u32);
+        let (blend, x_lo, x_hi) = (Blend::new(color), x0 + radius, x1 - radius);
+        let (y_lo, y_hi, under_y) = (y0 + radius, y1 - radius, y1 - drop - radius - 1.0);
+        let mid_l = (x_lo - 0.5).ceil().clamp(left as f32, right as f32) as i32;
+        let mid_r = ((x_hi - 0.5).floor() + 1.0).clamp(mid_l as f32, right as f32) as i32;
+        let mid_top = (y_lo - 0.5).ceil().clamp(top as f32, bottom as f32) as i32;
+        let mid_bot = ((y_hi - 0.5).floor() + 1.0).clamp(mid_top as f32, bottom as f32) as i32;
+        let split_y = (under_y - 0.5).ceil().clamp(mid_top as f32, mid_bot as f32) as i32;
+        let (limit, inner_r) = ((radius + reach) * (radius + reach), (radius - 1.001).max(0.0));
+        let inner_lim = if radius > 1.001 { inner_r * inner_r } else { -1.0 };
+        let (xs, edges, params) = ([left, mid_l, mid_r, right], [x_lo, x_hi, y_lo, y_hi], [radius, reach, limit, inner_lim, under_y]);
+        let (left_n, far_n) = ((mid_l - left) as usize, (right - mid_r) as usize);
+        let ints = x0.fract() == 0.0 && y0.fract() == 0.0 && x1.fract() == 0.0 && y1.fract() == 0.0 && radius.fract() == 0.0 && reach.fract() == 0.0;
+        let side = (radius + reach) as usize;
+        let canonical = ints && side > 0 && side <= 32 && y1 - y0 >= 2.0 * radius + drop + 1.0 && x0.abs().max(y0.abs()).max(x1.abs()).max(y1.abs()) <= 4_194_304.0;
+        if canonical {
+            let box_px = [(x0 - reach) as i32, (x1 + reach) as i32, (y0 - reach) as i32, (y1 + reach) as i32];
+            return SHADOWS.with(|cache| {
+                let mut slot = cache.borrow_mut();
+                let mask = slot.get_or_insert_with(|| Box::new(ShadowCache::new())).get(radius, reach, side);
+                self.shadow_corner_band(&mask.top, box_px, xs, top..mid_top, side, [radius, reach, 0.0], blend);
+                self.shadow_mid(mid_top..split_y, xs, [x_lo, x_hi, radius, reach], blend);
+                self.shadow_band(split_y..mid_bot, xs, edges, params, blend);
+                self.shadow_corner_band(&mask.bot, box_px, xs, mid_bot..bottom, side, [radius, reach, 1.0], blend);
+            });
+        }
+        if mid_top < split_y && left_n <= 64 && far_n <= 64 {
+            self.shadow_band(top..mid_top, xs, edges, params, blend);
+            self.shadow_mid(mid_top..split_y, xs, [x_lo, x_hi, radius, reach], blend);
+            self.shadow_band(split_y..bottom, xs, edges, params, blend);
+            return;
+        }
+        self.shadow_band(top..bottom, xs, edges, params, blend);
+    }
+
+    /// Draws the top or bottom corner band of a canonical shadow from a cached quarter-corner mask.
+    #[allow(clippy::too_many_arguments)]
+    fn shadow_corner_band(
+        &mut self,
+        mask: &[u8; 1024],
+        [x_start, x_end, y_start, y_end]: [i32; 4],
+        [left, mid_l, mid_r, right]: [i32; 4],
+        rows: std::ops::Range<i32>,
+        side: usize,
+        [radius, reach, below]: [f32; 3],
+        blend: Blend,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let (nl, nr) = ((left - x_start).min(side as i32) as usize, (mid_l - x_start).min(side as i32) as usize);
+        let (fl, fr) = ((x_end - right).min(side as i32) as usize, (x_end - mid_r).min(side as i32) as usize);
+        let (left_n, mid_n, solid) = ((mid_l - left) as usize, (mid_r - mid_l) as usize, blend.is_solid());
+        let (stride, span) = (self.width as usize, (right - left) as usize);
+        let mut at = ((rows.start - self.origin.1) * self.width + (left - self.origin.0)) as usize;
+        for y in rows {
+            let cy = (y - y_start).min(y_end - 1 - y) as usize;
+            let crow = &mask[cy * side..cy * side + side];
+            let (near, rest) = self.pixels[at..at + span].split_at_mut(left_n);
+            let (mid, far) = rest.split_at_mut(mid_n);
+            match solid {
+                true => (blend.mask_solid(near, &crow[nl..nr]), blend.mask_solid_rev(far, &crow[fl..fr])),
+                false => (blend.mask_alpha(near, &crow[nl..nr]), blend.mask_alpha_rev(far, &crow[fl..fr])),
+            };
+            if !mid.is_empty() {
+                let dy = side as f32 - (cy as f32 + 0.5);
+                let away = (dy * dy).sqrt() - radius;
+                let near = if away > -1.0 { (1.0 - away / reach).clamp(0.0, 1.0) } else { below };
+                let cov = (near * near * 255.0) as u32;
+                let a = if solid { cov } else { div255(blend.alpha() * cov) };
+                blend.span_alpha(mid, a);
             }
+            at += stride;
+        }
+    }
+
+    /// Draws rows of a shadow where `dy > 0`, `py >= under_y`, or edge spans exceed 64 pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn shadow_band(
+        &mut self,
+        rows: std::ops::Range<i32>,
+        [left, mid_l, mid_r, right]: [i32; 4],
+        [x_lo, x_hi, y_lo, y_hi]: [f32; 4],
+        [radius, reach, limit, inner_lim, under_y]: [f32; 5],
+        blend: Blend,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let (left_n, mid_n, stride, span) = ((mid_l - left) as usize, (mid_r - mid_l) as usize, self.width as usize, (right - left) as usize);
+        let mut at = ((rows.start - self.origin.1) * self.width + (left - self.origin.0)) as usize;
+        for y in rows {
+            let py = y as f32 + 0.5;
+            let dy = (y_lo - py).max(py - y_hi).max(0.0);
+            let (dy2, below) = (dy * dy, (py >= under_y) as u8 as f32);
+            let (near, rest) = self.pixels[at..at + span].split_at_mut(left_n);
+            let (mid, far) = rest.split_at_mut(mid_n);
+            shadow_edge(near, left, [x_lo, x_hi], dy2, [radius, reach, limit, inner_lim, below], blend);
+            shadow_edge(far, mid_r, [x_lo, x_hi], dy2, [radius, reach, limit, inner_lim, below], blend);
+            if !mid.is_empty() && dy2 < limit {
+                // Under the box nothing shows anyway; below its lower edge the shadow is darkest.
+                let away = dy2.sqrt() - radius;
+                let near = if away > -1.0 { (1.0 - away / reach).clamp(0.0, 1.0) } else { below };
+                let cov = (near * near * 255.0) as u32;
+                let a = if blend.is_solid() { cov } else { div255(blend.alpha() * cov) };
+                blend.span_alpha(mid, a);
+            }
+            at += stride;
+        }
+    }
+
+    /// Draws middle rows of a shadow (`dy == 0`, `py < under_y`) using precomputed 1D edge alphas.
+    fn shadow_mid(&mut self, rows: std::ops::Range<i32>, [left, mid_l, mid_r, right]: [i32; 4], [x_lo, x_hi, radius, reach]: [f32; 4], blend: Blend) {
+        if rows.is_empty() {
+            return;
+        }
+        let (left_n, mid_n, far_n) = ((mid_l - left) as usize, (mid_r - mid_l) as usize, (right - mid_r) as usize);
+        let (mut lbuf, mut rbuf) = ([0u8; 64], [0u8; 64]);
+        let (lo, ln) = shadow_profile(&mut lbuf, left, left_n, [x_lo, x_hi], [radius, reach], blend);
+        let (ro, rn) = shadow_profile(&mut rbuf, mid_r, far_n, [x_lo, x_hi], [radius, reach], blend);
+        let mid_away = 0.0f32.sqrt() - radius;
+        let mid_cov = if mid_away > -1.0 { ((1.0 - mid_away / reach).clamp(0.0, 1.0).powi(2) * 255.0) as u32 } else { 0 };
+        let mid_a = if blend.is_solid() { mid_cov } else { div255(blend.alpha() * mid_cov) };
+        let (stride, solid) = (self.width as usize, blend.is_solid());
+        let (l_off, r_off, m_off) = (lo, left_n + mid_n + ro, left_n);
+        let (lmask, rmask) = (&lbuf[lo..lo + ln], &rbuf[ro..ro + rn]);
+        let mut at = ((rows.start - self.origin.1) * self.width + (left - self.origin.0)) as usize;
+        for _ in rows {
+            match solid {
+                true => (blend.mask_solid(&mut self.pixels[at + l_off..at + l_off + ln], lmask), blend.mask_solid(&mut self.pixels[at + r_off..at + r_off + rn], rmask)),
+                false => (blend.mask_scaled(&mut self.pixels[at + l_off..at + l_off + ln], lmask), blend.mask_scaled(&mut self.pixels[at + r_off..at + r_off + rn], rmask)),
+            };
+            if mid_n > 0 && mid_a != 0 {
+                blend.span_alpha(&mut self.pixels[at + m_off..at + m_off + mid_n], mid_a);
+            }
+            at += stride;
         }
     }
 
@@ -333,23 +499,7 @@ impl<'a> Canvas<'a> {
         if left >= right || top >= bottom {
             return;
         }
-        let hollow = thick.is_finite();
-        // A pixel's coverage by the shape; for an outline, minus the hole's.
-        let cover_at = |x: i32, y: i32| -> f32 {
-            let outer = inside(x, y, x0, y0, x1, y1, radius);
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            // Inside the hole's bounding box but outside its rounded corner counts as outline.
-            if !hollow || outer <= 0.0 || px < x0 + thick || px > x1 - thick || py < y0 + thick || py > y1 - thick {
-                return outer;
-            }
-            outer - inside(x, y, x0 + thick, y0 + thick, x1 - thick, y1 - thick, (radius - thick).max(0.0)).min(outer)
-        };
-        let (solid, fill) = (color.a() == 255, color.0 | 0xff00_0000);
-        // Fully covered pixels are filled a run at a time.
-        let lay = |stretch: &mut [u32]| match solid {
-            true => spread(stretch, fill),
-            false => stretch.iter_mut().for_each(|p| *p = color.over(*p, 255)),
-        };
+        let (hollow, blend) = (thick.is_finite(), Blend::new(color));
         // Only the four corners need per-pixel work. A row through them has a middle that is
         // all shape or all hole; a row between them is all shape, or for an outline its two
         // sides.
@@ -357,38 +507,128 @@ impl<'a> Canvas<'a> {
         // Clamped to 2^24 pixels, as are the corners: beyond that is far off any canvas, and no
         // sum overflows.
         let ends = (radius.ceil() as i32).max(edge).min(1 << 24);
-        // The four corners are one corner mirrored: its per-pixel coverage is computed once,
-        // when the corner is small enough to cache and any corner is drawn at all. (For a long
-        // list row where only a button changed, none is.)
         let far = |at: f32| at.clamp(-16_777_216.0, 16_777_216.0) as i32;
-        let (x0, y0, x1, y1) = (far(x0), far(y0), far(x1), far(y1));
-        let (mut corner, kept) = ([0u8; 256], ends <= 16);
-        let shows = (top < y0 + ends || bottom > y1 - ends) && (left < x0 + ends || right > x1 - ends);
-        for at in 0..if kept && shows { ends * ends } else { 0 } {
-            corner[at as usize] = (cover_at(x0 + at % ends, y0 + at / ends) * 255.0) as u8;
+        let (ix0, iy0, ix1, iy1) = (far(x0), far(y0), far(x1), far(y1));
+        let mid_top = (iy0 + ends).clamp(top, bottom);
+        let mid_bot = (iy1 - ends).clamp(mid_top, bottom);
+        if mid_top < mid_bot {
+            self.ring_middle([left, mid_top, right, mid_bot], [ix0, ix1], edge, hollow, blend);
         }
-        let covered = |x: i32, y: i32| match kept {
-            true => corner[((y - y0).min(y1 - 1 - y) * ends + (x - x0).min(x1 - 1 - x)) as usize] as u32,
-            false => (cover_at(x, y) * 255.0) as u32,
-        };
-        for y in top..bottom {
-            let cornered = y < y0 + ends || y >= y1 - ends;
-            let side = if cornered { ends } else { edge };
-            let from = (x0 + side).clamp(left, right);
-            let to = (x1 - side).clamp(from, right);
-            let whole = cover_at((x0 + x1) / 2, y) >= 1.0;
-            let (near, rest) = self.row(y, left, right).split_at_mut((from - left) as usize);
-            let (middle, far) = rest.split_at_mut((to - from) as usize);
-            match cornered {
-                true => near.iter_mut().enumerate().for_each(|(i, p)| *p = color.over(*p, covered(left + i as i32, y))),
-                false => lay(near),
+        if top >= mid_top && mid_bot >= bottom {
+            return;
+        }
+        // Square outline: top and bottom bands are full-coverage rectangles too.
+        if radius == 0.0 && x0.abs().max(y0.abs()).max(x1.abs()).max(y1.abs()) <= 16_777_216.0 {
+            self.fill_box([left, top, right, mid_top], blend);
+            self.fill_box([left, mid_bot, right, bottom], blend);
+            return;
+        }
+        self.ring_corners([x0, y0, x1, y1], [ix0, iy0, ix1, iy1], [left, top, right, bottom, mid_top, mid_bot], radius, thick, ends, blend);
+    }
+
+    /// Draws the non-corner middle rows of a rounded rect or outline.
+    fn ring_middle(&mut self, [left, top, right, bottom]: [i32; 4], [x0, x1]: [i32; 2], edge: i32, hollow: bool, blend: Blend) {
+        if !hollow {
+            return self.fill_box([left, top, right, bottom], blend);
+        }
+        let from = (x0 + edge).clamp(left, right);
+        let to = (x1 - edge).clamp(from, right);
+        self.fill_box([left, top, from, bottom], blend);
+        self.fill_box([to, top, right, bottom], blend);
+    }
+
+    /// Draws the top and bottom corner bands of a rounded rect or outline.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn ring_corners(&mut self, bounds: [f32; 4], ints: [i32; 4], view: [i32; 6], radius: f32, thick: f32, ends: i32, blend: Blend) {
+        let ([x0, y0, x1, y1], [ix0, iy0, ix1, iy1], [left, top, right, bottom, mid_top, mid_bot]) = (bounds, ints, view);
+        let (from, hollow) = ((ix0 + ends).clamp(left, right), thick.is_finite());
+        let (to, hy0, hy1) = ((ix1 - ends).clamp(from, right), y0 + thick, y1 - thick);
+        let (xs, ys) = ([left, from, to, right], [top, mid_top, mid_bot, bottom]);
+        if left >= from && to >= right {
+            // Only the straight middle between corners is visible: no corner mask needed.
+            return self.ring_corner_mids([from, to], ys, hollow, [hy0, hy1], blend);
+        }
+        let bound_max = x0.abs().max(y0.abs()).max(x1.abs()).max(y1.abs());
+        if ends > 16 || bound_max > 16_777_216.0 || ix1 - ix0 < 2 * ends {
+            return self.ring_corners_slow(bounds, xs, ys, radius, thick, blend);
+        }
+        // The four corners are one corner mirrored: canonical corners (half-integer radii, not
+        // overlapping across the box) depend only on `(radius, thick)` and are cached per thread.
+        if iy1 - iy0 >= 2 * ends && (radius * 2.0).fract() == 0.0 && bound_max <= 4_194_304.0 {
+            return CORNERS.with(|cache| {
+                let mut slot = cache.borrow_mut();
+                let mask = slot.get_or_insert_with(|| Box::new(CornerCache::new())).get(radius, thick, ends as usize);
+                self.lay_corner_band(mask, ints, xs, top..mid_top, ends as usize, hollow, [hy0, hy1], blend);
+                self.lay_corner_band(mask, ints, xs, mid_bot..bottom, ends as usize, hollow, [hy0, hy1], blend);
+            });
+        }
+        let mut mask = [0u8; 256];
+        fill_local_corner(&mut mask, bounds, [ix0, iy0], radius, thick, ends);
+        self.lay_corner_band(&mask, ints, xs, top..mid_top, ends as usize, hollow, [hy0, hy1], blend);
+        self.lay_corner_band(&mask, ints, xs, mid_bot..bottom, ends as usize, hollow, [hy0, hy1], blend);
+    }
+
+    /// Draws only the straight middle span in the top and bottom corner bands.
+    fn ring_corner_mids(&mut self, [from, to]: [i32; 2], [top, mid_top, mid_bot, bottom]: [i32; 4], hollow: bool, [hy0, hy1]: [f32; 2], blend: Blend) {
+        if !hollow {
+            self.fill_box([from, top, to, mid_top], blend);
+            self.fill_box([from, mid_bot, to, bottom], blend);
+            return;
+        }
+        for y in (top..mid_top).chain(mid_bot..bottom) {
+            let py = y as f32 + 0.5;
+            if py < hy0 || py > hy1 {
+                blend.span(self.row(y, from, to));
             }
-            match cornered {
-                true => far.iter_mut().enumerate().for_each(|(i, p)| *p = color.over(*p, covered(to + i as i32, y))),
-                false => lay(far),
+        }
+    }
+
+    /// Draws one corner band (`rows`) from a precomputed `ends`x`ends` quarter-corner mask.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn lay_corner_band(
+        &mut self,
+        mask: &[u8; 256],
+        [x0, y0, x1, y1]: [i32; 4],
+        [left, from, to, right]: [i32; 4],
+        rows: std::ops::Range<i32>,
+        ends: usize,
+        hollow: bool,
+        [hy0, hy1]: [f32; 2],
+        blend: Blend,
+    ) {
+        let (nl, nr) = ((left - x0).min(ends as i32) as usize, (from - x0).min(ends as i32) as usize);
+        let (fl, fr) = ((x1 - right).min(ends as i32) as usize, (x1 - to).min(ends as i32) as usize);
+        let (near_n, mid_n) = ((from - left) as usize, (to - from) as usize);
+        let (stride, span) = (self.width as usize, (right - left) as usize);
+        let mut at = ((rows.start - self.origin.1) * self.width + (left - self.origin.0)) as usize;
+        for y in rows {
+            let cy = (y - y0).min(y1 - 1 - y) as usize;
+            let crow = &mask[cy * ends..cy * ends + ends];
+            let (near, rest) = self.pixels[at..at + span].split_at_mut(near_n);
+            let (mid, far) = rest.split_at_mut(mid_n);
+            blend.mask_short(near, &crow[nl..nr]);
+            blend.mask_short_rev(far, &crow[fl..fr]);
+            if !mid.is_empty() && (!hollow || (y as f32 + 0.5) < hy0 || (y as f32 + 0.5) > hy1) {
+                blend.span(mid);
             }
-            if whole {
-                lay(middle);
+            at += stride;
+        }
+    }
+
+    /// Per-pixel fallback for large corners (`ends > 16`), very narrow pills, or huge coordinates.
+    #[cold]
+    fn ring_corners_slow(&mut self, bounds: [f32; 4], [left, from, to, right]: [i32; 4], [top, mid_top, mid_bot, bottom]: [i32; 4], radius: f32, thick: f32, blend: Blend) {
+        let (hollow, hy0, hy1) = (thick.is_finite(), bounds[1] + thick, bounds[3] - thick);
+        let (near_n, mid_n) = ((from - left) as usize, (to - from) as usize);
+        for y in (top..mid_top).chain(mid_bot..bottom) {
+            let (near, rest) = self.row(y, left, right).split_at_mut(near_n);
+            let (mid, far) = rest.split_at_mut(mid_n);
+            near.iter_mut().enumerate().for_each(|(i, p)| *p = blend.over(*p, (ring_cover_at(left + i as i32, y, bounds, radius, thick) * 255.0) as u32));
+            far.iter_mut().enumerate().for_each(|(i, p)| *p = blend.over(*p, (ring_cover_at(to + i as i32, y, bounds, radius, thick) * 255.0) as u32));
+            if !mid.is_empty() && (!hollow || (y as f32 + 0.5) < hy0 || (y as f32 + 0.5) > hy1) {
+                blend.span(mid);
             }
         }
     }
@@ -414,14 +654,54 @@ impl<'a> Canvas<'a> {
         // direction; and the distance along it from the centre to the outermost pixel.
         let (mid_x, mid_y, half_x, half_y) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, ((x1 - x0 - 1.0) / 2.0).max(0.5), ((y1 - y0 - 1.0) / 2.0).max(0.5));
         let (sin, cos) = turn.map_or((0.0, 0.0), |turn| turn.to_radians().sin_cos());
-        let reach = (sin.abs() * half_x + cos.abs() * half_y).max(0.5);
+        let (reach, ends) = ((sin.abs() * half_x + cos.abs() * half_y).max(0.5), (radius.ceil() as i32).min(1 << 24));
+        let far = |at: f32| at.clamp(-16_777_216.0, 16_777_216.0) as i32;
+        let (ix0, iy0, ix1, iy1) = (far(x0), far(y0), far(x1), far(y1));
+        if turn.is_some() && sin == 0.0 {
+            return self.gradient_vertical([x0, y0, x1, y1], [ix0, iy0, ix1, iy1], [left, top, right, bottom], radius, ends, [mid_y, cos, 2.0 * reach], colors);
+        }
+        let denom = 2.0 * reach;
         for y in top..bottom {
+            let (dy, cornered) = (y as f32 + 0.5 - mid_y, radius > 0.0 && (y < iy0 + ends || y >= iy1 - ends));
+            let (dy_cos, dy_h) = (dy * cos, dy / half_y);
             for (i, p) in self.row(y, left, right).iter_mut().enumerate() {
                 let x = left + i as i32;
-                let (dx, dy) = (x as f32 + 0.5 - mid_x, y as f32 + 0.5 - mid_y);
-                let along = if turn.is_some() { 0.5 + (dx * sin - dy * cos) / (2.0 * reach) } else { (dx / half_x).hypot(dy / half_y) };
-                *p = color_at(colors, along).over(*p, (inside(x, y, x0, y0, x1, y1, radius) * 255.0) as u32);
+                let dx = x as f32 + 0.5 - mid_x;
+                let along = if turn.is_some() { 0.5 + (dx * sin - dy_cos) / denom } else { (dx / half_x).hypot(dy_h) };
+                let cov = if cornered && (x < ix0 + ends || x >= ix1 - ends) { (inside(x, y, x0, y0, x1, y1, radius) * 255.0) as u32 } else { 255 };
+                *p = color_at(colors, along).over(*p, cov);
             }
+        }
+    }
+
+    /// A vertical linear gradient (`sin == 0`): one colour per row, filled a run at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn gradient_vertical(
+        &mut self,
+        [x0, y0, x1, y1]: [f32; 4],
+        [ix0, iy0, ix1, iy1]: [i32; 4],
+        [left, top, right, bottom]: [i32; 4],
+        radius: f32,
+        ends: i32,
+        [mid_y, cos, denom]: [f32; 3],
+        colors: &[(f32, Color)],
+    ) {
+        let from = (ix0 + ends).clamp(left, right);
+        let to = (ix1 - ends).clamp(from, right);
+        let (near_n, mid_n) = ((from - left) as usize, (to - from) as usize);
+        for y in top..bottom {
+            let dy = y as f32 + 0.5 - mid_y;
+            let blend = Blend::new(color_at(colors, 0.5 + (-dy * cos) / denom));
+            let row = self.row(y, left, right);
+            if radius == 0.0 || (y >= iy0 + ends && y < iy1 - ends) {
+                blend.span(row);
+                continue;
+            }
+            let (near, rest) = row.split_at_mut(near_n);
+            let (mid, far) = rest.split_at_mut(mid_n);
+            near.iter_mut().enumerate().for_each(|(i, p)| *p = blend.over(*p, (inside(left + i as i32, y, x0, y0, x1, y1, radius) * 255.0) as u32));
+            far.iter_mut().enumerate().for_each(|(i, p)| *p = blend.over(*p, (inside(to + i as i32, y, x0, y0, x1, y1, radius) * 255.0) as u32));
+            blend.span(mid);
         }
     }
 
@@ -434,7 +714,7 @@ impl<'a> Canvas<'a> {
         }
         let (s, to) = (size * self.scale, pt(at.x * self.scale, at.y * self.scale));
         if !color.is_none() {
-            self.fill_with(&mut |each| path.flatten(s, to, 1.0, each), false, |_, _| color);
+            self.fill_one(&mut |each| path.flatten(s, to, 1.0, each), color);
         }
     }
 
@@ -466,8 +746,9 @@ impl<'a> Canvas<'a> {
         let used = stride * (bottom - top) as usize * FINE;
         cells.resize(cells.len().max(used), 0);
         path.flatten(s, to, fine, |a, b| thick(&mut cells[..used], stride, (left * FINE as i32, top * FINE as i32), a, b, reach));
+        let blend = Blend::new(color);
         for (y, rows) in cells[..used].chunks_exact_mut(stride * FINE).enumerate() {
-            lay(self.row(top + y as i32, left, right), rows, stride, color);
+            lay(self.row(top + y as i32, left, right), rows, stride, blend);
         }
         self.cells = cells;
     }
@@ -480,7 +761,12 @@ impl<'a> Canvas<'a> {
         if let Some(list) = self.list.as_deref_mut() {
             return list.fill_one(edges, color, self.scale, self.clip);
         }
-        self.fill_with(edges, false, |_, _| color);
+        if color.is_none() {
+            return;
+        }
+        if let Some(area) = self.summed(edges) {
+            self.lay_summed_solid(&area, color);
+        }
     }
 
     /// Fills whatever `edges` encloses. It is asked for its edges twice: for the bounds, then
@@ -591,17 +877,26 @@ impl<'a> Canvas<'a> {
     /// Lays coverage summed over `area` down in `ink`: by the even-odd rule, or nonzero.
     fn lay_summed(&mut self, area: &Summed, even_odd: bool, mut ink: impl FnMut(i32, i32) -> Color) {
         let (cover, (stride, _)) = (std::mem::take(&mut self.cover), area.size());
-        let skipped = (area.from - area.left) as usize;
+        let (skipped, row_stride, span) = ((area.from - area.left) as usize, self.width as usize, (area.to - area.from) as usize);
+        let mut at = ((area.top - self.origin.1) * self.width + (area.from - self.origin.0)) as usize;
         for (y, cells) in cover.chunks_exact(stride).enumerate() {
-            let mut sum: f32 = cells[..skipped].iter().sum();
-            for ((p, cell), x) in self.row(area.top + y as i32, area.from, area.to).iter_mut().zip(&cells[skipped..]).zip(area.from..) {
-                sum += cell;
-                // Winding twice, four times… is as good as zero.
-                let share = if even_odd { (sum - 2.0 * (sum / 2.0).round()).abs() } else { sum.abs().min(1.0) };
-                // The colour is asked for only where the shape is: it may be costly.
-                let color = if share > 0.0 { ink(x, area.top + y as i32) } else { Color::NONE };
-                *p = color.over(*p, (share * 255.0 + 0.5) as u32);
-            }
+            let sum: f32 = cells[..skipped].iter().sum();
+            lay_ink_row(&mut self.pixels[at..at + span], &cells[skipped..], sum, area.from, area.top + y as i32, even_odd, &mut ink);
+            at += row_stride;
+        }
+        self.cover = cover;
+    }
+
+    /// Lays coverage summed over `area` down in a single colour by the nonzero rule.
+    fn lay_summed_solid(&mut self, area: &Summed, color: Color) {
+        let (cover, (stride, _)) = (std::mem::take(&mut self.cover), area.size());
+        let (skipped, blend) = ((area.from - area.left) as usize, Blend::new(color));
+        let (row_stride, span) = (self.width as usize, (area.to - area.from) as usize);
+        let mut at = ((area.top - self.origin.1) * self.width + (area.from - self.origin.0)) as usize;
+        for cells in cover.chunks_exact(stride) {
+            let sum: f32 = cells[..skipped].iter().sum();
+            lay_solid_row(&mut self.pixels[at..at + span], &cells[skipped..], sum, blend);
+            at += row_stride;
         }
         self.cover = cover;
     }
@@ -630,7 +925,14 @@ impl<'a> Canvas<'a> {
         }
         // Blends two colours `t`/256 of the way: red and blue in one step, green and alpha in
         // another.
-        let covered = corners([x0, y0, x1, y1], radius * s);
+        let (covered, unscaled) = (corners([x0, y0, x1, y1], radius * s), x1 - x0 == width as i32 && y1 - y0 == height as i32);
+        if unscaled {
+            for y in y0.max(cy0)..y1.min(cy1) {
+                let src = &pixels[(y - y0) as usize * width + (from - x0) as usize..];
+                self.row(y, from, to).iter_mut().zip(src).enumerate().for_each(|(i, (p, &c))| *p = Color(c).over(*p, covered(from + i as i32, y)));
+            }
+            return;
+        }
         let mix = |a: u32, b: u32, t: u32| ((((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t) >> 8) & 0xff00ff) | (((a >> 8 & 0xff00ff) * (256 - t) + (b >> 8 & 0xff00ff) * t) & 0xff00_ff00);
         for y in y0.max(cy0)..y1.min(cy1) {
             // Where this pixel's centre falls in the image: between which two rows, and how
@@ -687,15 +989,15 @@ impl<'a> Canvas<'a> {
         }
         let ([cx0, cy0, cx1, cy1], high) = (self.clip, (pixels.len() / width.max(1)) as i32);
         let (from, to) = (x.max(cx0), x.saturating_add(width as i32).min(cx1));
+        if from >= to {
+            return;
+        }
         for row in y.max(cy0)..y.saturating_add(high).min(cy1) {
-            if from >= to {
-                return;
-            }
             let start = (row - y) as usize * width;
             let (under, block) = (self.row(row, from, to), &pixels[start + (from - x) as usize..start + (to - x) as usize]);
             match solid {
                 true => under.copy_from_slice(block),
-                false => under.iter_mut().zip(block).for_each(|(under, over)| *under = laid(*over, *under)),
+                false => under.iter_mut().zip(block).filter(|(_, over)| **over >> 24 != 0).for_each(|(under, &over)| *under = laid(over, *under)),
             }
         }
     }
@@ -712,10 +1014,10 @@ impl<'a> Canvas<'a> {
         }
         let ([cx0, cy0, cx1, cy1], high) = (self.clip, (block.len() / width.max(1)) as i32);
         let (from, to) = (x.max(cx0), x.saturating_add(width as i32).min(cx1));
+        if from >= to {
+            return;
+        }
         for row in y.max(cy0)..y.saturating_add(high).min(cy1) {
-            if from >= to {
-                return;
-            }
             let start = (row - y) as usize * width + (from - x) as usize;
             let covered = self.row(row, from, to).iter_mut().zip(&block[start..]).zip(from..).filter(|((_, cover), _)| **cover >> 24 != 0);
             covered.for_each(|((pixel, cover), x)| *pixel = color(x, row).over(*pixel, cover >> 24));
@@ -738,24 +1040,20 @@ impl<'a> Canvas<'a> {
             return;
         }
         let [cx0, cy0, cx1, cy1] = self.clip;
-        for (j, line) in cover.chunks_exact(width).enumerate() {
-            // A position too far to be a pixel count is simply out of view.
-            let py = y.saturating_add(j as i32);
-            if py < cy0 || py >= cy1 {
-                continue;
-            }
-            let (from, to) = (x.max(cx0), x.saturating_add(width as i32).min(cx1));
-            if from >= to {
-                return;
-            }
-            let dest = self.row(py, from, to);
-            let covered = dest.iter_mut().zip(&line[(from - x) as usize..]).filter(|(_, cover)| **cover > 0);
-            covered.for_each(|(p, cover)| *p = color.over(*p, *cover as u32));
+        let (x0, x1) = ((x as i64).max(cx0 as i64), (x as i64 + width as i64).min(cx1 as i64));
+        let (y0, y1) = ((y as i64).max(cy0 as i64), (y as i64 + (cover.len() / width) as i64).min(cy1 as i64));
+        if x0 >= x1 || y0 >= y1 {
+            return;
         }
+        let (span, rows, stride) = ((x1 - x0) as usize, (y1 - y0) as usize, self.width as usize);
+        let dst = ((y0 as i32 - self.origin.1) * self.width + (x0 as i32 - self.origin.0)) as usize;
+        let src = (y0 - y as i64) as usize * width + (x0 - x as i64) as usize;
+        mask_rows(self.pixels, dst, stride, cover, src, width, span, rows, Blend::new(color));
     }
 }
 
-#[inline]
+#[cfg(feature = "gpu-draw")]
+#[inline(always)]
 /// Interpolates from pixel `from` to pixel `to` by `along` (0 none, 255 all): each channel in
 /// its own byte, rounded as `laid` does.
 fn between(from: u32, to: u32, along: u32) -> u32 {
@@ -767,8 +1065,21 @@ fn between(from: u32, to: u32, along: u32) -> u32 {
     part(from & 0x00ff_00ff, to & 0x00ff_00ff) | part(from >> 8 & 0x00ff_00ff, to >> 8 & 0x00ff_00ff) << 8
 }
 
+/// Interpolates each pixel of `dst` with `src` by weights `w_dst` and `w_src` (`w_dst + w_src == 255`),
+/// rounded as `laid` does.
+#[inline(always)]
+fn blend_between(dst: &mut [u32], src: &[u32], w_dst: u32, w_src: u32) {
+    let n = dst.len().min(src.len());
+    for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+        let a = *d;
+        let rb = (a & 0x00ff_00ff) * w_dst + (s & 0x00ff_00ff) * w_src + 0x0080_0080;
+        let ag = (a >> 8 & 0x00ff_00ff) * w_dst + (s >> 8 & 0x00ff_00ff) * w_src + 0x0080_0080;
+        *d = ((rb + (rb >> 8 & 0x00ff_00ff)) >> 8 & 0x00ff_00ff) | ((ag + (ag >> 8 & 0x00ff_00ff)) >> 8 & 0x00ff_00ff) << 8;
+    }
+}
+
 /// Composites premultiplied pixel `over` onto `under`.
-#[inline]
+#[inline(always)]
 fn laid(over: u32, under: u32) -> u32 {
     let clear = 255 - (over >> 24);
     if clear == 0 || clear == 255 {
@@ -776,8 +1087,257 @@ fn laid(over: u32, under: u32) -> u32 {
     }
     // Two channels of the lower pixel at a time, times the upper's transparency, over 255: each
     // stays in its own byte.
-    let part = |pair: u32| (pair * clear + 0x0080_0080 + ((pair * clear + 0x0080_0080) >> 8 & 0x00ff_00ff)) >> 8 & 0x00ff_00ff;
+    let part = |pair: u32| {
+        let prod = pair * clear + 0x0080_0080;
+        (prod + (prod >> 8 & 0x00ff_00ff)) >> 8 & 0x00ff_00ff
+    };
     over + (part(under & 0x00ff_00ff) | part(under >> 8 & 0x00ff_00ff) << 8)
+}
+
+/// Fills or blends `rows` spans of `span` pixels, `stride` apart in `pixels`.
+#[inline(always)]
+fn fill_rows(pixels: &mut [u32], mut at: usize, stride: usize, span: usize, rows: usize, blend: Blend) {
+    if blend.is_solid() {
+        let fill = blend.fill();
+        for _ in 0..rows {
+            pixels[at..at + span].fill(fill);
+            at += stride;
+        }
+        return;
+    }
+    for _ in 0..rows {
+        blend.span(&mut pixels[at..at + span]);
+        at += stride;
+    }
+}
+
+/// Lays one row of summed path coverage down in `ink`.
+#[inline(always)]
+fn lay_ink_row(row: &mut [u32], cells: &[f32], mut sum: f32, from: i32, py: i32, even_odd: bool, ink: &mut impl FnMut(i32, i32) -> Color) {
+    for ((p, &cell), x) in row.iter_mut().zip(cells).zip(from..) {
+        sum += cell;
+        // Winding twice, four times… is as good as zero.
+        let share = if even_odd { (sum - 2.0 * (sum / 2.0).round()).abs() } else { sum.abs().min(1.0) };
+        // The colour is asked for only where the shape is: it may be costly.
+        if share > 0.0 {
+            *p = ink(x, py).over(*p, (share * 255.0 + 0.5) as u32);
+        }
+    }
+}
+
+/// Lays one row of summed path coverage down in a single colour by the nonzero rule.
+#[inline(always)]
+fn lay_solid_row(row: &mut [u32], cells: &[f32], mut sum: f32, blend: Blend) {
+    let solid = blend.is_solid();
+    for (p, &cell) in row.iter_mut().zip(cells) {
+        sum += cell;
+        if sum == 0.0 {
+            continue;
+        }
+        let share = sum.abs().min(1.0);
+        *p = if solid && share >= 1.0 { blend.fill() } else { blend.over(*p, (share * 255.0 + 0.5) as u32) };
+    }
+}
+
+/// Blends `rows` rows of a byte coverage mask onto `pixels`.
+#[allow(clippy::too_many_arguments)]
+fn mask_rows(pixels: &mut [u32], mut dst: usize, stride: usize, cover: &[u8], mut src: usize, width: usize, span: usize, rows: usize, blend: Blend) {
+    if blend.is_solid() {
+        for _ in 0..rows {
+            blend.mask_solid(&mut pixels[dst..dst + span], &cover[src..src + span]);
+            dst += stride;
+            src += width;
+        }
+        return;
+    }
+    for _ in 0..rows {
+        blend.mask_alpha(&mut pixels[dst..dst + span], &cover[src..src + span]);
+        dst += stride;
+        src += width;
+    }
+}
+
+/// Precomputes 1D horizontal shadow edge alpha bytes (`dy == 0`, `below == 0`), trimming leading
+/// and trailing zeros: returns `(offset, len)` of the active slice inside `buf`.
+fn shadow_profile(buf: &mut [u8; 64], start: i32, len: usize, [x_lo, x_hi]: [f32; 2], [radius, reach]: [f32; 2], blend: Blend) -> (usize, usize) {
+    let (solid, alpha) = (blend.is_solid(), blend.alpha());
+    let (mut first, mut last) = (len, 0usize);
+    for (i, slot) in buf[..len].iter_mut().enumerate() {
+        let px = (start + i as i32) as f32 + 0.5;
+        let dx = (x_lo - px).max(px - x_hi).max(0.0);
+        let away = (dx * dx).sqrt() - radius;
+        let near = if away > -1.0 { (1.0 - away / reach).clamp(0.0, 1.0) } else { 0.0 };
+        let cov = (near * near * 255.0) as u32;
+        let a = if solid { cov } else { div255(alpha * cov) } as u8;
+        *slot = a;
+        if a != 0 {
+            (first, last) = (first.min(i), i + 1);
+        }
+    }
+    if first < last { (first, last - first) } else { (0, 0) }
+}
+
+/// Quarter-corner coverage masks of a canonical shadow (`side <= 32`): top (`below == 0`) and
+/// bottom (`below == 1`).
+struct ShadowMask {
+    top: [u8; 1024],
+    bot: [u8; 1024],
+}
+
+impl ShadowMask {
+    const fn empty() -> Self {
+        ShadowMask { top: [0; 1024], bot: [0; 1024] }
+    }
+}
+
+/// Fills a symmetric `side`x`side` shadow corner mask, exploiting `(x, y) == (y, x)`.
+fn fill_shadow_corner(mask: &mut ShadowMask, radius: f32, reach: f32, side: usize) {
+    let sf = side as f32;
+    for ly in 0..side {
+        let dy = sf - (ly as f32 + 0.5);
+        let dy2 = dy * dy;
+        for lx in ly..side {
+            let dx = sf - (lx as f32 + 0.5);
+            let away = (dx * dx + dy2).sqrt() - radius;
+            let (nt, nb) = if away > -1.0 {
+                let n = (1.0 - away / reach).clamp(0.0, 1.0);
+                (n, n)
+            } else {
+                (0.0, 1.0)
+            };
+            let (bt, bb) = ((nt * nt * 255.0) as u8, (nb * nb * 255.0) as u8);
+            mask.top[ly * side + lx] = bt;
+            mask.top[lx * side + ly] = bt;
+            mask.bot[ly * side + lx] = bb;
+            mask.bot[lx * side + ly] = bb;
+        }
+    }
+}
+
+/// Small per-thread cache of canonical shadow corner masks (`radius + reach <= 32`).
+struct ShadowCache {
+    keys: [(u32, u32); 2],
+    masks: [ShadowMask; 2],
+    next: usize,
+}
+
+impl ShadowCache {
+    const fn new() -> Self {
+        ShadowCache { keys: [(u32::MAX, u32::MAX); 2], masks: [ShadowMask::empty(), ShadowMask::empty()], next: 0 }
+    }
+    fn get(&mut self, radius: f32, reach: f32, side: usize) -> &ShadowMask {
+        let key = (radius.to_bits(), reach.to_bits());
+        if let Some(i) = self.keys.iter().position(|&k| k == key) {
+            return &self.masks[i];
+        }
+        let slot = self.next;
+        self.next ^= 1;
+        self.keys[slot] = key;
+        fill_shadow_corner(&mut self.masks[slot], radius, reach, side);
+        &self.masks[slot]
+    }
+}
+
+thread_local! {
+    static SHADOWS: RefCell<Option<Box<ShadowCache>>> = const { RefCell::new(None) };
+}
+
+/// Blends the left or right corner edge of one shadow row (`dx > 0` possible).
+#[inline(always)]
+fn shadow_edge(row: &mut [u32], start: i32, [x_lo, x_hi]: [f32; 2], dy2: f32, [radius, reach, limit, inner_lim, below]: [f32; 5], blend: Blend) {
+    for (i, p) in row.iter_mut().enumerate() {
+        let px = (start + i as i32) as f32 + 0.5;
+        let dx = (x_lo - px).max(px - x_hi).max(0.0);
+        let d2 = dx * dx + dy2;
+        if d2 >= limit {
+            continue;
+        }
+        if d2 < inner_lim {
+            if below != 0.0 {
+                *p = blend.over(*p, 255);
+            }
+            continue;
+        }
+        let away = d2.sqrt() - radius;
+        let near = if away > -1.0 { (1.0 - away / reach).clamp(0.0, 1.0) } else { below };
+        let cov = (near * near * 255.0) as u32;
+        if cov != 0 {
+            *p = blend.over(*p, cov);
+        }
+    }
+}
+
+/// Per-pixel coverage of a rounded rect or outline at `(x, y)`.
+#[inline(always)]
+fn ring_cover_at(x: i32, y: i32, [x0, y0, x1, y1]: [f32; 4], radius: f32, thick: f32) -> f32 {
+    let outer = inside(x, y, x0, y0, x1, y1, radius);
+    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+    // Inside the hole's bounding box but outside its rounded corner counts as outline.
+    if !thick.is_finite() || outer <= 0.0 || px < x0 + thick || px > x1 - thick || py < y0 + thick || py > y1 - thick {
+        return outer;
+    }
+    outer - inside(x, y, x0 + thick, y0 + thick, x1 - thick, y1 - thick, (radius - thick).max(0.0)).min(outer)
+}
+
+/// Fills a local `ends`x`ends` corner mask for a non-canonical rounded rect/outline.
+fn fill_local_corner(mask: &mut [u8; 256], bounds: [f32; 4], [x0, y0]: [i32; 2], radius: f32, thick: f32, ends: i32) {
+    for ly in 0..ends {
+        for lx in 0..ends {
+            mask[(ly * ends + lx) as usize] = (ring_cover_at(x0 + lx, y0 + ly, bounds, radius, thick) * 255.0) as u8;
+        }
+    }
+}
+
+/// Fills a symmetric `ends`x`ends` quarter-corner mask at the origin, exploiting `(x, y) == (y, x)`.
+fn fill_origin_corner(mask: &mut [u8; 256], radius: f32, thick: f32, ends: usize) {
+    let (hollow, inner_r) = (thick.is_finite(), (radius - thick).max(0.0));
+    let inner_edge = thick + inner_r;
+    for ly in 0..ends {
+        let (py, dy) = (ly as f32 + 0.5, radius - (ly as f32 + 0.5));
+        let idy = inner_edge - py;
+        for lx in ly..ends {
+            let (px, dx) = (lx as f32 + 0.5, radius - (lx as f32 + 0.5));
+            let outer = if dx > 0.0 && dy > 0.0 { (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0) } else { 1.0 };
+            let cov = if !hollow || outer <= 0.0 || px < thick || py < thick {
+                outer
+            } else {
+                let idx = inner_edge - px;
+                let inner = if idx > 0.0 && idy > 0.0 { (inner_r - (idx * idx + idy * idy).sqrt() + 0.5).clamp(0.0, 1.0) } else { 1.0 };
+                outer - inner.min(outer)
+            };
+            let byte = (cov * 255.0) as u8;
+            mask[ly * ends + lx] = byte;
+            mask[lx * ends + ly] = byte;
+        }
+    }
+}
+
+/// Small per-thread cache of canonical rounded quarter-corner masks (`ends <= 16`).
+struct CornerCache {
+    keys: [(u32, u32); 8],
+    masks: [[u8; 256]; 8],
+    next: usize,
+}
+
+impl CornerCache {
+    const fn new() -> Self {
+        CornerCache { keys: [(u32::MAX, u32::MAX); 8], masks: [[0; 256]; 8], next: 0 }
+    }
+    fn get(&mut self, radius: f32, thick: f32, ends: usize) -> &[u8; 256] {
+        let key = (radius.to_bits(), thick.to_bits());
+        if let Some(i) = self.keys.iter().position(|&k| k == key) {
+            return &self.masks[i];
+        }
+        let slot = self.next;
+        self.next = (slot + 1) & 7;
+        self.keys[slot] = key;
+        fill_origin_corner(&mut self.masks[slot], radius, thick, ends);
+        &self.masks[slot]
+    }
+}
+
+thread_local! {
+    static CORNERS: RefCell<Option<Box<CornerCache>>> = const { RefCell::new(None) };
 }
 
 /// Per-pixel coverage of a path, one byte per pixel (0 none, 255 full), in a `width` by
@@ -807,18 +1367,10 @@ pub fn coverage(path: &Path, size: f32, stroke: f32, origin: (i32, i32), width: 
     covers
 }
 
-/// Sets every pixel of a run to `pixel`. Only the first few are written one by one; the rest
-/// copied from what is there, doubling each time. (Copies are done many pixels at a time by the
-/// system, so a large fill is as fast in a size-optimized build as in a speed-optimized one.)
+/// Sets every pixel of a run to `pixel`.
 #[inline(always)]
 fn spread(stretch: &mut [u32], pixel: u32) {
-    let mut done = stretch.len().min(16);
-    stretch[..done].fill(pixel);
-    while done < stretch.len() {
-        let more = done.min(stretch.len() - done);
-        stretch.copy_within(..more, done);
-        done += more;
-    }
+    stretch.fill(pixel);
 }
 
 /// A pixel position, rounded: clamped to ±16 million (0 for NaN), so any two are an `i32`
@@ -847,7 +1399,15 @@ fn inside(px: i32, py: i32, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> 
 
 /// The colour `along` a gradient of stops `colors` (ascending): the two it lies between,
 /// blended; before the first or past the last, that one.
+#[inline]
 pub(crate) fn color_at(colors: &[(f32, Color)], along: f32) -> Color {
+    if let &[a, b] = colors {
+        return match along {
+            _ if along >= b.0 => b.1,
+            _ if along <= a.0 => a.1,
+            _ => a.1.lerp(b.1, (along - a.0) / (b.0 - a.0)),
+        };
+    }
     let after = colors.partition_point(|color| color.0 <= along);
     match (after.checked_sub(1).map(|before| colors[before]), colors.get(after)) {
         (Some(before), Some(after)) => before.1.lerp(after.1, (along - before.0) / (after.0 - before.0)),
@@ -914,11 +1474,13 @@ fn thick(cells: &mut [u8], stride: usize, origin: (i32, i32), a: Point, b: Point
         let from = ((p.min(q) - reach).floor() as i32).saturating_sub(origin.0).clamp(0, stride as i32);
         let to = ((p.max(q) + reach).ceil() as i32).saturating_sub(origin.0).min(stride as i32).max(from);
         let row = &mut cells[y as usize * stride..][from as usize..to as usize];
+        let down_dy = down * dy;
         for (cell, x) in row.iter_mut().zip(from..) {
             // The distance from the subcell's centre to the nearest point of the segment.
             let across = (x + origin.0) as f32 + 0.5 - a.x;
-            let along = ((across * dx + down * dy) * per_long).clamp(0.0, 1.0);
-            let away = ((across - along * dx).powi(2) + (down - along * dy).powi(2)).sqrt();
+            let along = ((across * dx + down_dy) * per_long).clamp(0.0, 1.0);
+            let (ex, ey) = (across - along * dx, down - along * dy);
+            let away = (ex * ex + ey * ey).sqrt();
             *cell = (*cell).max(square.cover(away));
         }
     }
@@ -965,16 +1527,25 @@ impl Square {
 /// Draws one pixel row's subcells onto it in a colour, and clears the subcells. Where eight
 /// subcells in a row are clear in every subcell row (nearly everywhere under a thin line in a
 /// wide area), their pixels are skipped at once.
-fn lay(pixels: &mut [u32], rows: &mut [u8], stride: usize, color: Color) {
+fn lay(pixels: &mut [u32], rows: &mut [u8], stride: usize, blend: Blend) {
+    let (r0, r1) = rows.split_at_mut(stride);
     for (group, x) in pixels.chunks_mut(GROUP).zip((0..).step_by(GROUP)) {
+        let off = x * FINE;
         // Fewer than eight subcells, at a row's end, are never skipped.
-        let eight = |row: &[u8]| row[x * FINE..].first_chunk::<8>().map_or(1, |cells| u64::from_ne_bytes(*cells));
-        if rows.chunks_exact(stride).all(|row| eight(row) == 0) {
+        let eight = |row: &[u8]| row[off..].first_chunk::<8>().map_or(1, |cells| u64::from_ne_bytes(*cells));
+        if eight(r0) | eight(r1) == 0 {
             continue;
         }
-        let covers = group.iter_mut().enumerate().map(|(i, p)| (p, covered(rows, stride, x + i)));
-        covers.filter(|(_, cover)| *cover > 0).for_each(|(p, cover)| *p = color.over(*p, cover));
-        rows.chunks_exact_mut(stride).for_each(|row| row[x * FINE..(x * FINE + 8).min(stride)].fill(0));
+        for (i, p) in group.iter_mut().enumerate() {
+            let at = (x + i) * FINE;
+            let cov = (r0[at] as u32 + r0[at + 1] as u32 + r1[at] as u32 + r1[at + 1] as u32) >> 2;
+            if cov > 0 {
+                *p = blend.over(*p, cov);
+            }
+        }
+        let end = (off + 8).min(stride);
+        r0[off..end].fill(0);
+        r1[off..end].fill(0);
     }
 }
 
@@ -982,7 +1553,8 @@ fn lay(pixels: &mut [u32], rows: &mut [u8], stride: usize, color: Color) {
 /// pixel row's subcell rows, `stride` per row.
 #[inline(always)]
 fn covered(cells: &[u8], stride: usize, x: usize) -> u32 {
-    cells.chunks_exact(stride).map(|row| row[x * FINE..(x + 1) * FINE].iter().map(|cell| *cell as u32).sum::<u32>()).sum::<u32>() / (FINE * FINE) as u32
+    let at = x * FINE;
+    (cells[at] as u32 + cells[at + 1] as u32 + cells[stride + at] as u32 + cells[stride + at + 1] as u32) >> 2
 }
 
 /// Where a shape's coverage is summed (see `Canvas::summed`), in window pixels: the buffer
@@ -1051,12 +1623,12 @@ pub(crate) fn edge(cover: &mut [f32], stride: usize, h: usize, a: Point, b: Poin
         let d = high * dir;
         let (first, last) = (x0.floor() as usize, x1.ceil() as usize);
         // The span's start and end, from the first pixel it touches.
-        let (row, start, end) = (y * stride, x0 - first as f32, x1 - first as f32);
+        let (row, start, end) = (&mut cover[y * stride..], x0 - first as f32, x1 - first as f32);
         if last <= first + 1 {
             // It stays within one pixel in this row.
             let mid = 0.5 * (start + end);
-            cover[row + first] += d - d * mid;
-            cover[row + first + 1] += d * mid;
+            row[first] += d - d * mid;
+            row[first + 1] += d * mid;
             continue;
         }
         // It crosses several: each gets its part of the slanted edge.
@@ -1064,19 +1636,17 @@ pub(crate) fn edge(cover: &mut [f32], stride: usize, h: usize, a: Point, b: Poin
         let head = 0.5 * run * (1.0 - start) * (1.0 - start);
         let into_last = end - (last - first) as f32 + 1.0;
         let tail = 0.5 * run * into_last * into_last;
-        cover[row + first] += d * head;
+        row[first] += d * head;
         if last == first + 2 {
-            cover[row + first + 1] += d * (1.0 - head - tail);
+            row[first + 1] += d * (1.0 - head - tail);
         } else {
-            let second = run * (1.5 - start);
-            cover[row + first + 1] += d * (second - head);
-            for i in first + 2..last - 1 {
-                cover[row + i] += d * run;
-            }
+            let (second, step) = (run * (1.5 - start), d * run);
+            row[first + 1] += d * (second - head);
+            row[first + 2..last - 1].iter_mut().for_each(|c| *c += step);
             let before = second + (last - first - 3) as f32 * run;
-            cover[row + last - 1] += d * (1.0 - before - tail);
+            row[last - 1] += d * (1.0 - before - tail);
         }
-        cover[row + last] += d * tail;
+        row[last] += d * tail;
     }
 }
 
@@ -1280,5 +1850,94 @@ mod tests {
         let lit = px.iter().filter(|p| **p == 0xffffffff).count();
         assert_eq!(lit, 36);
         assert_eq!(px.iter().filter(|p| **p != 0).count(), 36, "its edges fall on whole pixels, so nothing is half covered");
+    }
+
+    #[test]
+    fn fast_paths_match_reference_pixels_to_the_bit() {
+        let (w, h) = (72usize, 64usize);
+        let base: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | (((i * 7) & 255) as u32) << 16 | (((i * 13) & 255) as u32) << 8 | ((i * 29) & 255) as u32).collect();
+        let clips = [rect(0.0, 0.0, 72.0, 64.0), rect(0.0, 0.0, 14.0, 64.0), rect(45.0, 0.0, 27.0, 64.0), rect(22.0, 0.0, 20.0, 64.0), rect(12.0, 14.0, 48.0, 36.0), rect(48.0, 44.0, 18.0, 18.0)];
+        // Rounded rects & borders vs direct per-pixel `ring_cover_at`.
+        let cases = [
+            (rect(6.0, 8.0, 56.0, 44.0), 6.0, f32::INFINITY, 1.0, Color::rgb(0x3a4050)),
+            (rect(6.0, 8.0, 56.0, 44.0), 12.0, 1.0, 1.0, Color::rgb(0x8b93ff).with_alpha(0.6)),
+            (rect(6.0, 8.0, 56.0, 44.0), 0.0, 2.0, 1.0, Color::rgb(0xe8b04b)),
+            (rect(10.0, 10.0, 10.0, 30.0), 5.0, 6.0, 1.0, Color::WHITE),
+            (rect(6.0, 8.0, 40.0, 30.0), 6.3, f32::INFINITY, 1.0, Color::rgb(0x20c080)),
+            (rect(4.0, 4.0, 44.0, 36.0), 18.0, 3.0, 1.0, Color::rgb(0xff4080).with_alpha(0.5)),
+            (rect(5.0, 5.0, 32.0, 24.0), 6.0, 1.0, 1.5, Color::rgb(0x90a0ff)),
+        ];
+        for (r, radius, thick, scale, color) in cases {
+            for clip in clips {
+                let (mut got, mut want) = (base.clone(), base.clone());
+                let mut c = Canvas::new(&mut got, w, h, (0, 0), scale);
+                c.clip(clip);
+                let [cx0, cy0, cx1, cy1] = c.clip_pixels();
+                c.ring(r, radius, thick, color);
+                let (x0, y0, x1, y1) = ((r.x * scale).round(), (r.y * scale).round(), (r.right() * scale).round(), (r.bottom() * scale).round());
+                let rad = (radius * scale).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+                let th = if thick.is_finite() { (thick * scale).round().max(1.0) } else { f32::INFINITY };
+                for y in (y0 as i32).max(cy0)..(y1 as i32).min(cy1) {
+                    for x in (x0 as i32).max(cx0)..(x1 as i32).min(cx1) {
+                        let cov = (ring_cover_at(x, y, [x0, y0, x1, y1], rad, th) * 255.0) as u32;
+                        want[y as usize * w + x as usize] = color.over(want[y as usize * w + x as usize], cov);
+                    }
+                }
+                assert_eq!(got, want, "ring {r:?} r={radius} t={thick} s={scale} clip={clip:?}");
+            }
+        }
+        // Shadows (canonical cached, non-canonical fractional, short, translucent & solid).
+        let shadows = [
+            (rect(16.0, 14.0, 40.0, 36.0), 6.0, 8.0, 1.0, Color::BLACK.with_alpha(0.4)),
+            (rect(16.0, 14.0, 40.0, 36.0), 12.0, 12.0, 1.0, Color::BLACK.with_alpha(0.4)),
+            (rect(16.0, 14.0, 40.0, 36.0), 6.0, 6.0, 1.0, Color::BLACK.with_alpha(0.4)),
+            (rect(16.5, 14.3, 30.0, 20.0), 4.0, 8.0, 1.0, Color::rgb(0x102030)),
+            (rect(18.0, 18.0, 20.0, 14.0), 6.0, 8.0, 1.0, Color::BLACK.with_alpha(0.5)),
+        ];
+        for (r, radius, reach, scale, color) in shadows {
+            for clip in clips {
+                let (mut got, mut want) = (base.clone(), base.clone());
+                let mut c = Canvas::new(&mut got, w, h, (0, 0), scale);
+                c.clip(clip);
+                let [cx0, cy0, cx1, cy1] = c.clip_pixels();
+                c.shadow(r, radius, reach, color);
+                let (re, drop) = (reach * scale, reach * scale / 4.0);
+                let (x0, y0, x1, y1) = (r.x * scale, r.y * scale + drop, r.right() * scale, r.bottom() * scale + drop);
+                let rad = (radius * scale).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+                for y in ((y0 - re).floor() as i32).max(cy0)..((y1 + re).ceil() as i32).min(cy1) {
+                    let py = y as f32 + 0.5;
+                    let dy = (y0 + rad - py).max(py - (y1 - rad)).max(0.0);
+                    for x in ((x0 - re).floor() as i32).max(cx0)..((x1 + re).ceil() as i32).min(cx1) {
+                        let px = x as f32 + 0.5;
+                        let dx = (x0 + rad - px).max(px - (x1 - rad)).max(0.0);
+                        let away = (dx * dx + dy * dy).sqrt() - rad;
+                        let near = if away > -1.0 { (1.0 - away / re).clamp(0.0, 1.0) } else { (py >= y1 - drop - rad - 1.0) as u8 as f32 };
+                        want[y as usize * w + x as usize] = color.over(want[y as usize * w + x as usize], (near * near * 255.0) as u32);
+                    }
+                }
+                assert_eq!(got, want, "shadow {r:?} r={radius} reach={reach} clip={clip:?}");
+            }
+        }
+        // Gradients (vertical 0/180, diagonal 45, radial None; 2 stops and 3 stops).
+        let stops2 = [(0.0, Color::rgb(0xff2040)), (1.0, Color::rgb(0x2080ff).with_alpha(0.7))];
+        let stops3 = [(0.0, Color::rgb(0xff0000)), (0.4, Color::rgb(0x00ff00)), (1.0, Color::rgb(0x0000ff))];
+        for (turn, stops) in [(Some(0.0), &stops2[..]), (Some(180.0), &stops2[..]), (Some(45.0), &stops3[..]), (None, &stops2[..])] {
+            let (mut got, mut want) = (base.clone(), base.clone());
+            let r = rect(8.0, 6.0, 50.0, 44.0);
+            Canvas::new(&mut got, w, h, (0, 0), 1.0).gradient(r, 8.0, stops, turn);
+            let (x0, y0, x1, y1, rad) = (8.0f32, 6.0f32, 58.0f32, 50.0f32, 8.0f32);
+            let (mx, my, hx, hy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, ((x1 - x0 - 1.0) / 2.0).max(0.5), ((y1 - y0 - 1.0) / 2.0).max(0.5));
+            let (sin, cos) = turn.map_or((0.0, 0.0), |t: f32| t.to_radians().sin_cos());
+            let reach = (sin.abs() * hx + cos.abs() * hy).max(0.5);
+            for y in 6..50i32 {
+                for x in 8..58i32 {
+                    let (dx, dy) = (x as f32 + 0.5 - mx, y as f32 + 0.5 - my);
+                    let along = if turn.is_some() { 0.5 + (dx * sin - dy * cos) / (2.0 * reach) } else { (dx / hx).hypot(dy / hy) };
+                    let cov = (inside(x, y, x0, y0, x1, y1, rad) * 255.0) as u32;
+                    want[y as usize * w + x as usize] = color_at(stops, along).over(want[y as usize * w + x as usize], cov);
+                }
+            }
+            assert_eq!(got, want, "gradient turn={turn:?}");
+        }
     }
 }

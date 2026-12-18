@@ -220,8 +220,11 @@ struct Drawn {
     ground: u32,
 }
 
-/// What redraws a scene's picture: which scene of the run, its size, its background.
-type Afresh = fn(&mut Scenes, usize, [usize; 2], u32);
+/// What draws scene `scene` of a run into `within` on `ground`: set by the first mesh taken in
+/// and reached no other way, so a program that never takes one in carries nothing of scenes or the
+/// triangle rasterizer (including their drop glue).
+type ShowScene = fn(&mut Scenes, u32, Rect, Option<Color>, &mut Canvas);
+type SettleScene = fn(&mut Scenes);
 
 /// Everything the interface keeps for scenes.
 #[derive(Default)]
@@ -229,18 +232,17 @@ pub(crate) struct Scenes {
     bodies: Slots<Body>,
     scenes: Vec<Scene>,
     shown: Vec<MeshInstance>,
-    drawn: Vec<Drawn>,
-    /// What redraws a scene's picture. Set by the first mesh taken in and reached no other way,
-    /// so a program that never takes one in does not carry the triangle rasterizer (some 40
-    /// KB).
-    afresh: Option<Afresh>,
+    /// Drawn pictures (`Vec<Drawn>`), type-erased so `drop_glue<Ui>` never pulls in `Target`.
+    drawn: Option<Box<dyn std::any::Any>>,
+    /// Set by the first mesh taken in: draws and settles scenes (see `ShowScene`).
+    afresh: Option<(ShowScene, SettleScene)>,
 }
 
 impl Scenes {
     /// Takes a mesh in. (A triangle with a corner that is none of the points is dropped.)
     pub fn add(&mut self, points: Vec<[f32; 3]>, mut triangles: Vec<[u32; 3]>) -> Mesh {
         triangles.retain(|corners| corners.iter().all(|corner| (*corner as usize) < points.len()));
-        self.afresh = Some(Scenes::draw);
+        self.afresh = Some((Scenes::show_drawn, Scenes::settle_drawn));
         Mesh(self.bodies.put(Body { points, triangles, ..Default::default() }))
     }
     /// Replaces a mesh with another.
@@ -296,6 +298,18 @@ impl Scenes {
     /// the box's colour if opaque: the picture then has it wherever no mesh is, and is copied
     /// as is; over any other background it is blended pixel by pixel.
     pub fn show(&mut self, scene: u32, within: Rect, ground: Option<Color>, canvas: &mut Canvas) {
+        if let Some((show, _)) = self.afresh {
+            show(self, scene, within, ground, canvas);
+        }
+    }
+
+    /// The `Vec<Drawn>` kept in `self.drawn`, created once a scene is shown.
+    fn drawn(&mut self) -> &mut Vec<Drawn> {
+        self.drawn.get_or_insert_with(|| Box::new(Vec::<Drawn>::new())).downcast_mut().expect("scene pictures")
+    }
+
+    /// Draws scene `scene`, redrawing its kept picture when needed.
+    fn show_drawn(&mut self, scene: u32, within: Rect, ground: Option<Color>, canvas: &mut Canvas) {
         let scale = canvas.scale();
         let corner = |x: f32, y: f32| ((x * scale).round() as i32, (y * scale).round() as i32);
         let ((left, top), (right, bottom)) = (corner(within.x, within.y), corner(within.right(), within.bottom()));
@@ -303,14 +317,16 @@ impl Scenes {
         if size[0] == 0 || size[1] == 0 {
             return;
         }
-        self.drawn.resize_with(self.scenes.len().max(self.drawn.len()), Default::default);
-        let (key, ground_pixel) = (self.scenes[scene as usize].key, ground.map_or(0, |ground| ground.0));
-        let kept = &self.drawn[scene as usize];
+        let (count, key, ground_pixel) = (self.scenes.len(), self.scenes[scene as usize].key, ground.map_or(0, |ground| ground.0));
+        let drawn = self.drawn();
+        drawn.resize_with(count.max(drawn.len()), Default::default);
+        let kept = &drawn[scene as usize];
         let stale = (kept.key, kept.ground, [kept.target.width, kept.target.height]) != (key, ground_pixel, size);
-        if let Some(afresh) = self.afresh.filter(|_| stale) {
-            afresh(self, scene as usize, size, ground_pixel);
+        if stale {
+            self.draw(scene as usize, size, ground_pixel);
         }
-        canvas.pixels(&self.drawn[scene as usize].target.pixels, size[0], [left, top], ground.is_some());
+        let drawn = self.drawn();
+        canvas.pixels(&drawn[scene as usize].target.pixels, size[0], [left, top], ground.is_some());
     }
 
     /// Redraws the picture of scene `scene`.
@@ -326,14 +342,25 @@ impl Scenes {
         }
         let piece = |shown: &MeshInstance| self.bodies.get(shown.mesh.0).map(|body| body.piece(shown, &table));
         let pieces: Vec<Piece> = self.shown[first..end].iter().filter_map(piece).collect();
-        let drawn = &mut self.drawn[scene];
-        drawn.target.render(size, ground, &pieces, workers);
-        (drawn.key, drawn.ground) = (key, ground);
+        let drawn = self.drawn.as_mut().and_then(|any| any.downcast_mut::<Vec<Drawn>>()).expect("scene pictures");
+        let kept = &mut drawn[scene];
+        kept.target.render(size, ground, &pieces, workers);
+        (kept.key, kept.ground) = (key, ground);
     }
 
     /// After a run: pictures of scenes no longer there are let go.
     pub fn settle(&mut self) {
-        self.drawn.truncate(self.scenes.len());
+        if let Some((_, settle)) = self.afresh.filter(|_| self.drawn.is_some()) {
+            settle(self);
+        }
+    }
+
+    /// Drops kept pictures past the run's scenes.
+    fn settle_drawn(&mut self) {
+        let count = self.scenes.len();
+        if let Some(drawn) = self.drawn.as_mut().and_then(|any| any.downcast_mut::<Vec<Drawn>>()) {
+            drawn.truncate(count);
+        }
     }
 }
 

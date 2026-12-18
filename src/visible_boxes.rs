@@ -5,7 +5,7 @@
 //! scrolling box moves its content, a clipping box holds it to itself, a box kept in view stays
 //! put. `Lying` works that out walking boxes parents first: for the boxes in view, visiting
 //! only what can be seen; for the accessibility tree, visiting everything, by the same rules.
-use crate::geom::{Rect, rect};
+use crate::geom::{Point, Rect, rect};
 use crate::id::{ById, Id, hash};
 use crate::layout::{FROZEN, PAGE, Tree};
 use crate::paint::{bar, bar_id};
@@ -144,6 +144,7 @@ impl Lying {
 
     /// The part of the window a box kept in view may be seen in, its parent being the last box
     /// entered: all of the parent's view, not just where its scrolled content shows.
+    #[cold]
     fn kept_clip(&self, tree: &Tree, at: u32) -> Rect {
         let (up, corner) = (tree.specs[at as usize].frame.parent, self.corners[self.corners.len() - 1]);
         let (around, dim) = (&tree.specs[up as usize], tree.places[up as usize].dim);
@@ -166,8 +167,35 @@ fn page_scrolls(tree: &Tree) -> bool {
     tree.overflows(PAGE, 0) || tree.overflows(PAGE, 1)
 }
 
+/// Shrinks `bounds` (`[left, top, right, bottom]`) so it excludes `r`, cutting on the axis
+/// where `p` is further from `r` so the remaining safe box around `p` stays as wide as possible.
+fn trim_safe(mut bounds: [f32; 4], p: Point, r: Rect) -> [f32; 4] {
+    let (rx, ry, rr, rb) = (r.x, r.y, r.right(), r.bottom());
+    if !(rx < rr && ry < rb) || rr <= bounds[0] || rx >= bounds[2] || rb <= bounds[1] || ry >= bounds[3] {
+        return bounds;
+    }
+    let dx = match () {
+        _ if p.x < rx => rx - p.x,
+        _ if p.x >= rr => p.x - rr,
+        _ => -1.0,
+    };
+    let dy = match () {
+        _ if p.y < ry => ry - p.y,
+        _ if p.y >= rb => p.y - rb,
+        _ => -1.0,
+    };
+    let side = if dx >= dy { 2 * (p.x < rx) as usize } else { 1 + 2 * (p.y < ry) as usize };
+    bounds[side] = [rr, rb, rx, ry][side];
+    bounds
+}
+
 #[derive(Default)]
 pub(crate) struct VisibleBoxes {
+    /// Around the last pointer query: `[left, top, right, bottom]` where `(hot_id, hot_layer)`
+    /// cannot change. `[0.0; 4]` (empty) until computed or after `take`.
+    hot_safe: [f32; 4],
+    hot_id: Id,
+    hot_layer: Id,
     /// What marks where a see-through box starts and ends (see `Fade`): set by the first such
     /// box (`El::opacity`), reached by nothing else.
     pub fades: Option<FadesHere>,
@@ -203,6 +231,7 @@ impl VisibleBoxes {
     /// Walks every layer, bottom to top: its root, whether it keeps the pointer from what is
     /// under it, whether it is a dialog, and its height.
     pub fn take(&mut self, tree: &Tree, layers: impl Iterator<Item = (u32, bool, bool, u64)>) {
+        self.hot_safe = [0.0; 4];
         self.hits.clear();
         self.rects.clear();
         self.boxes.clear();
@@ -269,8 +298,12 @@ impl VisibleBoxes {
         let spec = &tree.specs[at as usize];
         let (r, lets_go) = self.lying.go_out(tree, at);
         let clip = self.lying.clip_of(tree, at);
-        let bars = (0..2).filter_map(|axis| bar(tree, at, r, axis).map(|(strip, ..)| (bar_id(spec.id, axis), strip.intersect(clip))));
-        self.hits.extend(bars);
+        if spec.frame.scroll != [false; 2] || at == PAGE {
+            for axis in 0..2 {
+                let Some((strip, ..)) = bar(tree, at, r, axis) else { continue };
+                self.hits.push((bar_id(spec.id, axis), strip.intersect(clip)));
+            }
+        }
         // After its content come its scroll bar and focus ring, and its clip is released (or,
         // for a box kept in view, its view): drawing must pass here again. So it must where
         // headings in it stood at the top of what scrolls, holding what followed them below
@@ -287,6 +320,50 @@ impl VisibleBoxes {
             fades(self, tree, at, r, clip, false);
         }
         false
+    }
+
+    /// Whether `p` lies inside the safe box computed on the last scan.
+    #[inline(always)]
+    pub fn in_hot_safe(&self, p: Point) -> bool {
+        let [left, top, right, bottom] = self.hot_safe;
+        (p.x >= left) & (p.x < right) & (p.y >= top) & (p.y < bottom)
+    }
+
+    /// The box id cached for `hot_safe`.
+    #[inline(always)]
+    pub fn hot_id(&self) -> Id {
+        self.hot_id
+    }
+
+    /// The topmost box sensing the pointer at `p`, and its layer (0 for none). Reuses the safe
+    /// box from the last scan; only walks `hits` once `p` leaves it.
+    #[inline(always)]
+    pub fn hit_at(&mut self, p: Point) -> (Id, Id) {
+        if self.in_hot_safe(p) {
+            return (self.hot_id, self.hot_layer);
+        }
+        self.scan_hot(p)
+    }
+
+    /// Walks `hits` top to bottom for `p` and carves a safe box around `p` clear of every box
+    /// above the match.
+    #[inline(never)]
+    fn scan_hot(&mut self, p: Point) -> (Id, Id) {
+        let at = self.hits.iter().rposition(|(_, r)| r.contains(p));
+        let hot = at.map_or(0, |at| self.hits[at].0);
+        let layer = at.and_then(|at| self.layers.iter().rev().find(|(first, _)| *first <= at)).map_or(0, |(_, id)| *id);
+        let safe = if p.x.is_finite() && p.y.is_finite() { self.safe_bounds(p, at) } else { [0.0; 4] };
+        (self.hot_safe, self.hot_id, self.hot_layer) = (safe, hot, layer);
+        (hot, layer)
+    }
+
+    /// `[left, top, right, bottom]` around `p` where `at` stays the topmost hit in `hits`.
+    fn safe_bounds(&self, p: Point, at: Option<usize>) -> [f32; 4] {
+        let initial = at.map_or([f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY], |i| {
+            let r = self.hits[i].1;
+            [r.x, r.y, r.right(), r.bottom()]
+        });
+        self.hits[at.map_or(0, |i| i + 1)..].iter().fold(initial, |bounds, &(_, r)| trim_safe(bounds, p, r))
     }
 
     /// Where box `at`, lying at `r` and drawn see-through, `starts` (before it: all that may be
@@ -306,5 +383,42 @@ mod tests {
         // Every box in view is listed once or more per walk: a see-through box's two marks went
         // into spare bytes.
         assert_eq!((size_of::<VisibleBox>(), size_of::<Fade>()), (48, 1));
+    }
+
+    #[test]
+    fn cached_hit_testing_matches_reverse_scan_everywhere() {
+        let mut boxes = VisibleBoxes {
+            layers: vec![(0, 100), (3, 200)],
+            hits: vec![
+                (1, rect(0.0, 0.0, 100.0, 100.0)),
+                (2, rect(20.0, 20.0, 40.0, 30.0)),
+                (3, rect(50.0, 25.0, 30.0, 40.0)),
+                // Empty rect above others must not shrink or break hit-testing.
+                (4, rect(30.0, 30.0, 0.0, 10.0)),
+                (5, rect(10.0, 70.0, 25.0, 20.0)),
+                (6, rect(45.0, 40.0, 15.0, 15.0)),
+            ],
+            ..Default::default()
+        };
+        let brute = |boxes: &VisibleBoxes, p: Point| {
+            let at = boxes.hits.iter().rposition(|(_, r)| r.contains(p));
+            let hot = at.map_or(0, |at| boxes.hits[at].0);
+            let layer = at.and_then(|at| boxes.layers.iter().rev().find(|(first, _)| *first <= at)).map_or(0, |(_, id)| *id);
+            (hot, layer)
+        };
+        // Dense grid including exact edges and outside points, swept in both orders so consecutive
+        // points exercise both cache hits and misses.
+        let coords = [-5.0, 0.0, 9.5, 10.0, 19.5, 20.0, 25.0, 30.0, 35.0, 40.0, 44.5, 45.0, 50.0, 55.0, 59.5, 60.0, 70.0, 80.0, 90.0, 99.5, 100.0, 105.0];
+        for &y in &coords {
+            for &x in &coords {
+                let p = Point { x, y };
+                assert_eq!(boxes.hit_at(p), brute(&boxes, p), "at ({x}, {y})");
+            }
+        }
+        // Non-finite points never poison the cache.
+        for bad in [Point { x: f32::NAN, y: 25.0 }, Point { x: 25.0, y: f32::INFINITY }, Point { x: f32::NEG_INFINITY, y: f32::NAN }] {
+            assert_eq!(boxes.hit_at(bad), (0, 0));
+        }
+        assert_eq!(boxes.hit_at(Point { x: 50.0, y: 45.0 }), brute(&boxes, Point { x: 50.0, y: 45.0 }));
     }
 }

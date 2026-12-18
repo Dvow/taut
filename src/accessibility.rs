@@ -261,6 +261,37 @@ impl PartialEq for Letters {
 // pointer first.)
 impl Eq for Letters {}
 
+/// Sorts `notes` stably by box index (`Note::at`): `O(n)` when already ordered (the common case),
+/// `O(n log n)` otherwise, without pulling `core::slice::sort` into small programs.
+fn sort_notes(notes: &mut [Note]) {
+    if notes.windows(2).all(|pair| pair[0].at <= pair[1].at) {
+        return;
+    }
+    let (n, mut width, mut buf) = (notes.len(), 1usize, Vec::with_capacity(notes.len()));
+    while width < n {
+        buf.clear();
+        for start in (0..n).step_by(width * 2) {
+            let (mid, end) = ((start + width).min(n), (start + width * 2).min(n));
+            merge_notes(&notes[start..mid], &notes[mid..end], &mut buf);
+        }
+        notes.copy_from_slice(&buf);
+        width *= 2;
+    }
+}
+
+/// Merges two sorted slices of `Note` stably into `out`.
+fn merge_notes(left: &[Note], right: &[Note], out: &mut Vec<Note>) {
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        let take_left = left[i].at <= right[j].at;
+        out.push(if take_left { left[i] } else { right[j] });
+        i += take_left as usize;
+        j += !take_left as usize;
+    }
+    out.extend_from_slice(&left[i..]);
+    out.extend_from_slice(&right[j..]);
+}
+
 /// What a widget or app told of a box this run. Its name, value and shortcut are ranges of the
 /// note text (`Ui::noted`).
 #[derive(Clone, Copy, PartialEq)]
@@ -1474,7 +1505,7 @@ impl Ui {
         let moved = same && self.boxes_moved;
         if moved {
             cache.moved += 1;
-            self.notes.sort_by_key(|note| note.at);
+            sort_notes(&mut self.notes);
         }
         // (Nodes whose boxes were not all found again are built afresh: not seen to happen.)
         let kept = same && (!moved || self.move_nodes(&mut cache.boxes));
@@ -1566,7 +1597,7 @@ impl Ui {
             writings,
             ..
         } = self;
-        notes.sort_by_key(|note| note.at);
+        sort_notes(notes);
         let old: Vec<(Id, Arc<Letters>)> = nodes.iter().filter_map(|node| Some((node.id, node.letters.clone()?))).collect();
         nodes.clear();
         *visible = OnceCell::new();

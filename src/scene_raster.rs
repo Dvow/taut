@@ -8,8 +8,8 @@
 //! shared edge is computed identically for both triangles: neighbours leave no gap and never
 //! both take a pixel.
 use crate::color::Color;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Barrier, Mutex, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// A 4×4 matrix: a point (with w = 1) is multiplied row by row.
 pub(crate) type Matrix = [[f32; 4]; 4];
@@ -51,8 +51,14 @@ pub(crate) struct Piece<'a> {
 /// Every edge of a mesh's triangles, once: for outlines. (Most edges are shared; drawn for both
 /// triangles, one would show twice as strong as a rim edge.)
 pub(crate) fn edges_of(triangles: &[[u32; 3]]) -> Vec<[u32; 2]> {
-    let ends = triangles.iter().flat_map(|[a, b, c]| [(*a, *b), (*b, *c), (*c, *a)]).filter(|(from, to)| from != to);
-    let mut edges: Vec<u64> = ends.map(|(from, to)| (from.min(to) as u64) << 32 | from.max(to) as u64).collect();
+    let mut edges = Vec::with_capacity(triangles.len() * 3);
+    for &[a, b, c] in triangles {
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            if from != to {
+                edges.push((from.min(to) as u64) << 32 | from.max(to) as u64);
+            }
+        }
+    }
     edges.sort_unstable();
     edges.dedup();
     edges.into_iter().map(|edge| [(edge >> 32) as u32, edge as u32]).collect()
@@ -92,12 +98,188 @@ struct Sorted {
     cut_lines: Vec<u32>,
 }
 
-/// One band of the image: its index, its rows from `top`, and each pixel's depth.
+/// One band of the image: its index, its rows from `top`, its height, and each pixel's depth.
 struct Band<'a> {
     number: usize,
     top: usize,
+    high: usize,
     pixels: &'a mut [u32],
     depth: &'a mut [f32],
+}
+
+/// A raw pointer shared across workers whose disjoint regions are separated by barriers.
+struct SendPtr<T>(*mut T);
+unsafe impl<T: Send> Send for SendPtr<T> {}
+unsafe impl<T: Sync> Sync for SendPtr<T> {}
+impl<T> Clone for SendPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SendPtr<T> {}
+
+/// Type-erased worker task: function pointer and data pointer.
+type Job = (fn(*const (), usize), usize);
+
+/// Shared job state for reusable worker threads.
+struct Dispatch {
+    func: Option<Job>,
+    round: usize,
+    stop: bool,
+}
+
+/// Synchronisation between the caller and its worker threads.
+struct Shared {
+    state: Mutex<Dispatch>,
+    wake: Condvar,
+    done: Condvar,
+    remaining: AtomicUsize,
+}
+
+/// Reusable worker threads kept between frames so drawing never spawns OS threads per frame.
+#[derive(Default)]
+struct Pool {
+    shared: Option<Arc<Shared>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// Waits for every worker of the current dispatch before the caller's stack frame ends.
+struct RunGuard<'a>(&'a Shared);
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        for _ in 0..2048 {
+            if self.0.remaining.load(Acquire) == 0 {
+                let mut state = self.0.state.lock().unwrap_or_else(|held| held.into_inner());
+                state.func = None;
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let mut state = self.0.state.lock().unwrap_or_else(|held| held.into_inner());
+        while self.0.remaining.load(Acquire) > 0 {
+            state = self.0.done.wait(state).unwrap_or_else(|held| held.into_inner());
+        }
+        state.func = None;
+    }
+}
+
+impl Pool {
+    /// Runs `work(worker)` for `worker` in `0..workers` (with `0` on the calling thread).
+    fn run<F: Fn(usize) + Sync>(&mut self, workers: usize, work: F) {
+        if workers <= 1 {
+            work(0);
+            return;
+        }
+        self.ensure(workers);
+        fn call<F: Fn(usize) + Sync>(ptr: *const (), worker: usize) {
+            unsafe { (&*ptr.cast::<F>())(worker) };
+        }
+        let shared = self.shared.as_ref().expect("pool initialized");
+        shared.remaining.store(workers - 1, Release);
+        let mut state = shared.state.lock().unwrap_or_else(|held| held.into_inner());
+        state.func = Some((call::<F>, (&raw const work) as usize));
+        state.round += 1;
+        shared.wake.notify_all();
+        drop(state);
+        let _guard = RunGuard(shared);
+        work(0);
+    }
+
+    fn ensure(&mut self, workers: usize) {
+        if self.threads.len() == workers - 1 {
+            return;
+        }
+        self.stop();
+        let shared = Arc::new(Shared { state: Mutex::new(Dispatch { func: None, round: 0, stop: false }), wake: Condvar::new(), done: Condvar::new(), remaining: AtomicUsize::new(0) });
+        self.threads = (1..workers).map(|id| spawn_worker(Arc::clone(&shared), id)).collect();
+        self.shared = Some(shared);
+    }
+
+    fn stop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            let mut state = shared.state.lock().unwrap_or_else(|held| held.into_inner());
+            state.stop = true;
+            shared.wake.notify_all();
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Spawns one persistent worker thread.
+fn spawn_worker(shared: Arc<Shared>, id: usize) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || worker_loop(shared, id))
+}
+
+/// One persistent worker's loop: sleeps between frames, runs each dispatched task.
+fn worker_loop(shared: Arc<Shared>, id: usize) {
+    let mut seen = 0usize;
+    while let Some((func, data)) = wait_job(&shared, &mut seen) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| func(data as *const (), id)));
+        if shared.remaining.fetch_sub(1, AcqRel) == 1 {
+            let _guard = shared.state.lock().unwrap_or_else(|held| held.into_inner());
+            shared.done.notify_one();
+        }
+    }
+}
+
+fn wait_job(shared: &Shared, seen: &mut usize) -> Option<Job> {
+    let mut state = shared.state.lock().unwrap_or_else(|held| held.into_inner());
+    while !state.stop && state.round == *seen {
+        state = shared.wake.wait(state).unwrap_or_else(|held| held.into_inner());
+    }
+    if state.stop {
+        return None;
+    }
+    *seen = state.round;
+    state.func
+}
+
+/// Fast spin-then-park barrier between phases within a frame.
+struct Step {
+    total: usize,
+    arrived: AtomicUsize,
+    phase: AtomicUsize,
+    lock: Mutex<()>,
+    wake: Condvar,
+}
+
+impl Step {
+    fn new(total: usize) -> Self {
+        Step { total, arrived: AtomicUsize::new(0), phase: AtomicUsize::new(0), lock: Mutex::new(()), wake: Condvar::new() }
+    }
+
+    fn wait(&self) {
+        if self.total <= 1 {
+            return;
+        }
+        let phase = self.phase.load(Acquire);
+        if self.arrived.fetch_add(1, AcqRel) + 1 == self.total {
+            self.arrived.store(0, Relaxed);
+            let _guard = self.lock.lock().unwrap_or_else(|held| held.into_inner());
+            self.phase.store(phase + 1, Release);
+            self.wake.notify_all();
+            return;
+        }
+        for _ in 0..2048 {
+            if self.phase.load(Acquire) != phase {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|held| held.into_inner());
+        while self.phase.load(Acquire) == phase {
+            guard = self.wake.wait(guard).unwrap_or_else(|held| held.into_inner());
+        }
+    }
 }
 
 /// The image a scene is drawn into, kept between draws.
@@ -109,10 +291,11 @@ pub(crate) struct Target {
     pub pixels: Vec<u32>,
     depth: Vec<f32>,
     /// Every point of the mesh being drawn, projected: x and y in pixels, depth, and 1/w (0 for
-    /// a point behind the eye). Stored as bits so every core can write its share and all can
-    /// read all.
-    shown: Vec<[AtomicU32; 4]>,
-    sorted: Vec<RwLock<Sorted>>,
+    /// a point behind the eye, -1 for a point outside the guard band).
+    shown: Vec<Corner>,
+    sorted: Vec<Sorted>,
+    next: Vec<AtomicUsize>,
+    pool: Pool,
 }
 
 /// A projected triangle corner: x, y, depth, 1/w.
@@ -122,31 +305,42 @@ type Corner = [f32; 4];
 /// colour as blue, green, red and alpha.
 type Loose = [f32; 8];
 
-/// How a triangle is coloured.
+/// Pre-extracted outline colour channels so every line pixel avoids bit extraction.
 #[derive(Clone, Copy)]
-enum Paint {
-    /// One opaque colour.
-    Solid(u32),
-    /// One translucent colour.
-    Sheer(u32),
-    /// A colour per corner, interpolated across the triangle.
-    Blend([u32; 3]),
+struct LineInk {
+    alpha: u32,
+    solid: u32,
+    rb: u32,
+    ag: u32,
+}
+
+impl LineInk {
+    #[inline]
+    fn of(ink: u32) -> Self {
+        let solid = ink | 0xff00_0000;
+        LineInk { alpha: ink >> 24, solid, rb: solid & 0x00ff_00ff, ag: (solid >> 8) & 0x00ff_00ff }
+    }
 }
 
 /// One draw of the image, as every working core sees it.
 struct Frame<'a> {
     pieces: &'a [Piece<'a>],
-    shown: &'a [[AtomicU32; 4]],
-    sorted: &'a [RwLock<Sorted>],
-    bands: &'a [Mutex<Band<'a>>],
+    shown: SendPtr<Corner>,
+    sorted: SendPtr<Sorted>,
+    workers: usize,
+    pixels: SendPtr<u32>,
+    depth: SendPtr<f32>,
     size: [usize; 2],
-    /// Rows per band.
-    rows: usize,
+    /// Log2 of rows per band (`rows = 1 << shift`).
+    shift: u32,
+    bands: usize,
     ground: u32,
+    needs_depth: bool,
+    clear_in_first: bool,
     /// For clearing and for each mesh: the next unclaimed band.
     next: &'a [AtomicUsize],
     /// Where cores wait for each other between steps.
-    step: Barrier,
+    step: Step,
 }
 
 impl Target {
@@ -155,28 +349,45 @@ impl Target {
     pub fn render(&mut self, [width, height]: [usize; 2], ground: u32, pieces: &[Piece], workers: usize) {
         (self.width, self.height) = (width, height);
         self.pixels.resize(width * height, 0);
-        self.depth.resize(width * height, 0.0);
+        let needs_depth = pieces.iter().any(|piece| !piece.triangles.is_empty() && (piece.ink >> 24 == 255 || !piece.colors.is_empty()));
+        if needs_depth {
+            self.depth.resize(width * height, 0.0);
+        }
         if width == 0 || height == 0 {
             return;
         }
         let work: usize = pieces.iter().map(|piece| piece.triangles.len() + piece.lines.len()).sum();
         let workers = if work < ALONE { 1 } else { workers.max(1) };
         let points = pieces.iter().map(|piece| piece.points.len()).max().unwrap_or(0);
-        self.shown.resize_with(points.max(self.shown.len()), Default::default);
+        self.shown.resize(points.max(self.shown.len()), [0.0; 4]);
         self.sorted.resize_with(workers.max(self.sorted.len()), Default::default);
-        // (Four bands per core, so one with little in it does not leave a core idle; none
-        // shorter than `BAND` rows.)
-        let rows = height.div_ceil(workers * 4).max(BAND);
-        let chunks = self.pixels.chunks_mut(rows * width).zip(self.depth.chunks_mut(rows * width)).enumerate();
-        let bands: Vec<_> = chunks.map(|(number, (pixels, depth))| Mutex::new(Band { number, top: number * rows, pixels, depth })).collect();
-        let next: Vec<AtomicUsize> = (0..=pieces.len()).map(|_| AtomicUsize::new(0)).collect();
-        let frame = Frame { pieces, shown: &self.shown, sorted: &self.sorted[..workers], bands: &bands, size: [width, height], rows, ground, next: &next, step: Barrier::new(workers) };
-        // (The calling thread is the first worker: one fewer to start.)
+        self.next.resize_with((pieces.len() + 1).max(self.next.len()), || AtomicUsize::new(0));
+        for claim in &self.next[..=pieces.len()] {
+            claim.store(0, Relaxed);
+        }
+        // Power-of-two band height keeps each band in L2 cache and turns band division into a shift.
+        let shift = (height / 64).max(BAND).ilog2();
+        let bands = height.div_ceil(1usize << shift);
+        let first_alone = pieces.first().is_some_and(|piece| piece.triangles.len() + piece.lines.len() < ALONE && workers > 1);
+        let clear_in_first = !pieces.is_empty() && !first_alone;
+        let frame = Frame {
+            pieces,
+            shown: SendPtr(self.shown.as_mut_ptr()),
+            sorted: SendPtr(self.sorted.as_mut_ptr()),
+            workers,
+            pixels: SendPtr(self.pixels.as_mut_ptr()),
+            depth: SendPtr(self.depth.as_mut_ptr()),
+            size: [width, height],
+            shift,
+            bands,
+            ground,
+            needs_depth,
+            clear_in_first,
+            next: &self.next[..=pieces.len()],
+            step: Step::new(workers),
+        };
         let frame = &frame;
-        std::thread::scope(|scope| {
-            (1..workers).for_each(|worker| drop(scope.spawn(move || frame.work(worker))));
-            frame.work(0);
-        });
+        self.pool.run(workers, |worker| frame.work(worker));
     }
 }
 
@@ -184,56 +395,86 @@ impl Frame<'_> {
     /// One core's work: clears bands, then for each mesh projects a share of its points, bins a
     /// share of its triangles and fills bands, in step with the others.
     fn work(&self, worker: usize) {
-        self.each_band(0, |band| band.clear(self.ground));
-        self.step.wait();
-        for (number, piece) in self.pieces.iter().enumerate() {
-            // (A small mesh is one core's work: the others wait.)
-            let alone = piece.triangles.len() + piece.lines.len() < ALONE || self.sorted.len() == 1;
-            match (alone, worker) {
-                (true, 0) => self.whole(number, piece),
-                (true, _) => {}
-                (false, _) => self.share(number, piece, worker),
-            }
+        if !self.clear_in_first {
+            self.each_band(0, |band| band.clear(self.ground, self.needs_depth));
             self.step.wait();
+        }
+        let last = self.pieces.len().saturating_sub(1);
+        for (number, piece) in self.pieces.iter().enumerate() {
+            let alone = piece.triangles.len() + piece.lines.len() < ALONE || self.workers == 1;
+            let clear = self.clear_in_first && number == 0;
+            match (alone, worker) {
+                (true, 0) => self.whole(number, piece, clear),
+                (true, _) => {}
+                (false, _) => self.share(number, piece, worker, clear),
+            }
+            if number < last {
+                self.step.wait();
+            }
         }
     }
 
     /// A whole mesh, by this core.
-    fn whole(&self, number: usize, piece: &Piece) {
-        place(piece, 0..piece.points.len(), self.size, self.shown);
-        sort(piece, self.shown, [0, 1], self.size, self.rows, &self.sorted[0]);
-        self.each_band(number + 1, |band| fill_band(piece, self.shown, &self.sorted[..1], self.size, band));
+    fn whole(&self, number: usize, piece: &Piece, clear: bool) {
+        let points = piece.points.len();
+        let shown_mut = unsafe { std::slice::from_raw_parts_mut(self.shown.0, points) };
+        place(piece, 0..points, self.size, shown_mut);
+        let shown = unsafe { std::slice::from_raw_parts(self.shown.0, points) };
+        let sorted_mut = unsafe { &mut *self.sorted.0 };
+        sort(piece, shown, [0, 1], self.size, self.shift, self.bands, sorted_mut);
+        let sorted = unsafe { std::slice::from_raw_parts(self.sorted.0, 1) };
+        self.each_band(number + 1, |band| fill_band(piece, shown, sorted, self.size, band, clear, self.ground, self.needs_depth));
     }
 
     /// This core's share of a mesh.
-    fn share(&self, number: usize, piece: &Piece, worker: usize) {
-        let (workers, points) = (self.sorted.len(), piece.points.len());
-        let each = points.div_ceil(workers);
-        place(piece, (worker * each).min(points)..((worker + 1) * each).min(points), self.size, self.shown);
+    fn share(&self, number: usize, piece: &Piece, worker: usize, clear: bool) {
+        let points = piece.points.len();
+        let each = points.div_ceil(self.workers);
+        let start = (worker * each).min(points);
+        let end = ((worker + 1) * each).min(points);
+        let shown_mut = unsafe { std::slice::from_raw_parts_mut(self.shown.0.add(start), end - start) };
+        place(piece, start..end, self.size, shown_mut);
         self.step.wait();
-        sort(piece, self.shown, [worker, workers], self.size, self.rows, &self.sorted[worker]);
+        let shown = unsafe { std::slice::from_raw_parts(self.shown.0, points) };
+        let sorted_mut = unsafe { &mut *self.sorted.0.add(worker) };
+        sort(piece, shown, [worker, self.workers], self.size, self.shift, self.bands, sorted_mut);
         self.step.wait();
-        self.each_band(number + 1, |band| fill_band(piece, self.shown, self.sorted, self.size, band));
+        let sorted = unsafe { std::slice::from_raw_parts(self.sorted.0, self.workers) };
+        self.each_band(number + 1, |band| fill_band(piece, shown, sorted, self.size, band, clear, self.ground, self.needs_depth));
     }
 
     /// Claims step `step`'s unclaimed bands one after another, doing `work` on each.
     fn each_band(&self, step: usize, mut work: impl FnMut(&mut Band)) {
-        while let Some(band) = self.bands.get(self.next[step].fetch_add(1, Relaxed)) {
-            work(&mut band.lock().unwrap_or_else(|held| held.into_inner()));
+        let (wide, high_all, rows) = (self.size[0], self.size[1], 1usize << self.shift);
+        loop {
+            let number = self.next[step].fetch_add(1, Relaxed);
+            if number >= self.bands {
+                break;
+            }
+            let top = number * rows;
+            let high = (high_all - top).min(rows);
+            let offset = top * wide;
+            let len = high * wide;
+            let pixels = unsafe { std::slice::from_raw_parts_mut(self.pixels.0.add(offset), len) };
+            let depth = if self.needs_depth { unsafe { std::slice::from_raw_parts_mut(self.depth.0.add(offset), len) } } else { &mut [] };
+            let mut band = Band { number, top, high, pixels, depth };
+            work(&mut band);
         }
     }
 }
 
 impl Band<'_> {
-    /// Clears to the ground colour and the far depth.
-    fn clear(&mut self, ground: u32) {
+    /// Clears to the ground colour and (when needed) the far depth.
+    fn clear(&mut self, ground: u32, needs_depth: bool) {
         self.pixels.fill(ground);
-        self.depth.fill(f32::INFINITY);
+        if needs_depth {
+            self.depth.fill(f32::INFINITY);
+        }
     }
     /// The row after its last.
     #[inline]
-    fn bottom(&self, wide: usize) -> usize {
-        self.top + self.pixels.len() / wide
+    fn bottom(&self) -> usize {
+        self.top + self.high
     }
 }
 
@@ -245,16 +486,64 @@ fn loose(piece: &Piece, point: u32) -> [f32; 4] {
     [through(a), through(b), through(c), through(d)]
 }
 
-/// Projects some of a mesh's points.
-fn place(piece: &Piece, some: std::ops::Range<usize>, [wide, high]: [usize; 2], shown: &[[AtomicU32; 4]]) {
-    let size = [wide as f32, high as f32];
-    for (point, shown) in (some.start as u32..).zip(&shown[some]) {
-        let at = loose(piece, point);
-        let at = if at[2] >= 0.0 && at[3] > 0.0 { on_screen(at, size) } else { [0.0; 4] };
-        shown[0].store(at[0].to_bits(), Relaxed);
-        shown[1].store(at[1].to_bits(), Relaxed);
-        shown[2].store(at[2].to_bits(), Relaxed);
-        shown[3].store(at[3].to_bits(), Relaxed);
+/// Projects some of a mesh's points, four at a time so the compiler emits SIMD instructions.
+fn place(piece: &Piece, some: std::ops::Range<usize>, [wide, high]: [usize; 2], out: &mut [Corner]) {
+    let (m, wide, high) = (piece.to_view, wide as f32, high as f32);
+    let ((pts, rem_pts), (dsts, rem_dsts)) = (piece.points[some].as_chunks::<4>(), out.as_chunks_mut::<4>());
+    for (p, dst) in pts.iter().zip(dsts) {
+        place4(p, dst, &m, wide, high);
+    }
+    for (&pt, dst) in rem_pts.iter().zip(rem_dsts) {
+        *dst = project_one(pt, &m, wide, high);
+    }
+}
+
+#[inline(always)]
+fn project_one([x, y, z]: [f32; 3], m: &Matrix, wide: f32, high: f32) -> Corner {
+    let cx = m[0][0] * x + m[0][1] * y + m[0][2] * z + m[0][3];
+    let cy = m[1][0] * x + m[1][1] * y + m[1][2] * z + m[1][3];
+    let cz = m[2][0] * x + m[2][1] * y + m[2][2] * z + m[2][3];
+    let cw = m[3][0] * x + m[3][1] * y + m[3][2] * z + m[3][3];
+    let valid = cz >= 0.0 && cw > 0.0;
+    let inv = 1.0 / cw;
+    let near = if valid { inv } else { 0.0 };
+    let sx = (cx * near * 0.5 + 0.5) * wide;
+    let sy = (0.5 - cy * near * 0.5) * high;
+    let sz = cz * near;
+    let in_guard = sx.abs() <= FAR_OUT && sy.abs() <= FAR_OUT && sz < f32::INFINITY;
+    let w = if !valid {
+        0.0
+    } else if in_guard {
+        near
+    } else {
+        -1.0
+    };
+    [sx, sy, sz, w]
+}
+
+#[inline(always)]
+fn place4(p: &[[f32; 3]; 4], dst: &mut [Corner; 4], m: &Matrix, wide: f32, high: f32) {
+    let x = [p[0][0], p[1][0], p[2][0], p[3][0]];
+    let y = [p[0][1], p[1][1], p[2][1], p[3][1]];
+    let z = [p[0][2], p[1][2], p[2][2], p[3][2]];
+    let row = |r: &[f32; 4]| [0, 1, 2, 3].map(|i| r[0] * x[i] + r[1] * y[i] + r[2] * z[i] + r[3]);
+    let (cx, cy, cz, cw) = (row(&m[0]), row(&m[1]), row(&m[2]), row(&m[3]));
+    let inv = [1.0 / cw[0], 1.0 / cw[1], 1.0 / cw[2], 1.0 / cw[3]];
+    for i in 0..4 {
+        let valid = cz[i] >= 0.0 && cw[i] > 0.0;
+        let near = if valid { inv[i] } else { 0.0 };
+        let sx = (cx[i] * near * 0.5 + 0.5) * wide;
+        let sy = (0.5 - cy[i] * near * 0.5) * high;
+        let sz = cz[i] * near;
+        let in_guard = sx.abs() <= FAR_OUT && sy.abs() <= FAR_OUT && sz < f32::INFINITY;
+        let w = if !valid {
+            0.0
+        } else if in_guard {
+            near
+        } else {
+            -1.0
+        };
+        dst[i] = [sx, sy, sz, w];
     }
 }
 
@@ -265,83 +554,183 @@ fn on_screen(at: [f32; 4], [wide, high]: [f32; 2]) -> Corner {
     [(at[0] * near * 0.5 + 0.5) * wide, (0.5 - at[1] * near * 0.5) * high, at[2] * near, near]
 }
 
-/// A point's computed projection.
-#[inline]
-fn corner(shown: &[[AtomicU32; 4]], point: u32) -> Corner {
-    let [x, y, z, near] = &shown[point as usize];
-    [f32::from_bits(x.load(Relaxed)), f32::from_bits(y.load(Relaxed)), f32::from_bits(z.load(Relaxed)), f32::from_bits(near.load(Relaxed))]
-}
-
-/// A triangle's three projected corners.
-#[inline]
-fn corners(shown: &[[AtomicU32; 4]], [a, b, c]: [u32; 3]) -> [Corner; 3] {
-    [corner(shown, a), corner(shown, b), corner(shown, c)]
-}
-
-/// The bands touched by something between two heights (and, to skip what lies beside the image,
-/// two x positions): none if it covers no pixel centre. `more` is how many pixels it extends
-/// past its corners.
-#[inline]
-fn reach([left, top, right, bottom]: [f32; 4], more: i32, [wide, high]: [i32; 2], rows: usize) -> std::ops::Range<usize> {
-    let (first, end) = ((first_from(top) - more).max(0), (first_from(bottom) + more).min(high));
-    if first >= end || (first_from(left) - more).max(0) >= (first_from(right) + more).min(wide) {
-        return 0..0;
-    }
-    first as usize / rows..(end as usize - 1) / rows + 1
-}
-
 /// Bins one share of a mesh's triangles and edges (share `share[0]` of `share[1]`): for each
 /// band, those touching it, by mesh index, in order.
-fn sort(piece: &Piece, shown: &[[AtomicU32; 4]], share: [usize; 2], [wide, high]: [usize; 2], rows: usize, sorted: &RwLock<Sorted>) {
-    let mut sorted = sorted.write().unwrap_or_else(|held| held.into_inner());
-    let Sorted { triangles, cut, lines, cut_lines } = &mut *sorted;
-    let (size, bands) = ([wide as i32, high as i32], high.div_ceil(rows));
+fn sort(piece: &Piece, shown: &[Corner], share: [usize; 2], [wide, high]: [usize; 2], shift: u32, bands: usize, sorted: &mut Sorted) {
+    let Sorted { triangles, cut, lines, cut_lines } = sorted;
     for lists in [&mut *triangles, &mut *lines] {
         lists.resize_with(bands.max(lists.len()), Vec::new);
         lists.iter_mut().for_each(Vec::clear);
     }
-    let far = |at: &Corner| at[0] < -FAR_OUT || at[0] > FAR_OUT || at[1] < -FAR_OUT || at[1] > FAR_OUT;
-    let mine = |count: usize| (count.div_ceil(share[1]) * share[0]).min(count)..(count.div_ceil(share[1]) * (share[0] + 1)).min(count);
     cut.clear();
-    let filled = piece.ink >> 24 != 0 || !piece.colors.is_empty();
-    for number in mine(piece.triangles.len()).filter(|_| filled) {
-        let [a, b, c] = corners(shown, piece.triangles[number]);
-        let behind = (a[3] == 0.0) as u8 + (b[3] == 0.0) as u8 + (c[3] == 0.0) as u8;
-        if behind != 0 || far(&a) || far(&b) || far(&c) {
-            cut.extend((behind < 3).then_some(number as u32));
-            continue;
-        }
-        let around = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1])];
-        reach(around, 0, size, rows).for_each(|band| triangles[band].push(number as u32));
-    }
     cut_lines.clear();
-    for number in mine(piece.lines.len()) {
-        let (a, b) = (corner(shown, piece.lines[number][0]), corner(shown, piece.lines[number][1]));
-        let behind = (a[3] == 0.0) as u8 + (b[3] == 0.0) as u8;
-        if behind != 0 || far(&a) || far(&b) {
-            cut_lines.extend((behind < 2).then_some(number as u32));
+    let size = [wide as i32, high as i32];
+    if piece.ink >> 24 != 0 || !piece.colors.is_empty() {
+        let range = chunk_range(piece.triangles.len(), share);
+        sort_triangles(piece, shown, range, size, shift, triangles, cut);
+    }
+    if piece.edges >> 24 != 0 && !piece.lines.is_empty() {
+        let range = chunk_range(piece.lines.len(), share);
+        sort_lines(piece, shown, range, size, shift, lines, cut_lines);
+    }
+}
+
+#[inline]
+fn chunk_range(count: usize, share: [usize; 2]) -> std::ops::Range<usize> {
+    let each = count.div_ceil(share[1]);
+    (each * share[0]).min(count)..(each * (share[0] + 1)).min(count)
+}
+
+fn sort_triangles(piece: &Piece, shown: &[Corner], range: std::ops::Range<usize>, [wide, high]: [i32; 2], shift: u32, bins: &mut [Vec<u32>], cut: &mut Vec<u32>) {
+    let one_sided = piece.one_sided;
+    let (mut buf, mut len, mut cur) = ([0u32; 32], 0usize, 0usize);
+    for (offset, &[ia, ib, ic]) in piece.triangles[range.clone()].iter().enumerate() {
+        let number = (range.start + offset) as u32;
+        let (a, b, c) = (shown[ia as usize], shown[ib as usize], shown[ic as usize]);
+        if a[3].min(b[3]).min(c[3]) <= 0.0 {
+            if a[3] != 0.0 || b[3] != 0.0 || c[3] != 0.0 {
+                cut.push(number);
+            }
             continue;
         }
-        // (An outline is antialiased: it reaches a pixel past its ends.)
-        reach([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])], 1, size, rows).for_each(|band| lines[band].push(number as u32));
+        let (first, end) = (first_from(a[1].min(b[1]).min(c[1])).max(0), first_from(a[1].max(b[1]).max(c[1])).min(high));
+        if first >= end {
+            continue;
+        }
+        if first_from(a[0].min(b[0]).min(c[0])).max(0) >= first_from(a[0].max(b[0]).max(c[0])).min(wide) {
+            continue;
+        }
+        if one_sided && (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]) <= 0.0 {
+            continue;
+        }
+        let (b0, b1) = (first as usize >> shift, (end as usize - 1) >> shift);
+        if b0 == b1 {
+            push_buffered(bins, &mut buf, &mut len, &mut cur, b0, number);
+        } else {
+            flush_buf(bins, &buf, &mut len, cur);
+            for bin in &mut bins[b0..=b1] {
+                bin.push(number);
+            }
+        }
+    }
+    flush_buf(bins, &buf, &mut len, cur);
+}
+
+fn sort_lines(piece: &Piece, shown: &[Corner], range: std::ops::Range<usize>, [wide, high]: [i32; 2], shift: u32, bins: &mut [Vec<u32>], cut: &mut Vec<u32>) {
+    let (mut buf, mut len, mut cur) = ([0u32; 32], 0usize, 0usize);
+    for (offset, &[ia, ib]) in piece.lines[range.clone()].iter().enumerate() {
+        let number = (range.start + offset) as u32;
+        let (a, b) = (shown[ia as usize], shown[ib as usize]);
+        if a[3].min(b[3]) <= 0.0 {
+            if a[3] != 0.0 || b[3] != 0.0 {
+                cut.push(number);
+            }
+            continue;
+        }
+        let (ax, ay, bx, by) = (a[0], a[1], b[0], b[1]);
+        let (min_x, max_x) = if ax <= bx { (ax, bx) } else { (bx, ax) };
+        let (min_y, max_y) = if ay <= by { (ay, by) } else { (by, ay) };
+        let (first, end) = if max_y - min_y > max_x - min_x {
+            let (first, end) = (first_from(min_y).max(0), first_from(max_y).min(high));
+            if first >= end || (first_from(min_x) - 1).max(0) >= (first_from(max_x) + 1).min(wide) {
+                continue;
+            }
+            (first, end)
+        } else {
+            if first_from(min_x).max(0) >= first_from(max_x).min(wide) {
+                continue;
+            }
+            let (first, end) = ((first_from(min_y) - 1).max(0), (first_from(max_y) + 1).min(high));
+            if first >= end {
+                continue;
+            }
+            (first, end)
+        };
+        let (b0, b1) = (first as usize >> shift, (end as usize - 1) >> shift);
+        if b0 == b1 {
+            push_buffered(bins, &mut buf, &mut len, &mut cur, b0, number);
+        } else {
+            flush_buf(bins, &buf, &mut len, cur);
+            for bin in &mut bins[b0..=b1] {
+                bin.push(number);
+            }
+        }
+    }
+    flush_buf(bins, &buf, &mut len, cur);
+}
+
+#[inline(always)]
+fn push_buffered(bins: &mut [Vec<u32>], buf: &mut [u32; 32], len: &mut usize, cur: &mut usize, band: usize, number: u32) {
+    if band != *cur || *len == 32 {
+        flush_buf(bins, buf, len, *cur);
+        *cur = band;
+    }
+    buf[*len] = number;
+    *len += 1;
+}
+
+#[inline(always)]
+fn flush_buf(bins: &mut [Vec<u32>], buf: &[u32; 32], len: &mut usize, band: usize) {
+    if *len > 0 {
+        unsafe { bins.get_unchecked_mut(band) }.extend_from_slice(&buf[..*len]);
+        *len = 0;
     }
 }
 
 /// Fills one band with everything binned for it, in mesh order: triangle fills first, then
 /// outlines over them.
-fn fill_band(piece: &Piece, shown: &[[AtomicU32; 4]], sorted: &[RwLock<Sorted>], size: [usize; 2], rows: &mut Band) {
-    let found: Vec<_> = sorted.iter().map(|sorted| sorted.read().unwrap_or_else(|held| held.into_inner())).collect();
-    for sorted in &found {
-        sorted.triangles[rows.number].iter().for_each(|number| whole(piece, *number, shown, size[0], rows));
+#[allow(clippy::too_many_arguments)]
+fn fill_band(piece: &Piece, shown: &[Corner], sorted: &[Sorted], size: [usize; 2], rows: &mut Band, clear: bool, ground: u32, needs_depth: bool) {
+    if clear {
+        rows.clear(ground, needs_depth);
     }
-    for sorted in &found {
-        sorted.cut.iter().for_each(|number| cut_to_fit(piece, *number, size, rows));
+    let wide = size[0];
+    let shaded = piece.shades.len() >= piece.triangles.len();
+    if !piece.colors.is_empty() {
+        for part in sorted {
+            part.triangles[rows.number].iter().for_each(|&number| whole_blend(piece, number, shown, wide, rows));
+        }
+    } else if piece.ink >> 24 == 255 {
+        if shaded {
+            for part in sorted {
+                part.triangles[rows.number].iter().for_each(|&number| whole_solid::<true>(piece, number, shown, wide, rows));
+            }
+        } else {
+            for part in sorted {
+                part.triangles[rows.number].iter().for_each(|&number| whole_solid::<false>(piece, number, shown, wide, rows));
+            }
+        }
+    } else if piece.ink >> 24 != 0 {
+        for part in sorted {
+            part.triangles[rows.number].iter().for_each(|&number| whole_sheer(piece, number, shown, wide, rows, needs_depth));
+        }
     }
-    for sorted in &found {
-        sorted.lines[rows.number].iter().for_each(|number| outline(piece, *number, shown, size[0], rows));
+    for part in sorted {
+        part.cut.iter().for_each(|&number| cut_to_fit(piece, number, size, rows, needs_depth));
     }
-    for sorted in &found {
-        sorted.cut_lines.iter().for_each(|number| cut_outline(piece, *number, size, rows));
+    if piece.edges >> 24 != 0 {
+        let ink = LineInk::of(piece.edges);
+        match (needs_depth, ink.alpha == 255) {
+            (true, true) => draw_lines::<true, true>(piece, shown, sorted, size, ink, rows),
+            (true, false) => draw_lines::<true, false>(piece, shown, sorted, size, ink, rows),
+            (false, true) => draw_lines::<false, true>(piece, shown, sorted, size, ink, rows),
+            (false, false) => draw_lines::<false, false>(piece, shown, sorted, size, ink, rows),
+        }
+    }
+}
+
+/// Draws all binned and clipped outlines for one band, specialized for depth testing and opacity.
+fn draw_lines<const DEPTH: bool, const OPAQUE: bool>(piece: &Piece, shown: &[Corner], sorted: &[Sorted], size: [usize; 2], ink: LineInk, rows: &mut Band) {
+    let wide = size[0];
+    for part in sorted {
+        for &number in &part.lines[rows.number] {
+            let [ia, ib] = unsafe { *piece.lines.get_unchecked(number as usize) };
+            let (a, b) = unsafe { (*shown.get_unchecked(ia as usize), *shown.get_unchecked(ib as usize)) };
+            line::<DEPTH, OPAQUE>(a, b, ink, wide, rows);
+        }
+    }
+    for part in sorted {
+        part.cut_lines.iter().for_each(|&number| cut_outline::<DEPTH, OPAQUE>(piece, number, size, ink, rows));
     }
 }
 
@@ -353,34 +742,43 @@ fn facing(at: &[Corner; 3], one_sided: bool) -> Option<f32> {
     (turn != 0.0 && !(one_sided && turn < 0.0)).then_some(turn)
 }
 
-/// Fills one unclipped triangle of the mesh.
-fn whole(piece: &Piece, number: u32, shown: &[[AtomicU32; 4]], wide: usize, rows: &mut Band) {
-    let [a, b, c] = piece.triangles[number as usize];
-    let at = corners(shown, [a, b, c]);
-    let Some(turn) = facing(&at, piece.one_sided) else { return };
-    let shade = piece.shades.get(number as usize).map_or(256, |shade| *shade as u32 + 1);
-    let own = |point: u32| dimmed(piece.colors[point as usize], shade);
-    let paint = match piece.colors.is_empty() {
-        true => one_colour(dimmed(piece.ink, shade)),
-        false => Paint::Blend([own(a), own(b), own(c)]),
-    };
-    fill(at, turn, paint, wide, rows);
-}
-
-/// Draws one unclipped edge of the mesh.
-fn outline(piece: &Piece, number: u32, shown: &[[AtomicU32; 4]], wide: usize, rows: &mut Band) {
-    let [from, to] = piece.lines[number as usize];
-    line(corner(shown, from), corner(shown, to), piece.edges, wide, rows);
-}
-
-/// One colour, as a triangle paint.
+/// Fills one unclipped opaque triangle of the mesh.
 #[inline]
-fn one_colour(ink: u32) -> Paint {
-    if ink >> 24 == 255 { Paint::Solid(ink) } else { Paint::Sheer(ink) }
+fn whole_solid<const SHADED: bool>(piece: &Piece, number: u32, shown: &[Corner], wide: usize, rows: &mut Band) {
+    let [a, b, c] = unsafe { *piece.triangles.get_unchecked(number as usize) };
+    let at = unsafe { [*shown.get_unchecked(a as usize), *shown.get_unchecked(b as usize), *shown.get_unchecked(c as usize)] };
+    fill_solid(at, || if SHADED { dimmed(piece.ink, unsafe { *piece.shades.get_unchecked(number as usize) } as u32 + 1) } else { piece.ink }, wide, rows);
+}
+
+/// Fills one unclipped translucent triangle of the mesh.
+#[inline]
+fn whole_sheer(piece: &Piece, number: u32, shown: &[Corner], wide: usize, rows: &mut Band, needs_depth: bool) {
+    let [a, b, c] = unsafe { *piece.triangles.get_unchecked(number as usize) };
+    let at = unsafe { [*shown.get_unchecked(a as usize), *shown.get_unchecked(b as usize), *shown.get_unchecked(c as usize)] };
+    fill_sheer(at, || shaded_ink(piece, number), wide, rows, needs_depth);
+}
+
+/// Fills one unclipped per-corner coloured triangle of the mesh.
+#[inline]
+fn whole_blend(piece: &Piece, number: u32, shown: &[Corner], wide: usize, rows: &mut Band) {
+    let [a, b, c] = unsafe { *piece.triangles.get_unchecked(number as usize) };
+    let at = unsafe { [*shown.get_unchecked(a as usize), *shown.get_unchecked(b as usize), *shown.get_unchecked(c as usize)] };
+    let colors = || {
+        let shade = piece.shades.get(number as usize).map_or(256, |shade| *shade as u32 + 1);
+        [dimmed(piece.colors[a as usize], shade), dimmed(piece.colors[b as usize], shade), dimmed(piece.colors[c as usize], shade)]
+    };
+    fill_blend(at, colors, wide, rows);
+}
+
+/// Single-colour fill shaded by triangle `number`'s brightness.
+#[inline(always)]
+fn shaded_ink(piece: &Piece, number: u32) -> u32 {
+    let shade = piece.shades.get(number as usize).map_or(256, |shade| *shade as u32 + 1);
+    dimmed(piece.ink, shade)
 }
 
 /// A colour with red, green and blue scaled by `shade`/256.
-#[inline]
+#[inline(always)]
 fn dimmed(color: u32, shade: u32) -> u32 {
     let (both, green) = (((color & 0x00ff_00ff) * shade) >> 8 & 0x00ff_00ff, ((color & 0xff00) * shade) >> 8 & 0xff00);
     color & 0xff00_0000 | both | green
@@ -388,17 +786,10 @@ fn dimmed(color: u32, shade: u32) -> u32 {
 
 /// Pixel `n`'s centre is at `n + 0.5`: the first whose centre is not before `at`. (Truncation,
 /// which is all the processor does natively, plus one where that fell short.)
-#[inline]
+#[inline(always)]
 fn first_from(at: f32) -> i32 {
     let (at, cut) = (at - 0.5, (at - 0.5) as i32);
     cut + (at > cut as f32) as i32
-}
-
-/// The integer just below a coordinate, or the coordinate itself.
-#[inline]
-fn whole_below(at: f32) -> i32 {
-    let cut = at as i32;
-    cut - (at < cut as f32) as i32
 }
 
 /// A value linear across a triangle (depth, a colour channel): its value at the image's origin,
@@ -419,36 +810,102 @@ impl Even {
         let down = (ac * (at[1][0] - at[0][0]) - ab * (at[2][0] - at[0][0])) * per;
         Even { at: values[0] - at[0][0] * across - at[0][1] * down, across, down }
     }
-    /// Its value at the centre of the pixel in that column and row.
+    /// From pre-scaled edge derivatives `[dy2*per, -dy1*per, -dx2*per, dx1*per]`.
     #[inline]
+    fn from_basis(x0: f32, y0: f32, basis: [f32; 4], values: [f32; 3]) -> Even {
+        let (ab, ac) = (values[1] - values[0], values[2] - values[0]);
+        let across = ab * basis[0] + ac * basis[1];
+        let down = ab * basis[2] + ac * basis[3];
+        Even { at: values[0] - x0 * across - y0 * down, across, down }
+    }
+    /// Its value at the centre of the pixel in that column and row.
+    #[inline(always)]
     fn in_pixel(&self, column: f32, row: f32) -> f32 {
         self.at + (column + 0.5) * self.across + (row + 0.5) * self.down
     }
 }
 
+/// A canonical half-space edge function for a clockwise (`turn > 0`) triangle. Both triangles
+/// sharing an edge evaluate `(x - px) * dy - (y - py) * dx` from the exact same endpoints, and
+/// top-left edges take `>= 0` while others take `> 0`: neighbours leave no gap and never overlap.
+#[derive(Clone, Copy)]
+struct HalfEdge {
+    px: f32,
+    py: f32,
+    dx: f32,
+    dy: f32,
+    sign: f32,
+    lim: f32,
+}
+
+impl HalfEdge {
+    #[inline(always)]
+    fn of(a: Corner, b: Corner) -> Self {
+        let flip = a[1] < b[1] || (a[1] == b[1] && a[0] < b[0]);
+        let (p, q) = if flip { (a, b) } else { (b, a) };
+        let top_left = a[1] > b[1] || (a[1] == b[1] && a[0] < b[0]);
+        HalfEdge { px: p[0], py: p[1], dx: q[0] - p[0], dy: q[1] - p[1], sign: if flip { -1.0 } else { 1.0 }, lim: if top_left { 0.0 } else { f32::from_bits(1) } }
+    }
+
+    #[inline(always)]
+    fn row_y(&self, y: f32) -> f32 {
+        (y - self.py) * self.dx
+    }
+
+    #[inline(always)]
+    fn eval(&self, x: f32, ry: f32) -> f32 {
+        ((x - self.px) * self.dy - ry) * self.sign
+    }
+}
+
 /// A triangle edge, from its upper end down (of two equally high, from the left): its start,
-/// and its x step per pixel down. Both triangles sharing it compute this from the same end to
-/// the same numbers: so its row crossings agree.
+/// its deltas for exact canonical boundary checks, and its x step per pixel down.
 #[derive(Clone, Copy)]
 struct Edge {
     from: [f32; 2],
+    dx: f32,
+    dy: f32,
     lean: f32,
 }
 
 impl Edge {
-    #[inline]
+    #[inline(always)]
     fn of(from: &Corner, to: &Corner) -> Edge {
-        Edge { from: [from[0], from[1]], lean: (to[0] - from[0]) / (to[1] - from[1]) }
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        Edge { from: [from[0], from[1]], dx, dy, lean: dx / dy }
     }
     /// Its x at height `down`.
-    #[inline]
+    #[inline(always)]
     fn crossing(&self, down: f32) -> f32 {
         self.from[0] + (down - self.from[1]) * self.lean
     }
+    /// Exact canonical edge value at `(x, y)` (matches `HalfEdge` bit-for-bit).
+    #[inline(always)]
+    fn eval(&self, x: f32, y: f32) -> f32 {
+        (x - self.from[0]) * self.dy - (y - self.from[1]) * self.dx
+    }
+}
+
+/// Snaps a scanline span `[from, to)` to the exact canonical edge functions of `left` and `right`.
+#[inline(always)]
+fn snap_span(left: &Edge, right: &Edge, y: f32, wide: i32) -> (i32, i32) {
+    let mut from = first_from(left.crossing(y));
+    if left.eval(from as f32 - 0.5, y) >= 0.0 {
+        from -= 1;
+    } else if left.eval(from as f32 + 0.5, y) < 0.0 {
+        from += 1;
+    }
+    let mut to = first_from(right.crossing(y));
+    if right.eval(to as f32 + 0.5, y) < 0.0 {
+        to += 1;
+    } else if right.eval(to as f32 - 0.5, y) >= 0.0 {
+        to -= 1;
+    }
+    (from.max(0), to.min(wide))
 }
 
 /// A triangle's corners top down: of two equally high, the left first.
-#[inline]
+#[inline(always)]
 fn top_down(mut at: [Corner; 3]) -> [Corner; 3] {
     let before = |a: &Corner, b: &Corner| a[1] < b[1] || a[1] == b[1] && a[0] < b[0];
     if before(&at[1], &at[0]) {
@@ -463,47 +920,324 @@ fn top_down(mut at: [Corner; 3]) -> [Corner; 3] {
     at
 }
 
-/// Fills a triangle: every band pixel whose centre lies inside, where nothing nearer is.
-fn fill(at: [Corner; 3], turn: f32, paint: Paint, wide: usize, rows: &mut Band) {
+/// Pixel bounding box of `at` clipped to this band and `[0, wide)`.
+#[inline(always)]
+fn tri_bounds(at: &[Corner; 3], wide: usize, rows: &Band) -> (i32, i32, i32, i32) {
+    let first = first_from(at[0][1].min(at[1][1]).min(at[2][1])).max(rows.top as i32);
+    let end = first_from(at[0][1].max(at[1][1]).max(at[2][1])).min(rows.bottom() as i32);
+    let left = first_from(at[0][0].min(at[1][0]).min(at[2][0])).max(0);
+    let right = first_from(at[0][0].max(at[1][0]).max(at[2][0])).min(wide as i32);
+    (left, right, first, end)
+}
+
+/// Slim 12-byte scanline edge for opaque and sheer fills.
+#[derive(Clone, Copy)]
+struct ScanEdge {
+    from: [f32; 2],
+    lean: f32,
+}
+
+impl ScanEdge {
+    #[inline(always)]
+    fn of(from: &Corner, to: &Corner) -> Self {
+        ScanEdge { from: [from[0], from[1]], lean: (to[0] - from[0]) / (to[1] - from[1]) }
+    }
+    #[inline(always)]
+    fn crossing(&self, down: f32) -> f32 {
+        self.from[0] + (down - self.from[1]) * self.lean
+    }
+}
+
+/// Fills an opaque single-colour triangle in this band using lean split-half scanline.
+fn fill_solid(at: [Corner; 3], ink: impl FnOnce() -> u32, wide: usize, rows: &mut Band) {
     let [top, middle, bottom] = top_down(at);
-    let (first, end) = (first_from(top[1]).max(rows.top as i32), first_from(bottom[1]).min(rows.bottom(wide) as i32));
+    let (first, end) = (first_from(top[1]).max(rows.top as i32), first_from(bottom[1]).min(rows.bottom() as i32));
     if first >= end {
         return;
     }
-    let edges = [Edge::of(&top, &bottom), Edge::of(&top, &middle), Edge::of(&middle, &bottom)];
-    // (Depth and colours are set up at the first row with a pixel: in a million-triangle mesh,
-    // many have none.)
-    let mut planes = None;
-    for row in first..end {
+    let sorted = [top, middle, bottom];
+    let mid = first_from(middle[1]).clamp(first, end);
+    let long = ScanEdge::of(&top, &bottom);
+    let min_z = top[2].min(middle[2]).min(bottom[2]);
+    let mut state: Option<(Even, u32)> = None;
+    let mut ink = Some(ink);
+    if first < mid {
+        let short = ScanEdge::of(&top, &middle);
+        let (left, right) = if long.lean < short.lean { (long, short) } else { (short, long) };
+        solid_half(&sorted, left, right, first..mid, wide, rows, min_z, &mut ink, &mut state);
+    }
+    if mid < end {
+        let short = ScanEdge::of(&middle, &bottom);
+        let (left, right) = if long.lean > short.lean { (long, short) } else { (short, long) };
+        solid_half(&sorted, left, right, mid..end, wide, rows, min_z, &mut ink, &mut state);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn solid_half<F: FnOnce() -> u32>(
+    at: &[Corner; 3],
+    left: ScanEdge,
+    right: ScanEdge,
+    span: std::ops::Range<i32>,
+    wide: usize,
+    rows: &mut Band,
+    min_z: f32,
+    ink: &mut Option<F>,
+    state: &mut Option<(Even, u32)>,
+) {
+    let mut line = (span.start as usize - rows.top) * wide;
+    let wide_i = wide as i32;
+    for row in span {
         let level = row as f32 + 0.5;
-        let (long, short) = (edges[0].crossing(level), edges[1 + (level >= middle[1]) as usize].crossing(level));
-        let (from, to) = (first_from(long.min(short)).max(0), first_from(long.max(short)).min(wide as i32));
-        if from >= to {
-            continue;
+        let (from, to) = (first_from(left.crossing(level)).max(0), first_from(right.crossing(level)).min(wide_i));
+        if from < to {
+            let (from_u, to_u) = (from as usize, to as usize);
+            if from_u + 1 == to_u && state.is_none() && min_z >= unsafe { *rows.depth.get_unchecked(line + from_u) } {
+                line += wide;
+                continue;
+            }
+            let Some((deep, colour)) = solid_state(at, ink, state) else { return };
+            let start = deep.in_pixel(from as f32, row as f32);
+            let pixels = unsafe { rows.pixels.get_unchecked_mut(line + from_u..line + to_u) };
+            let depth = unsafe { rows.depth.get_unchecked_mut(line + from_u..line + to_u) };
+            solid(pixels, depth, start, deep.across, colour);
         }
-        let (line, from, to) = ((row as usize - rows.top) * wide, from as usize, to as usize);
-        let (pixels, depth) = (&mut rows.pixels[line + from..line + to], &mut rows.depth[line + from..line + to]);
-        let (deep, blend) = planes.get_or_insert_with(|| planes_of(&at, turn, paint));
-        let start = deep.in_pixel(from as f32, row as f32);
-        match (paint, blend.as_ref()) {
-            (Paint::Solid(ink), _) => solid(pixels, depth, start, deep.across, ink),
-            (Paint::Sheer(ink), _) => sheer(pixels, depth, start, deep.across, ink),
-            (Paint::Blend(_), Some(blend)) => blend.row(pixels, depth, [start, deep.across], [from as f32, row as f32]),
-            (Paint::Blend(_), None) => {}
+        line += wide;
+    }
+}
+
+#[inline(always)]
+fn solid_state<F: FnOnce() -> u32>(at: &[Corner; 3], ink: &mut Option<F>, state: &mut Option<(Even, u32)>) -> Option<(Even, u32)> {
+    if let Some(ready) = *state {
+        return Some(ready);
+    }
+    let turn = (at[1][0] - at[0][0]) * (at[2][1] - at[0][1]) - (at[2][0] - at[0][0]) * (at[1][1] - at[0][1]);
+    if turn == 0.0 {
+        return None;
+    }
+    let ready = (Even::of(at, [at[0][2], at[1][2], at[2][2]], 1.0 / turn), ink.take().expect("once")());
+    *state = Some(ready);
+    Some(ready)
+}
+
+/// Fills a translucent single-colour triangle in this band.
+fn fill_sheer(at: [Corner; 3], ink: impl FnOnce() -> u32, wide: usize, rows: &mut Band, needs_depth: bool) {
+    let [top, middle, bottom] = top_down(at);
+    let (first, end) = (first_from(top[1]).max(rows.top as i32), first_from(bottom[1]).min(rows.bottom() as i32));
+    if first >= end {
+        return;
+    }
+    let sorted = [top, middle, bottom];
+    let mid = first_from(middle[1]).clamp(first, end);
+    let long = ScanEdge::of(&top, &bottom);
+    let mut style: Option<LineInk> = None;
+    let mut deep: Option<Even> = None;
+    let mut ink = Some(ink);
+    if first < mid {
+        let short = ScanEdge::of(&top, &middle);
+        let (left, right) = if long.lean < short.lean { (long, short) } else { (short, long) };
+        sheer_half(&sorted, left, right, first..mid, wide, rows, &mut ink, &mut style, needs_depth, &mut deep);
+    }
+    if mid < end {
+        let short = ScanEdge::of(&middle, &bottom);
+        let (left, right) = if long.lean > short.lean { (long, short) } else { (short, long) };
+        sheer_half(&sorted, left, right, mid..end, wide, rows, &mut ink, &mut style, needs_depth, &mut deep);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sheer_half<F: FnOnce() -> u32>(
+    at: &[Corner; 3],
+    left: ScanEdge,
+    right: ScanEdge,
+    span: std::ops::Range<i32>,
+    wide: usize,
+    rows: &mut Band,
+    ink: &mut Option<F>,
+    style: &mut Option<LineInk>,
+    needs_depth: bool,
+    plane: &mut Option<Even>,
+) {
+    let mut line = (span.start as usize - rows.top) * wide;
+    let wide_i = wide as i32;
+    for row in span {
+        let level = row as f32 + 0.5;
+        let (from, to) = (first_from(left.crossing(level)).max(0), first_from(right.crossing(level)).min(wide_i));
+        if from < to {
+            let style = *style.get_or_insert_with(|| LineInk::of(ink.take().expect("once")()));
+            let (from_u, to_u) = (from as usize, to as usize);
+            let pixels = unsafe { rows.pixels.get_unchecked_mut(line + from_u..line + to_u) };
+            if needs_depth {
+                let Some(deep) = lazy_depth(at, plane) else { return };
+                let depth = unsafe { rows.depth.get_unchecked(line + from_u..line + to_u) };
+                sheer(pixels, depth, deep.in_pixel(from as f32, row as f32), deep.across, style);
+            } else {
+                sheer_plain(pixels, style);
+            }
+        }
+        line += wide;
+    }
+}
+
+#[inline(always)]
+fn lazy_depth(at: &[Corner; 3], plane: &mut Option<Even>) -> Option<Even> {
+    if let Some(deep) = *plane {
+        return Some(deep);
+    }
+    let turn = (at[1][0] - at[0][0]) * (at[2][1] - at[0][1]) - (at[2][0] - at[0][0]) * (at[1][1] - at[0][1]);
+    if turn == 0.0 {
+        return None;
+    }
+    let deep = Even::of(at, [at[0][2], at[1][2], at[2][2]], 1.0 / turn);
+    *plane = Some(deep);
+    Some(deep)
+}
+
+/// Fills a per-corner coloured triangle in this band.
+fn fill_blend(at: [Corner; 3], colors: impl FnOnce() -> [u32; 3], wide: usize, rows: &mut Band) {
+    let (left, right, first, end) = tri_bounds(&at, wide, rows);
+    if first >= end || left >= right {
+        return;
+    }
+    if (right - left) * (end - first) <= 32 {
+        blend_small(at, colors, [left, right, first, end], wide, rows);
+        return;
+    }
+    let [top, middle, bottom] = top_down(at);
+    let mid = first_from(middle[1]).clamp(first, end);
+    let long = Edge::of(&top, &bottom);
+    let mut planes: Option<(Even, Blend)> = None;
+    let mut colors = Some(colors);
+    if first < mid {
+        let short = Edge::of(&top, &middle);
+        let (left, right) = if long.lean < short.lean { (long, short) } else { (short, long) };
+        blend_half(&at, &mut colors, left, right, first..mid, wide, rows, &mut planes);
+    }
+    if mid < end {
+        let short = Edge::of(&middle, &bottom);
+        let (left, right) = if long.lean > short.lean { (long, short) } else { (short, long) };
+        blend_half(&at, &mut colors, left, right, mid..end, wide, rows, &mut planes);
+    }
+}
+
+/// Pre-weighted per-corner colours for small half-space blended triangles.
+struct BlendSmall {
+    dz1: f32,
+    dz2: f32,
+    b: [f32; 3],
+    g: [f32; 3],
+    r: [f32; 3],
+    a: [f32; 3],
+    w: [f32; 3],
+    solid: bool,
+}
+
+impl BlendSmall {
+    fn from_raw(v: &[Corner; 3], mut colors: [u32; 3], swapped: bool, turn: f32) -> Self {
+        if swapped {
+            colors.swap(1, 2);
+        }
+        Self::of(v, colors, turn)
+    }
+
+    fn of(v: &[Corner; 3], colors: [u32; 3], turn: f32) -> Self {
+        let inv = 1.0 / turn;
+        let w = [v[0][3], v[1][3], v[2][3]];
+        let chan = |shift: u32| [0, 1, 2].map(|i| (colors[i] >> shift & 255) as f32 * w[i]);
+        let solid = colors[0] >> 24 == 255 && colors[1] >> 24 == 255 && colors[2] >> 24 == 255;
+        BlendSmall { dz1: (v[1][2] - v[0][2]) * inv, dz2: (v[2][2] - v[0][2]) * inv, b: chan(0), g: chan(8), r: chan(16), a: if solid { [0.0; 3] } else { chan(24) }, w, solid }
+    }
+
+    #[inline(always)]
+    fn shade(&self, f0: f32, f1: f32, f2: f32, deep: f32, pixel: &mut u32, kept: &mut f32) {
+        let far = 1.0 / (f0 * self.w[0] + f1 * self.w[1] + f2 * self.w[2]);
+        let b = ((f0 * self.b[0] + f1 * self.b[1] + f2 * self.b[2]) * far).clamp(0.0, 255.0) as u32;
+        let g = ((f0 * self.g[0] + f1 * self.g[1] + f2 * self.g[2]) * far).clamp(0.0, 255.0) as u32;
+        let r = ((f0 * self.r[0] + f1 * self.r[1] + f2 * self.r[2]) * far).clamp(0.0, 255.0) as u32;
+        if self.solid {
+            (*pixel, *kept) = (0xff00_0000 | r << 16 | g << 8 | b, deep);
+        } else {
+            let a = ((f0 * self.a[0] + f1 * self.a[1] + f2 * self.a[2]) * far).clamp(0.0, 255.0) as u32;
+            *pixel = Color(a << 24 | r << 16 | g << 8 | b).over(*pixel, 255);
         }
     }
 }
 
-/// A triangle's depth plane, and for a per-corner coloured one, its colour planes. `turn` is
-/// twice its area.
-fn planes_of(at: &[Corner; 3], turn: f32, paint: Paint) -> (Even, Option<Blend>) {
-    let per = 1.0 / turn;
-    let blend = if let Paint::Blend(colors) = paint { Some(Blend::of(at, colors, per)) } else { None };
-    (Even::of(at, [at[0][2], at[1][2], at[2][2]], per), blend)
+fn blend_small(at: [Corner; 3], colors: impl FnOnce() -> [u32; 3], [left, right, first, end]: [i32; 4], wide: usize, rows: &mut Band) {
+    let raw_turn = (at[1][0] - at[0][0]) * (at[2][1] - at[0][1]) - (at[2][0] - at[0][0]) * (at[1][1] - at[0][1]);
+    let swapped = raw_turn < 0.0;
+    let (v, turn) = if swapped { ([at[0], at[2], at[1]], -raw_turn) } else { (at, raw_turn) };
+    let (e0, e1, e2) = (HalfEdge::of(v[1], v[2]), HalfEdge::of(v[2], v[0]), HalfEdge::of(v[0], v[1]));
+    let mut setup: Option<BlendSmall> = None;
+    let mut colors = Some(colors);
+    let mut line = (first as usize - rows.top) * wide;
+    for row in first..end {
+        let y = row as f32 + 0.5;
+        let (ry0, ry1, ry2) = (e0.row_y(y), e1.row_y(y), e2.row_y(y));
+        for col in left..right {
+            let x = col as f32 + 0.5;
+            let (f0, f1, f2) = (e0.eval(x, ry0), e1.eval(x, ry1), e2.eval(x, ry2));
+            if f0 < e0.lim || f1 < e1.lim || f2 < e2.lim {
+                continue;
+            }
+            let b = setup.get_or_insert_with(|| BlendSmall::from_raw(&v, colors.take().expect("once")(), swapped, turn));
+            let idx = line + col as usize;
+            let deep = v[0][2] + f1 * b.dz1 + f2 * b.dz2;
+            let kept = unsafe { rows.depth.get_unchecked_mut(idx) };
+            if deep < *kept {
+                b.shade(f0, f1, f2, deep, unsafe { rows.pixels.get_unchecked_mut(idx) }, kept);
+            }
+        }
+        line += wide;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn blend_half<F: FnOnce() -> [u32; 3]>(
+    at: &[Corner; 3],
+    colors: &mut Option<F>,
+    left: Edge,
+    right: Edge,
+    span: std::ops::Range<i32>,
+    wide: usize,
+    rows: &mut Band,
+    planes: &mut Option<(Even, Blend)>,
+) {
+    let mut line = (span.start as usize - rows.top) * wide;
+    for row in span {
+        let (from, to) = snap_span(&left, &right, row as f32 + 0.5, wide as i32);
+        if from < to {
+            let (deep, blend) = planes.get_or_insert_with(|| blend_planes(at, colors.take().expect("once")()));
+            let (from_u, to_u) = (from as usize, to as usize);
+            let start = deep.in_pixel(from as f32, row as f32);
+            let pixels = unsafe { rows.pixels.get_unchecked_mut(line + from_u..line + to_u) };
+            let depth = unsafe { rows.depth.get_unchecked_mut(line + from_u..line + to_u) };
+            blend.row(pixels, depth, [start, deep.across], [from as f32, row as f32]);
+        }
+        line += wide;
+    }
+}
+
+/// Depth and colour planes of a per-corner coloured triangle, sharing its edge basis.
+fn blend_planes(at: &[Corner; 3], colors: [u32; 3]) -> (Even, Blend) {
+    let (dx1, dy1) = (at[1][0] - at[0][0], at[1][1] - at[0][1]);
+    let (dx2, dy2) = (at[2][0] - at[0][0], at[2][1] - at[0][1]);
+    let per = 1.0 / (dx1 * dy2 - dx2 * dy1);
+    let basis = [dy2 * per, -dy1 * per, -dx2 * per, dx1 * per];
+    let (x0, y0) = (at[0][0], at[0][1]);
+    let deep = Even::from_basis(x0, y0, basis, [at[0][2], at[1][2], at[2][2]]);
+    let part = |shift: u32| Even::from_basis(x0, y0, basis, [0, 1, 2].map(|corner| (colors[corner] >> shift & 255) as f32 * at[corner][3]));
+    let near = Even::from_basis(x0, y0, basis, [at[0][3], at[1][3], at[2][3]]);
+    let solid = colors[0] >> 24 == 255 && colors[1] >> 24 == 255 && colors[2] >> 24 == 255;
+    let alpha = if solid { Even { at: 0.0, across: 0.0, down: 0.0 } } else { part(24) };
+    (deep, Blend { parts: [part(0), part(8), part(16), alpha, near], solid })
 }
 
 /// A row span in one opaque colour: written where nothing nearer is, updating depth.
-#[inline]
+#[inline(always)]
 fn solid(pixels: &mut [u32], depth: &mut [f32], mut deep: f32, step: f32, ink: u32) {
     for (pixel, kept) in pixels.iter_mut().zip(depth) {
         if deep < *kept {
@@ -513,15 +1247,48 @@ fn solid(pixels: &mut [u32], depth: &mut [f32], mut deep: f32, step: f32, ink: u
     }
 }
 
+/// Premultiplied `ink` over destination `d` with pre-scaled alpha `a` (0..=254, branchless).
+#[inline(always)]
+fn mix_alpha(ink: LineInk, d: u32, a: u32) -> u32 {
+    let rb = (d & 0x00ff_00ff).wrapping_add(ink.rb.wrapping_sub(d & 0x00ff_00ff).wrapping_mul(a) >> 8) & 0x00ff_00ff;
+    let ag = ((d >> 8) & 0x00ff_00ff).wrapping_add(ink.ag.wrapping_sub((d >> 8) & 0x00ff_00ff).wrapping_mul(a) >> 8) & 0x00ff_00ff;
+    rb | (ag << 8)
+}
+
+/// Premultiplied `ink` over destination `d` with pre-scaled alpha `a` (0..=255).
+#[inline(always)]
+fn mix_over(ink: LineInk, d: u32, a: u32) -> u32 {
+    if a == 255 {
+        return ink.solid;
+    }
+    mix_alpha(ink, d, a)
+}
+
+/// Premultiplied `ink` over `d`, specialized on whether `ink` is opaque (so `a == 255` is possible).
+#[inline(always)]
+fn mix_line<const OPAQUE: bool>(ink: LineInk, d: u32, cover: u32) -> u32 {
+    if OPAQUE { if cover == 255 { ink.solid } else { mix_alpha(ink, d, cover) } } else { mix_alpha(ink, d, ink.alpha * cover / 255) }
+}
+
 /// A row span in a translucent colour: blended over what is there, where nothing nearer is. (It
 /// does not write depth.)
 #[inline]
-fn sheer(pixels: &mut [u32], depth: &mut [f32], mut deep: f32, step: f32, ink: u32) {
-    for (pixel, kept) in pixels.iter_mut().zip(depth) {
-        if deep < *kept {
-            *pixel = Color(ink).over(*pixel, 255);
+fn sheer(pixels: &mut [u32], depth: &[f32], mut deep: f32, step: f32, ink: LineInk) {
+    let a = ink.alpha;
+    for (pixel, &kept) in pixels.iter_mut().zip(depth) {
+        if deep < kept {
+            *pixel = mix_over(ink, *pixel, a);
         }
         deep += step;
+    }
+}
+
+/// A row span in a translucent colour when no depth has been written in the frame.
+#[inline]
+fn sheer_plain(pixels: &mut [u32], ink: LineInk) {
+    let a = ink.alpha;
+    for pixel in pixels {
+        *pixel = mix_over(ink, *pixel, a);
     }
 }
 
@@ -536,75 +1303,202 @@ struct Blend {
 }
 
 impl Blend {
-    fn of(at: &[Corner; 3], colors: [u32; 3], per: f32) -> Blend {
-        let part = |shift: u32| Even::of(at, [0, 1, 2].map(|corner| (colors[corner] >> shift & 255) as f32 * at[corner][3]), per);
-        let near = Even::of(at, [at[0][3], at[1][3], at[2][3]], per);
-        Blend { parts: [part(0), part(8), part(16), part(24), near], solid: colors.iter().all(|color| color >> 24 == 255) }
+    /// A row span, from the pixel at column and row `first`.
+    fn row(&self, pixels: &mut [u32], depth: &mut [f32], deep: [f32; 2], first: [f32; 2]) {
+        if self.solid {
+            self.row_solid(pixels, depth, deep, first);
+        } else {
+            self.row_sheer(pixels, depth, deep, first);
+        }
     }
 
-    /// A row span, from the pixel at column and row `first`.
-    fn row(&self, pixels: &mut [u32], depth: &mut [f32], [mut deep, step]: [f32; 2], first: [f32; 2]) {
-        let mut now = self.parts.map(|part| part.in_pixel(first[0], first[1]));
+    fn row_solid(&self, pixels: &mut [u32], depth: &mut [f32], [mut deep, step]: [f32; 2], first: [f32; 2]) {
+        let [blue, green, red, _, near] = &self.parts;
+        let (mut b, mut g, mut r, mut w) = (blue.in_pixel(first[0], first[1]), green.in_pixel(first[0], first[1]), red.in_pixel(first[0], first[1]), near.in_pixel(first[0], first[1]));
         for (pixel, kept) in pixels.iter_mut().zip(depth) {
             if deep < *kept {
-                let far = 1.0 / now[4];
-                let [blue, green, red, solid] = [now[0], now[1], now[2], now[3]].map(|part| (part * far).clamp(0.0, 255.0) as u32);
-                let ink = solid << 24 | red << 16 | green << 8 | blue;
-                (*pixel, *kept) = if self.solid { (ink, deep) } else { (Color(ink).over(*pixel, 255), *kept) };
+                let far = 1.0 / w;
+                let ink = 0xff00_0000 | ((r * far).clamp(0.0, 255.0) as u32) << 16 | ((g * far).clamp(0.0, 255.0) as u32) << 8 | (b * far).clamp(0.0, 255.0) as u32;
+                (*pixel, *kept) = (ink, deep);
             }
             deep += step;
-            let [blue, green, red, solid, near] = &self.parts;
-            now = [now[0] + blue.across, now[1] + green.across, now[2] + red.across, now[3] + solid.across, now[4] + near.across];
+            (b, g, r, w) = (b + blue.across, g + green.across, r + red.across, w + near.across);
+        }
+    }
+
+    fn row_sheer(&self, pixels: &mut [u32], depth: &mut [f32], [mut deep, step]: [f32; 2], first: [f32; 2]) {
+        let [blue, green, red, solid, near] = &self.parts;
+        let (mut b, mut g, mut r, mut a, mut w) =
+            (blue.in_pixel(first[0], first[1]), green.in_pixel(first[0], first[1]), red.in_pixel(first[0], first[1]), solid.in_pixel(first[0], first[1]), near.in_pixel(first[0], first[1]));
+        for (pixel, kept) in pixels.iter_mut().zip(depth) {
+            if deep < *kept {
+                let far = 1.0 / w;
+                let ink = ((a * far).clamp(0.0, 255.0) as u32) << 24 | ((r * far).clamp(0.0, 255.0) as u32) << 16 | ((g * far).clamp(0.0, 255.0) as u32) << 8 | (b * far).clamp(0.0, 255.0) as u32;
+                *pixel = Color(ink).over(*pixel, 255);
+            }
+            deep += step;
+            (b, g, r, a, w) = (b + blue.across, g + green.across, r + red.across, a + solid.across, w + near.across);
         }
     }
 }
 
 /// An antialiased one-pixel line between two points, a little nearer than its ends: it shows on
-/// the triangles it borders. It steps along its major axis a pixel at a time, splitting each
-/// step's coverage between the two pixels it passes between.
-fn line(from: Corner, to: Corner, ink: u32, wide: usize, rows: &mut Band) {
-    let steep = (to[1] - from[1]).abs() > (to[0] - from[0]).abs();
-    // (Along and beside: x and y for a shallow line, y and x for a steep one.)
-    let (along, beside) = if steep { (1, 0) } else { (0, 1) };
-    let (from, to) = if from[along] <= to[along] { (from, to) } else { (to, from) };
-    let long = to[along] - from[along];
-    if long <= 0.0 {
-        return;
-    }
-    let (top, bottom) = (rows.top as i32, rows.bottom(wide) as i32);
-    // The steps in this band (or, for a shallow line, in the image): every one whose centre the
-    // line reaches.
-    let (least, most) = if steep { (top, bottom) } else { (0, wide as i32) };
-    let (mut first, mut end) = (first_from(from[along]).max(least), first_from(to[along]).min(most));
-    let (slope, deeper) = ((to[beside] - from[beside]) / long, (to[2] - from[2]) / long);
-    // (A rising shallow line lies in this band for only part of its length.)
-    if !steep && slope != 0.0 {
-        let (enters, leaves) = (from[0] + (top as f32 - 1.0 - from[1]) / slope, from[0] + (bottom as f32 + 1.0 - from[1]) / slope);
-        (first, end) = (first.max(enters.min(leaves) as i32 - 1), end.min(enters.max(leaves) as i32 + 2));
-    }
-    for step in first..end {
-        let gone = step as f32 + 0.5 - from[along];
-        let (middle, deep) = (from[beside] + gone * slope - 0.5, from[2] + gone * deeper);
-        let (low, deep) = (whole_below(middle), deep - (1.0 - deep) * LIFT - 1e-6);
-        let cover = ((middle - low as f32) * 255.0) as u32;
-        match steep {
-            true => (dot(rows, wide, [low, step], deep, ink, 255 - cover), dot(rows, wide, [low + 1, step], deep, ink, cover)),
-            false => (dot(rows, wide, [step, low], deep, ink, 255 - cover), dot(rows, wide, [step, low + 1], deep, ink, cover)),
-        };
+/// the triangles it borders.
+#[inline]
+fn line<const DEPTH: bool, const OPAQUE: bool>(from: Corner, to: Corner, ink: LineInk, wide: usize, rows: &mut Band) {
+    if (to[1] - from[1]).abs() > (to[0] - from[0]).abs() {
+        let (from, to) = if from[1] <= to[1] { (from, to) } else { (to, from) };
+        line_steep::<DEPTH, OPAQUE>(from, to, ink, wide, rows);
+    } else {
+        let (from, to) = if from[0] <= to[0] { (from, to) } else { (to, from) };
+        line_shallow::<DEPTH, OPAQUE>(from, to, ink, wide, rows);
     }
 }
 
-/// One line pixel with `cover` coverage (255 full): blended over what is there, if in the band
-/// and nothing nearer is.
+/// Converts a float coordinate to 24-bit fixed point (floor), once per line.
+#[inline(always)]
+fn to_fp24(v: f32) -> i64 {
+    ((v * 16_777_216.0) as i64) - (v < 0.0) as i64
+}
+
+/// Blends an interior pixel pair using fixed-point fractional coverage (`frac` in `0..2^24`).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn put_pair_fp<const DEPTH: bool, const OPAQUE: bool>(pixels: &mut [u32], depth: &[f32], at0: usize, at1: usize, frac: u64, deep: f32, ink: LineInk) {
+    let (a0, a1) = pair_alphas::<OPAQUE>(frac, ink.alpha);
+    if !DEPTH || deep < unsafe { *depth.get_unchecked(at0) } {
+        let p = unsafe { pixels.get_unchecked_mut(at0) };
+        *p = if OPAQUE && a0 == 255 { ink.solid } else { mix_alpha(ink, *p, a0) };
+    }
+    if !DEPTH || deep < unsafe { *depth.get_unchecked(at1) } {
+        let p = unsafe { pixels.get_unchecked_mut(at1) };
+        *p = mix_alpha(ink, *p, a1);
+    }
+}
+
+#[inline(always)]
+fn pair_alphas<const OPAQUE: bool>(frac: u64, alpha: u32) -> (u32, u32) {
+    if OPAQUE {
+        let c = ((frac * 255) >> 24) as u32;
+        (255 - c, c)
+    } else {
+        ((((0x100_0000 - frac) * alpha as u64) >> 24) as u32, ((frac * alpha as u64) >> 24) as u32)
+    }
+}
+
 #[inline]
-fn dot(rows: &mut Band, wide: usize, [column, row]: [i32; 2], deep: f32, ink: u32, cover: u32) {
-    let down = row.wrapping_sub(rows.top as i32) as usize;
-    if column as usize >= wide || down >= rows.pixels.len() / wide {
+fn line_steep<const DEPTH: bool, const OPAQUE: bool>(from: Corner, to: Corner, ink: LineInk, wide: usize, rows: &mut Band) {
+    let long = to[1] - from[1];
+    if long <= 0.0 {
         return;
     }
-    let at = down * wide + column as usize;
-    if deep < rows.depth[at] {
-        rows.pixels[at] = Color(ink).over(rows.pixels[at], cover);
+    let (first, end) = (first_from(from[1]).max(rows.top as i32), first_from(to[1]).min(rows.bottom() as i32));
+    if first >= end {
+        return;
+    }
+    let inv = 1.0 / long;
+    let slope = (to[0] - from[0]) * inv;
+    let gone0 = first as f32 + 0.5 - from[1];
+    let mut fp = to_fp24(from[0] + gone0 * slope - 0.5);
+    let fp_step = (slope * 16_777_216.0) as i64;
+    let (mut deep, dstep) = if DEPTH {
+        let dstep = (to[2] - from[2]) * inv * (1.0 + LIFT);
+        (from[2] * (1.0 + LIFT) - (LIFT + 1e-6) + gone0 * dstep, dstep)
+    } else {
+        (0.0, 0.0)
+    };
+    let wide_m1 = wide - 1;
+    let mut row_off = (first as usize - rows.top) * wide;
+    for _ in first..end {
+        let (low, frac) = ((fp >> 24) as i32, fp as u64 & 0xff_ffff);
+        if (low as usize) < wide_m1 {
+            let at = row_off + low as usize;
+            put_pair_fp::<DEPTH, OPAQUE>(rows.pixels, rows.depth, at, at + 1, frac, deep, ink);
+        } else {
+            let cover = ((frac * 255) >> 24) as u32;
+            put_one::<DEPTH, OPAQUE>(rows.pixels, rows.depth, row_off, wide, low, deep, ink, 255 - cover);
+            put_one::<DEPTH, OPAQUE>(rows.pixels, rows.depth, row_off, wide, low + 1, deep, ink, cover);
+        }
+        fp += fp_step;
+        if DEPTH {
+            deep += dstep;
+        }
+        row_off += wide;
+    }
+}
+
+#[inline]
+fn line_shallow<const DEPTH: bool, const OPAQUE: bool>(from: Corner, to: Corner, ink: LineInk, wide: usize, rows: &mut Band) {
+    let long = to[0] - from[0];
+    if long <= 0.0 {
+        return;
+    }
+    let (mut first, mut end) = (first_from(from[0]).max(0), first_from(to[0]).min(wide as i32));
+    if first >= end {
+        return;
+    }
+    let inv = 1.0 / long;
+    let slope = (to[1] - from[1]) * inv;
+    let (top, bottom) = (rows.top as i32, rows.bottom() as i32);
+    if end - first > 4 && slope != 0.0 && (from[1].min(to[1]) < top as f32 || from[1].max(to[1]) > bottom as f32) {
+        let inv_slope = 1.0 / slope;
+        let (enters, leaves) = (from[0] + (top as f32 - 1.0 - from[1]) * inv_slope, from[0] + (bottom as f32 + 1.0 - from[1]) * inv_slope);
+        (first, end) = (first.max(enters.min(leaves) as i32 - 1), end.min(enters.max(leaves) as i32 + 2));
+        if first >= end {
+            return;
+        }
+    }
+    let gone0 = first as f32 + 0.5 - from[0];
+    let mut fp = to_fp24(from[1] + gone0 * slope - 0.5);
+    let fp_step = (slope * 16_777_216.0) as i64;
+    let (mut deep, dstep) = if DEPTH {
+        let dstep = (to[2] - from[2]) * inv * (1.0 + LIFT);
+        (from[2] * (1.0 + LIFT) - (LIFT + 1e-6) + gone0 * dstep, dstep)
+    } else {
+        (0.0, 0.0)
+    };
+    let (high, high_m1) = (rows.high, rows.high - 1);
+    for step in first..end {
+        let (low, frac) = ((fp >> 24) as i32, fp as u64 & 0xff_ffff);
+        let down = low.wrapping_sub(top) as usize;
+        if down < high_m1 {
+            let at = down * wide + step as usize;
+            put_pair_fp::<DEPTH, OPAQUE>(rows.pixels, rows.depth, at, at + wide, frac, deep, ink);
+        } else {
+            let cover = ((frac * 255) >> 24) as u32;
+            put_row::<DEPTH, OPAQUE>(rows.pixels, rows.depth, wide, high, down, step as usize, deep, ink, 255 - cover);
+            put_row::<DEPTH, OPAQUE>(rows.pixels, rows.depth, wide, high, down.wrapping_add(1), step as usize, deep, ink, cover);
+        }
+        fp += fp_step;
+        if DEPTH {
+            deep += dstep;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn put_one<const DEPTH: bool, const OPAQUE: bool>(pixels: &mut [u32], depth: &[f32], row_off: usize, wide: usize, col: i32, deep: f32, ink: LineInk, cover: u32) {
+    if cover == 0 || col as usize >= wide {
+        return;
+    }
+    let at = row_off + col as usize;
+    if !DEPTH || deep < unsafe { *depth.get_unchecked(at) } {
+        let p = unsafe { pixels.get_unchecked_mut(at) };
+        *p = mix_line::<OPAQUE>(ink, *p, cover);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn put_row<const DEPTH: bool, const OPAQUE: bool>(pixels: &mut [u32], depth: &[f32], wide: usize, high: usize, down: usize, col: usize, deep: f32, ink: LineInk, cover: u32) {
+    if cover == 0 || down >= high {
+        return;
+    }
+    let at = down * wide + col;
+    if !DEPTH || deep < unsafe { *depth.get_unchecked(at) } {
+        let p = unsafe { pixels.get_unchecked_mut(at) };
+        *p = mix_line::<OPAQUE>(ink, *p, cover);
     }
 }
 
@@ -625,7 +1519,7 @@ fn inside(side: &[f32; 4], at: &[f32]) -> f32 {
 /// A triangle with a vertex behind the eye or far outside the image: what remains in front of
 /// the eye and within the guard band is filled, as the triangles it becomes. (Each plane can
 /// add a corner: five planes, so eight at most.)
-fn cut_to_fit(piece: &Piece, number: u32, [wide, high]: [usize; 2], rows: &mut Band) {
+fn cut_to_fit(piece: &Piece, number: u32, [wide, high]: [usize; 2], rows: &mut Band, needs_depth: bool) {
     let (corners, size) = (piece.triangles[number as usize], [wide as f32, high as f32]);
     let shade = piece.shades.get(number as usize).map_or(256, |shade| *shade as u32 + 1);
     let colour = |point: u32| dimmed(piece.colors.get(point as usize).copied().unwrap_or(piece.ink), shade);
@@ -647,9 +1541,16 @@ fn cut_to_fit(piece: &Piece, number: u32, [wide, high]: [usize; 2], rows: &mut B
     for next in 2..count {
         let three = [&kept[0], &kept[next - 1], &kept[next]];
         let (at, colours) = (three.map(shown), three.map(coloured));
-        let Some(turn) = facing(&at, piece.one_sided) else { continue };
-        let paint = if piece.colors.is_empty() { one_colour(colours[0]) } else { Paint::Blend(colours) };
-        fill(at, turn, paint, wide, rows);
+        if facing(&at, piece.one_sided).is_none() {
+            continue;
+        }
+        if !piece.colors.is_empty() {
+            fill_blend(at, || colours, wide, rows);
+        } else if colours[0] >> 24 == 255 {
+            fill_solid(at, || colours[0], wide, rows);
+        } else {
+            fill_sheer(at, || colours[0], wide, rows, needs_depth);
+        }
     }
 }
 
@@ -673,7 +1574,7 @@ fn cut_by(corners: &[Loose], side: [f32; 4]) -> ([Loose; 8], usize) {
 
 /// An edge with an end behind the eye or far outside the image: what remains in front of the
 /// eye and within the guard band is drawn.
-fn cut_outline(piece: &Piece, number: u32, [wide, high]: [usize; 2], rows: &mut Band) {
+fn cut_outline<const DEPTH: bool, const OPAQUE: bool>(piece: &Piece, number: u32, [wide, high]: [usize; 2], ink: LineInk, rows: &mut Band) {
     let ([from, to], size) = (piece.lines[number as usize].map(|point| loose(piece, point)), [wide as f32, high as f32]);
     // The parameters where the remaining part starts and ends along the edge.
     let (mut start, mut end) = (0.0f32, 1.0f32);
@@ -687,7 +1588,7 @@ fn cut_outline(piece: &Piece, number: u32, [wide, high]: [usize; 2], rows: &mut 
     let at = |gone: f32| [0, 1, 2, 3].map(|part| from[part] + (to[part] - from[part]) * gone);
     let ends = [at(start), at(end)];
     if start < end && ends.iter().all(|end| end[3] > 0.0) {
-        line(on_screen(ends[0], size), on_screen(ends[1], size), piece.edges, wide, rows);
+        line::<DEPTH, OPAQUE>(on_screen(ends[0], size), on_screen(ends[1], size), ink, wide, rows);
     }
 }
 

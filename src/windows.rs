@@ -493,7 +493,10 @@ const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const WS_PLAIN: u32 = 0x800A_0000;
 
 pub(crate) fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
+    let mut units = Vec::with_capacity(text.len() + 1);
+    units.extend(text.encode_utf16());
+    units.push(0);
+    units
 }
 
 /// A DLL of the system folder, loaded for good: its handle, 0 if missing.
@@ -563,6 +566,7 @@ impl Drop for Strip {
 
 /// A font of this name `px` pixels high, if Windows has it (for a missing face it silently
 /// substitutes another). Left selected in `dc`.
+#[cold]
 fn font_named(dc: HANDLE, name: &str, px: i32, weight: i32, italic: bool) -> Option<HANDLE> {
     let mut got = [0u16; 32];
     // SAFETY: plain calls; the name ends in a zero, and Windows writes the chosen face name
@@ -572,8 +576,9 @@ fn font_named(dc: HANDLE, name: &str, px: i32, weight: i32, italic: bool) -> Opt
         let handle = CreateFontW(-px, 0, 0, 0, weight, italic as u32, 0, 0, 1, 0, 0, 5, 0, wide(name).as_ptr());
         SelectObject(dc, handle);
         GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr());
-        let chosen = String::from_utf16_lossy(got.split(|unit| *unit == 0).next().unwrap_or_default());
-        if chosen.eq_ignore_ascii_case(name) {
+        let end = got.iter().position(|unit| *unit == 0).unwrap_or(got.len());
+        let fold = |u: u16| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u };
+        if got[..end].iter().copied().map(fold).eq(name.encode_utf16().map(fold)) {
             return Some(handle);
         }
         SelectObject(dc, GetStockObject(13));
@@ -588,7 +593,7 @@ const MADE: usize = 256;
 /// GDI fonts by face and pixel size, and text widths in them.
 struct Fonts {
     dc: HANDLE,
-    made: HashMap<(Face, i32), (HANDLE, Metrics)>,
+    made: Vec<((Face, i32), (HANDLE, Metrics))>,
     utf16: Vec<u16>,
     each: Vec<i32>,
     /// A line's pieces by the font each uses (see `system_fonts::pieces`).
@@ -604,7 +609,7 @@ impl Fonts {
         let forms = crate::system_forms::Forms::new();
         Fonts {
             dc,
-            made: HashMap::new(),
+            made: Vec::new(),
             utf16: Vec::new(),
             each: Vec::new(),
             pieces: Vec::new(),
@@ -654,28 +659,37 @@ impl Fonts {
     /// Windows allows some ten thousand GDI objects per process, and a pan-and-zoom view zoomed
     /// through every size would else keep one per size.)
     fn font(&mut self, font: Font, scale: f32) -> (HANDLE, Metrics) {
-        let (px, dc) = ((font.size * scale).round() as i32, self.dc);
-        if self.made.len() >= MADE && !self.made.contains_key(&(font.face, px)) {
+        let key = (font.face, (font.size * scale).round() as i32);
+        if let Some(&(_, value)) = self.made.iter().rev().find(|(k, _)| *k == key) {
+            return value;
+        }
+        self.make_font(font, key.1, scale)
+    }
+
+    #[cold]
+    fn make_font(&mut self, font: Font, px: i32, scale: f32) -> (HANDLE, Metrics) {
+        if self.made.len() >= MADE {
             self.free();
         }
-        *self.made.entry((font.face, px)).or_insert_with(|| {
-            // The first of the face's names installed (see `system_fonts`).
-            let asked = crate::system_fonts::asked(font.face);
-            let px = ((px as f32 * asked.scale).round() as i32).max(1);
-            // SAFETY: plain calls. With none of the names installed, the font is
-            // `DEFAULT_GUI_FONT` (17), always there.
-            unsafe {
-                let handle = asked.names.iter().find_map(|name| font_named(dc, name, px, asked.weight, asked.italic)).unwrap_or_else(|| GetStockObject(17));
-                // Cap height and x-height: how far "H" and "x" reach above the baseline, from
-                // `GetGlyphOutlineW` with format 0 (metrics only), identity matrix. Nothing
-                // where the font lacks the letter.
-                let (mut m, mut letter, upright) = (TEXTMETRICW::default(), GLYPHMETRICS::default(), [0, 1, 0, 0, 0, 0, 0, 1]);
-                SelectObject(dc, handle);
-                GetTextMetricsW(dc, &mut m);
-                let mut reach = |of: char| if GetGlyphOutlineW(dc, of as u32, 0, &mut letter, 0, std::ptr::null_mut(), &upright) == u32::MAX { 0.0 } else { letter.origin.y as f32 / scale };
-                (handle, Metrics { ascent: m.ascent as f32 / scale, descent: m.descent as f32 / scale, cap_height: reach('H'), x_height: reach('x') })
-            }
-        })
+        let dc = self.dc;
+        // The first of the face's names installed (see `system_fonts`).
+        let asked = crate::system_fonts::asked(font.face);
+        let px_scaled = ((px as f32 * asked.scale).round() as i32).max(1);
+        // SAFETY: plain calls. With none of the names installed, the font is
+        // `DEFAULT_GUI_FONT` (17), always there.
+        let value = unsafe {
+            let handle = asked.names.iter().find_map(|name| font_named(dc, name, px_scaled, asked.weight, asked.italic)).unwrap_or_else(|| GetStockObject(17));
+            // Cap height and x-height: how far "H" and "x" reach above the baseline, from
+            // `GetGlyphOutlineW` with format 0 (metrics only), identity matrix. Nothing
+            // where the font lacks the letter.
+            let (mut m, mut letter, upright) = (TEXTMETRICW::default(), GLYPHMETRICS::default(), [0, 1, 0, 0, 0, 0, 0, 1]);
+            SelectObject(dc, handle);
+            GetTextMetricsW(dc, &mut m);
+            let mut reach = |of: char| if GetGlyphOutlineW(dc, of as u32, 0, &mut letter, 0, std::ptr::null_mut(), &upright) == u32::MAX { 0.0 } else { letter.origin.y as f32 / scale };
+            (handle, Metrics { ascent: m.ascent as f32 / scale, descent: m.descent as f32 / scale, cap_height: reach('H'), x_height: reach('x') })
+        };
+        self.made.push(((font.face, px), value));
+        value
     }
 
     /// How wide `text` is on one line, and with `stops`, where each character ends: letters the
@@ -728,7 +742,7 @@ impl Fonts {
         // here and nothing else uses them.
         unsafe {
             SelectObject(self.dc, GetStockObject(13));
-            self.made.drain().for_each(|(_, (font, _))| _ = DeleteObject(font));
+            self.made.drain(..).for_each(|(_, (font, _))| _ = DeleteObject(font));
         }
     }
 }
@@ -1197,8 +1211,9 @@ struct Open {
     /// or a title bar. (Only then is the interface asked what is under the pointer for
     /// `WM_NCHITTEST`.)
     asks_hit_test: bool,
-    /// The picture Windows shows it from, if see-through.
-    transparent: Option<SeeThrough>,
+    /// The picture Windows shows it from, if see-through (type-erased so a program with none
+    /// carries no layered-window code).
+    transparent: Option<Box<dyn Transparent>>,
     /// What it restores to from fullscreen: the style bits removed for it, and its
     /// `WINDOWPLACEMENT` as Windows keeps it. Nothing while not fullscreen.
     before_fullscreen: Option<(isize, [i32; 11])>,
@@ -1296,11 +1311,40 @@ impl Drop for SeeThrough {
     }
 }
 
+/// What a see-through (layered) window holds behind a trait object so a program without one
+/// links neither `SeeThrough` nor `UpdateLayeredWindowIndirect`.
+trait Transparent {
+    fn changed(&mut self, hwnd: HANDLE, ui: &mut Ui, size: [i32; 2], scale: f32);
+    #[cfg(test)]
+    fn as_see_through(&self) -> &SeeThrough;
+}
+
+impl Transparent for SeeThrough {
+    fn changed(&mut self, hwnd: HANDLE, ui: &mut Ui, size: [i32; 2], scale: f32) {
+        let all = rect(0.0, 0.0, ui.size().w, ui.size().h);
+        let afresh = self.fit(size);
+        let (around, places) = if afresh { (all, 1) } else { (ui.around, ui.places.len()) };
+        for place in 0..places {
+            let area = if afresh { all } else { ui.places[place] };
+            self.draw(ui, area, scale);
+        }
+        ui.changes();
+        if !around.is_empty() {
+            self.show(hwnd, pixels_of(around.intersect(all), scale));
+        }
+    }
+    #[cfg(test)]
+    fn as_see_through(&self) -> &SeeThrough {
+        self
+    }
+}
+
 /// Shows a window for the first time minimized, without focus; maximized when restored, if
 /// `filling`.
 ///
 /// # Safety
 /// `hwnd` is a live window.
+#[cold]
 unsafe fn show_minimized(hwnd: HANDLE, filling: bool) {
     // `WINDOWPLACEMENT`: its length, flags (2: `WPF_RESTORETOMAXIMIZED`), show command (7:
     // `SW_SHOWMINNOACTIVE`), and places left as they are.
@@ -1382,6 +1426,7 @@ unsafe extern "system" fn each_screen(screen: HANDLE, _: HANDLE, _: *mut RECT, i
 ///
 /// # Safety
 /// `hwnd` is a live window and `l` what Windows sent with the message.
+#[cold]
 unsafe fn all_inside(hwnd: HANDLE, l: isize) -> isize {
     let (area, mut screen) = (l as *mut RECT, MONITORINFO { size: size_of::<MONITORINFO>() as u32, all: RECT::default(), work: RECT::default(), flags: 0 });
     // SAFETY: as the caller promises: the rectangle is there to read and write.
@@ -1484,7 +1529,6 @@ impl Open {
             SetWindowPos(hwnd, 0, to.x, to.y, wide, high, if place.is_some() || nowhere { 0x0036 } else { 0x0034 });
             let (corner, messages) = (corner_of(hwnd), Messages::of(hwnd));
             let normal = WindowPlacement { position: (corner.x, corner.y), width: size.w, height: size.h, maximized: false };
-            let transparent = transparent.then(SeeThrough::new);
             let mut made = Open {
                 hwnd,
                 id,
@@ -1501,7 +1545,7 @@ impl Open {
                 high: 0,
                 edges,
                 asks_hit_test: false,
-                transparent,
+                transparent: None,
                 before_fullscreen: None,
                 blocked: false,
                 withdrawn: false,
@@ -1520,6 +1564,7 @@ impl Open {
     /// Shows the window again if hidden (5: `SW_SHOW`), restores it if minimized (9:
     /// `SW_RESTORE`), and asks to bring it to the front. (Windows grants that to the foreground
     /// program and to one it allowed.)
+    #[cold]
     fn bring_to_front(&mut self) {
         // SAFETY: the window is alive.
         unsafe {
@@ -1537,6 +1582,7 @@ impl Open {
     /// giving its frame, and its `WINDOWPLACEMENT` (eleven numbers, the first their length). It
     /// is moved, resized and sent `WM_NCCALCSIZE`, nothing else changing, not the z-order
     /// (0x0234).
+    #[cold]
     fn enter_fullscreen(&mut self) {
         let (hwnd, mut place, mut screen) = (self.hwnd, [0i32; 11], MONITORINFO { size: size_of::<MONITORINFO>() as u32, all: RECT::default(), work: RECT::default(), flags: 0 });
         place[0] = 44;
@@ -1559,6 +1605,7 @@ impl Open {
     /// Restores the window from fullscreen: its frame back, where it was, maximized if it was.
     /// One minimized meanwhile stays so, and is all that once restored (2 and 7, as for a
     /// window opening minimized).
+    #[cold]
     fn leave_fullscreen(&mut self) {
         let Some((frame, mut place)) = self.before_fullscreen.take() else { return };
         // SAFETY: plain calls about a live window; the numbers are those Windows filled in. Its
@@ -1601,20 +1648,10 @@ impl Open {
     /// into its picture at once and has Windows show it; a picture remade for a new size gets
     /// the whole window.
     fn changed(&mut self, ui: &mut Ui) {
-        let (all, scale) = (rect(0.0, 0.0, ui.size().w, ui.size().h), self.scale);
         let Some(picture) = &mut self.transparent else {
             return ui.changes().for_each(|place| self.invalidate(place));
         };
-        let afresh = picture.fit([self.wide, self.high]);
-        let (around, places) = if afresh { (all, 1) } else { (ui.around, ui.places.len()) };
-        for place in 0..places {
-            let area = if afresh { all } else { ui.places[place] };
-            picture.draw(ui, area, scale);
-        }
-        ui.changes();
-        if !around.is_empty() {
-            picture.show(self.hwnd, pixels_of(around.intersect(all), scale));
-        }
+        picture.changed(self.hwnd, ui, [self.wide, self.high], self.scale);
     }
 
     /// Gives the window the dark or light title bar (`DWMWA_USE_IMMERSIVE_DARK_MODE`, 20) where
@@ -1632,6 +1669,7 @@ impl Open {
     }
 
     /// Destroys a second window. (Windows destroys the first when the person closes it.)
+    #[cold]
     fn destroy(self) {
         #[cfg(feature = "gpu")]
         drop(self.shown);
@@ -1641,8 +1679,10 @@ impl Open {
         // no longer finds the state and is destroyed: Windows sends it messages during that
         // call, while nothing listens, and everything to do about it is done here.
         unsafe {
-            if self.files {
-                RevokeDragDrop(self.hwnd);
+            if self.files
+                && let Some(drops) = DROPS.get()
+            {
+                (drops.revoke)(self.hwnd);
             }
             SetWindowLongPtrW(self.hwnd, -21, 0);
             DestroyWindow(self.hwnd);
@@ -1718,6 +1758,7 @@ impl Open {
     /// of the cursor's line, instead of both sitting in the window's corner. (Telling costs
     /// more than typing a letter, so it is done when composing starts or continues, not on
     /// every cursor move.)
+    #[cold]
     fn follow_cursor(&mut self, cursor: Option<Rect>) {
         let Some(cursor) = cursor else { return };
         let spot = cursor_pixels(cursor, self.scale);
@@ -1804,12 +1845,16 @@ impl State {
     /// something happened in), and handles what follows for each.
     fn run(&mut self) {
         self.ui.run(&mut self.app);
-        self.sync_windows();
+        if self.windows.len() > 1 || !self.ui.seconds.is_empty() {
+            self.sync_windows();
+        }
         let mut came = false;
         for at in 0..self.windows.len() {
             came |= self.apply_run(at);
         }
-        came |= self.apply_desktop_requests();
+        if DESKTOP.get().is_some() {
+            came |= self.apply_desktop_requests();
+        }
         // A window that came forward is no longer minimized, has a size again, and has focus;
         // one minimized, maximized or made fullscreen has another size, or none: Windows said
         // so while this was busy and was not heard. So it is asked now, and what is news is run
@@ -1863,11 +1908,15 @@ impl State {
             window.asks_hit_test = window.edges || ui.window_state.title_bar != 0;
             window.keep_ime_off(ui.password_focused());
             // The system file dialog, if the app just asked for it, is shown once this message
-            // is handled.
-            ui.take_file_dialog_request().into_iter().for_each(|ask| ASKED.with_borrow_mut(|asked| asked.push((window.hwnd, ask))));
+            // is handled (reached only through `DIALOG`, so programs that never ask link none).
+            if let Some(dialog) = DIALOG.get()
+                && let Some(ask) = ui.take_file_dialog_request()
+            {
+                (dialog.ask)(window.hwnd, ask);
+            }
             let stood = window.apply_state(ui.take_minimize(), ui.take_maximized(), ui.take_full_screen());
             let takes = ui.takes_files.get() || ui.crossing.takes_text.get();
-            let going = ui.take_drag_out().zip(OUTWARD.get()).map(|(what, outward)| ((outward.made)(what), outward));
+            let going = OUTWARD.get().and_then(|out| ui.take_drag_out().map(|what| ((out.outward.made)(what), out)));
             (ui.take_title(), takes, ui.take_on_top(), ui.take_bring_to_front(), stood, going)
         }) else {
             return false;
@@ -1885,20 +1934,19 @@ impl State {
             // SAFETY: the title ends in a zero.
             unsafe { SetWindowTextW(window.hwnd, wide(&title).as_ptr()) };
         }
-        // SAFETY: OLE (for dragging in and out) is initialized on this thread the first time a
-        // window wants drops or drags something out (unless the program already uses COM in a
-        // way that rules it out). It stays for all windows and is released when the first
-        // window is destroyed: the window that asked may close mid-drop, which is no time to
-        // release OLE.
-        let ole = (takes && !window.files) || going.is_some();
-        let ole = ole && *self.ole.get_or_insert_with(|| unsafe { OleInitialize(std::ptr::null_mut()) } >= 0);
-        if let Some(drops) = DROPS.get().filter(|_| takes && !window.files) {
-            (drops.take)(window, ole);
+        // OLE (for dragging in and out) is initialized on this thread the first time a window
+        // wants drops or drags something out (through `DROPS` / `OUTWARD`, so programs that use
+        // neither link no OLE drag code). It stays for all windows and is released when the first
+        // window is destroyed.
+        if let Some(drops) = DROPS.get().filter(|_| takes && !self.windows[at].files) {
+            let ole = (drops.ole_init)(&mut self.ole);
+            (drops.take)(&mut self.windows[at], ole);
         }
         // A drag out is handed to Windows once this message is handled, which needs OLE:
         // without it nothing goes out.
-        if let Some((data, outward)) = going {
-            self.queue_drag_out(at, data, outward, ole);
+        if let Some((data, out)) = going {
+            let ole = (out.ole_init)(&mut self.ole);
+            (out.queue)(self, at, data, out.outward, ole);
         }
         stood || forward
     }
@@ -1906,6 +1954,7 @@ impl State {
     /// What the app asked of the desktop goes to Windows once an app on this thread asked for
     /// any (see `windows_shell`): the first window is hidden for the tray, or comes forward for
     /// a later start of the program. Says whether either happened.
+    #[cold]
     fn apply_desktop_requests(&mut self) -> bool {
         let Some(desktop) = DESKTOP.get() else { return false };
         let (asked, first) = ((desktop.after)(), &mut self.windows[0]);
@@ -1939,6 +1988,7 @@ impl State {
 
     /// Brings the windows in line with the second windows the interface has after a run: one it
     /// no longer has is destroyed, a new one created.
+    #[cold]
     fn sync_windows(&mut self) {
         let was = self.windows.len();
         self.destroy_gone_windows();
@@ -1974,6 +2024,7 @@ impl State {
     }
 
     /// Destroys each second window the interface no longer has.
+    #[cold]
     fn destroy_gone_windows(&mut self) {
         for at in (1..self.windows.len()).rev() {
             if self.ui.windows().all(|(id, ..)| id != self.windows[at].id) {
@@ -1986,6 +2037,7 @@ impl State {
     }
 
     /// Creates, hidden, each second window the interface has and Windows does not yet.
+    #[cold]
     fn create_new_windows(&mut self) {
         let state = self as *mut State as isize;
         for nth in 0..self.ui.windows().count() {
@@ -2010,6 +2062,7 @@ impl State {
     /// window's corner is there, so every title shows. Then moved back just enough to lie on
     /// that window's screen, at its scale. (Nothing when every window is minimized: then the
     /// system places it.)
+    #[cold]
     fn corner(&self, size: Size, looks: Option<[u32; 2]>) -> Option<(u32, POINT)> {
         let windows = || self.windows.iter().map(|window| window.hwnd);
         // SAFETY: plain queries about live windows and the screen one is on. (Style -16 bit
@@ -2037,6 +2090,7 @@ impl State {
     /// centred on a screen if given; a dialog centred on the first window; any other a step
     /// from the front window (`corner`). A screen DPI and the frame corner there; nothing where
     /// the system places it.
+    #[cold]
     fn place_for(&self, size: Size, opening: WindowOpening) -> Option<(u32, POINT)> {
         let looks = (!opening.frameless).then(|| styles(opening.kind, false, false));
         let asked = match (opening.position, opening.screen, opening.kind) {
@@ -2050,6 +2104,7 @@ impl State {
 
     /// Where window `at` lies on the desktop, frame included; or would lie restored, while
     /// minimized.
+    #[cold]
     fn area_of(&self, at: usize) -> Rect {
         let (window, mut area) = (&self.windows[at], RECT::default());
         // SAFETY: plain queries about a live window.
@@ -2063,6 +2118,7 @@ impl State {
     /// Disables each window while a dialog opened after it is open (Windows withholds keyboard
     /// and pointer from a disabled window), and enables it again once none is. A press on such
     /// a window raises the dialog.
+    #[cold]
     fn keep_blocked(&mut self) {
         for window in &mut self.windows {
             let blocked = self.ui.window_blocked(window.id);
@@ -2075,6 +2131,7 @@ impl State {
 
     /// The person wants the first window closed, or the system is logging off: the app hears it
     /// in a run. Says its answer: nothing against it, or why the window stays open.
+    #[cold]
     fn ask_first(&mut self) -> Result<(), String> {
         self.ui.request_close();
         self.run();
@@ -2083,6 +2140,7 @@ impl State {
 
     /// The screens or a work area changed: the interface is told, and runs if it is news, for
     /// the app to hear.
+    #[cold]
     fn screens_changed(&mut self) {
         #[cfg(feature = "hdr")]
         self.follow_screens();
@@ -2227,6 +2285,7 @@ impl State {
     /// is a resize edge (10 to 17: left, right, top, the top corners, bottom, the bottom
     /// corners), the move strip (2, `HTCAPTION`, with all a caption does), or client (1). A
     /// maximized window has no resize edges.
+    #[cold]
     fn hit_test(&mut self, at: usize, l: isize) -> Option<isize> {
         let (hwnd, scale, edges) = (self.windows[at].hwnd, self.windows[at].scale, self.windows[at].edges);
         // SAFETY: plain queries about a live window; they make Windows send nothing back.
@@ -2255,8 +2314,21 @@ impl State {
         let hidden = unsafe { IsIconic(self.windows[at].hwnd) } != 0 || self.windows[at].withdrawn;
         self.in_window(at, |ui, window| (ui.window_minimized() != hidden && ui.event(Event::Minimized(hidden))) | ui.full_screen_now(window.before_fullscreen.is_some())) == Some(true)
     }
+    /// Whether window `at`'s interface handles Alt menu keys itself.
+    #[cold]
+    fn takes_alt(&mut self, at: usize) -> bool {
+        self.in_window(at, |ui, _| ui.takes_alt()) == Some(true)
+    }
+
+    /// Tells second window `at`'s interface that closing was requested.
+    #[cold]
+    fn request_close(&mut self, at: usize) {
+        self.in_window(at, |ui, _| ui.request_close());
+    }
+
     /// A system setting changed: if it concerns how windows look and move, or a work area
     /// (`what` is `SPI_SETWORKAREA`, 0x2F), the interface is told and runs for the app to hear.
+    #[cold]
     fn settings_changed(&mut self, what: usize) {
         // (A screen's SDR white is among them.)
         #[cfg(feature = "hdr")]
@@ -2813,7 +2885,14 @@ fn drag_out_ended(hwnd: HANDLE, outcome: crate::ole_drag::Outcome) {
 /// Where the app hands something out of a window ([`Ui::drag_out`]): from then on it goes to
 /// Windows through OLE (see `ole_drag::Outward`).
 pub(crate) fn enable_drag_out() {
-    OUTWARD.set(Some(crate::ole_drag::OUTWARD));
+    OUTWARD.set(Some(DragOut {
+        outward: crate::ole_drag::OUTWARD,
+        queue: State::queue_drag_out,
+        run_queued: run_queued_drag_out,
+        dragging: crate::ole_drag::dragging_out,
+        ole_init: init_ole,
+        ole_uninit: uninit_ole,
+    }));
 }
 
 /// Hands Windows what the person just dragged out of a window, if anything: between two
@@ -2891,8 +2970,10 @@ unsafe fn answer(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> Option<isize> {
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED if at == 0 => state.settings_changed(w),
         WM_DISPLAYCHANGE if at == 0 => state.screens_changed(),
         WM_ANSWERED => {
-            state.in_window(at, |ui, _| ui.file_dialog_answered(ANSWER.take()));
-            state.run();
+            if let Some(dialog) = DIALOG.get() {
+                state.in_window(at, |ui, _| (dialog.deliver)(ui));
+                state.run();
+            }
         }
         WM_WAKE | WM_TIMER => state.run(),
         // An accessibility client asks for the window's provider. From now on the interface
@@ -2927,17 +3008,19 @@ unsafe fn answer(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> Option<isize> {
         // While the window has a menu bar, Alt+letter and Alt or F10 alone are its own (they
         // open its menus): the system would beep at the letter or put the keyboard into the
         // window's system menu. (Alt+Space still opens that one.)
-        WM_SYSCHAR if w != ' ' as usize && state.in_window(at, |ui, _| ui.takes_alt()) == Some(true) => return Some(0),
-        WM_SYSCOMMAND if w & 0xFFF0 == SC_KEYMENU && l == 0 && state.in_window(at, |ui, _| ui.takes_alt()) == Some(true) => return Some(0),
+        WM_SYSCHAR if w != ' ' as usize && state.takes_alt(at) => return Some(0),
+        WM_SYSCOMMAND if w & 0xFFF0 == SC_KEYMENU && l == 0 && state.takes_alt(at) => return Some(0),
         WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
             state.in_window(at, |ui, window| window.follow_cursor(ui.ime_area()));
             return None; // Windows shows the composition
         }
         WM_DROPFILES => {
             state.input(at, msg, w, l);
-            // SAFETY: the files were read, and the drop is the window's to end, as Windows says
-            // a drop is ended.
-            unsafe { DragFinish(w as HANDLE) };
+            if let Some(drops) = DROPS.get() {
+                // SAFETY: the files were read, and the drop is the window's to end, as Windows
+                // says a drop is ended.
+                unsafe { (drops.finish)(w as HANDLE) };
+            }
         }
         WM_SETCURSOR if (l & 0xffff) == 1 => {
             let shape = system_cursor(state.in_window(at, |ui, _| ui.cursor()).unwrap_or(Cursor::Arrow));
@@ -2973,7 +3056,7 @@ unsafe fn answer(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> Option<isize> {
         // A second window's close button: the app is told, and closes the window by no longer
         // describing it. (The first window is Windows' to close, which destroys it.)
         WM_CLOSE if at > 0 => {
-            state.in_window(at, |ui, _| ui.request_close());
+            state.request_close(at);
             state.run();
         }
         // The first window's close button (or the task bar's, or Alt+F4): the app is asked, and
@@ -3000,7 +3083,7 @@ unsafe fn answer(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> Option<isize> {
         // A second window destroyed by anything else is closed for the app all the same.
         // (Windows is destroying it already: asking again does nothing.)
         WM_DESTROY if at > 0 => {
-            state.in_window(at, |ui, _| ui.request_close());
+            state.request_close(at);
             state.windows.remove(at).destroy();
             state.run();
         }
@@ -3031,13 +3114,16 @@ fn system_cursor(cursor: Cursor) -> usize {
 ///
 /// # Safety
 /// `state` is the one `open` stored on `hwnd`, and nothing uses it after this.
+#[cold]
 unsafe fn first_destroyed(hwnd: HANDLE, state: &mut State) {
     // The program's icons leave the tray with it.
     if let Some(desktop) = DESKTOP.get() {
         (desktop.ended)();
     }
     // Not while a drag out of the window is in progress: OLE still drives it.
-    let ole = state.ole == Some(true) && !crate::ole_drag::dragging_out();
+    let dragging = OUTWARD.get().is_some_and(|out| (out.dragging)());
+    let ole_uninit = if state.ole == Some(true) && !dragging { DROPS.get().map(|d| d.ole_uninit).or_else(|| OUTWARD.get().map(|o| o.ole_uninit)) } else { None };
+    let revoke = DROPS.get().filter(|_| state.windows[0].files).map(|d| d.revoke);
     state.windows.drain(1..).for_each(Open::destroy);
     uia::gone(hwnd);
     // A `Waker` wakes no window from now on: the handle may soon be another's.
@@ -3047,10 +3133,14 @@ unsafe fn first_destroyed(hwnd: HANDLE, state: &mut State) {
     // `open`; no window finds it any more, and nothing uses it after this, as the caller
     // promises.
     unsafe {
-        RevokeDragDrop(hwnd);
+        if let Some(revoke) = revoke {
+            revoke(hwnd);
+        }
         SetWindowLongPtrW(hwnd, -21, 0);
         drop(Box::from_raw(state as *mut State));
-        ole.then(|| OleUninitialize());
+        if let Some(uninit) = ole_uninit {
+            uninit();
+        }
         PostQuitMessage(0);
     }
 }
@@ -3072,16 +3162,19 @@ pub fn run(window: Window, app: impl FnMut(&mut Ui) + 'static) {
         while hwnd != 0 && GetMessageW(&mut msg, 0, 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if let Some(answer) = DIALOG.get() {
-                answer();
+            if let Some(dialog) = DIALOG.get() {
+                (dialog.answer)();
             }
-            run_queued_drag_out();
+            if let Some(out) = OUTWARD.get() {
+                (out.run_queued)();
+            }
         }
     }
 }
 
 /// A Windows icon from one of the program's icon pictures: the smallest at least `side` pixels
 /// wide, else the widest. (0 where there is none.)
+#[cold]
 fn icon_of(icons: &[(usize, &[u32])], side: i32) -> HANDLE {
     let fits = icons.iter().filter(|(width, _)| *width as i32 >= side).min_by_key(|(width, _)| *width);
     let Some((width, pixels)) = fits.or(icons.iter().max_by_key(|(width, _)| *width)) else { return 0 };
@@ -3090,7 +3183,7 @@ fn icon_of(icons: &[(usize, &[u32])], side: i32) -> HANDLE {
 
 /// A Windows icon from a picture `width` pixels wide (pixels as [`Ui::add_picture`] takes
 /// them). (0 where Windows makes none.)
-#[inline]
+#[cold]
 pub(crate) fn icon_made(width: usize, pixels: &[u32]) -> HANDLE {
     let (wide, high) = (width as i32, (pixels.len() / width.max(1)) as i32);
     // Visibility comes from the alpha channel: the icon's 1-bit mask hides nothing. Its rows
@@ -3136,8 +3229,11 @@ pub(crate) fn open(window: Window, app: Box<dyn FnMut(&mut Ui)>) -> HANDLE {
             WindowOpening { min_size: Size { w: window.min_width, h: window.min_height }, position: window.position, screen: window.screen, kind: WindowKind::Plain, frameless: window.frameless };
         let asked = window.position.map(|(x, y)| OpenAt::At(x, y)).or(window.screen.map(OpenAt::Middle)).unwrap_or_default();
         let looks = (!window.frameless && !window.transparent).then(|| styles(WindowKind::Plain, false, false));
-        let Some(first) = Open::make(window.title, size, opening, window.transparent, place_on(&found, asked, size, looks), 0, 0) else { return 0 };
+        let Some(mut first) = Open::make(window.title, size, opening, window.transparent, place_on(&found, asked, size, looks), 0, 0) else { return 0 };
         let hwnd = first.hwnd;
+        if window.transparent {
+            first.transparent = Some(Box::new(SeeThrough::new()));
+        }
         // The program's icons, if any, are every window's: the one fitting the large size (-14,
         // `GCLP_HICON`: the Alt+Tab list), and the small (-34, `GCLP_HICONSM`: window frame and
         // task bar). `SM_CXICON` (11) and `SM_CXSMICON` (49) give their sizes.
@@ -3231,6 +3327,15 @@ pub(crate) const fn named(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u32; 4] {
     [a, b as u32 | (c as u32) << 16, u32::from_le_bytes([d[0], d[1], d[2], d[3]]), u32::from_le_bytes([d[4], d[5], d[6], d[7]])]
 }
 
+/// How the system file dialog is queued, shown, and delivered: set once an app first asks
+/// (`hand_file_dialog`), so a program that never asks links none of it.
+#[derive(Clone, Copy)]
+struct Dialog {
+    ask: fn(HANDLE, FileDialogRequest),
+    answer: fn(),
+    deliver: fn(&mut Ui),
+}
+
 thread_local! {
     /// The windows whose apps asked for the system file dialog, with each request; and the
     /// answer on its way to the window that asked.
@@ -3240,16 +3345,16 @@ thread_local! {
     static OUTGOING: Cell<Option<(HANDLE, *mut crate::ole_drag::DataObject, crate::ole_drag::Outward)>> = const { Cell::new(None) };
     /// How a drag out is handed to Windows: set once an app first hands something out
     /// (`enable_drag_out`), so a program that never does is built without it.
-    static OUTWARD: Cell<Option<crate::ole_drag::Outward>> = const { Cell::new(None) };
+    static OUTWARD: Cell<Option<DragOut>> = const { Cell::new(None) };
     /// How windows whose apps asked for the system file dialog are shown it: set once an app
     /// first asks (`hand_file_dialog`), so a program that never asks is built without it.
-    static DIALOG: Cell<Option<fn()>> = const { Cell::new(None) };
+    static DIALOG: Cell<Option<Dialog>> = const { Cell::new(None) };
 }
 
 /// Hands this thread's windows their system file dialog code: the first time an app asks for
 /// it.
 pub(crate) fn hand_file_dialog() {
-    DIALOG.set(Some(answer_asked));
+    DIALOG.set(Some(Dialog { ask: |hwnd, ask| ASKED.with_borrow_mut(|asked| asked.push((hwnd, ask))), answer: answer_asked, deliver: |ui| ui.file_dialog_answered(ANSWER.take()) }));
 }
 
 /// Shows the system file dialog for each window whose app asked and tells the window the
@@ -3467,11 +3572,24 @@ pub(crate) fn to_drop(files: &[PathBuf]) -> Vec<u8> {
 impl Clipboard for SystemClipboard {
     fn get(&mut self) -> Option<String> {
         // The text ends at its first zero, at most where its memory ends.
-        let units: Vec<u16> = taken(13)?.as_chunks().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
-        Some(String::from_utf16_lossy(units.split(|unit| *unit == 0).next().unwrap_or_default()))
+        let bytes = taken(13)?;
+        let mut units = Vec::with_capacity(bytes.len() / 2);
+        for &pair in bytes.as_chunks::<2>().0 {
+            let unit = u16::from_le_bytes(pair);
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        Some(String::from_utf16_lossy(&units))
     }
     fn set(&mut self, text: &str) {
-        put(&[(13, wide(text).into_iter().flat_map(u16::to_le_bytes).collect())]);
+        let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]);
+        put(&[(13, bytes)]);
     }
     /// Pictures and files, once an interface asked for one: see `PicturesAndFiles`.
     fn picture(&mut self) -> Option<(usize, Vec<u32>)> {
@@ -3488,6 +3606,34 @@ impl Clipboard for SystemClipboard {
     }
 }
 
+/// Initializes OLE on this thread once (unless the program already uses COM in a way that rules
+/// it out), caching whether it succeeded.
+fn init_ole(ole: &mut Option<bool>) -> bool {
+    // SAFETY: initializes OLE on the window thread; released in `first_destroyed`.
+    *ole.get_or_insert_with(|| unsafe { OleInitialize(std::ptr::null_mut()) } >= 0)
+}
+
+/// Releases OLE initialized on this thread.
+///
+/// # Safety
+/// Matches a successful `OleInitialize` on this thread.
+unsafe fn uninit_ole() {
+    // SAFETY: as the caller promises.
+    unsafe { OleUninitialize() };
+}
+
+/// How a drag out of a window goes to Windows through OLE: set by `enable_drag_out`, so a
+/// program that never drags out links none of `ole_drag`, `hear_drag`, or `OleInitialize`.
+#[derive(Clone, Copy)]
+struct DragOut {
+    outward: crate::ole_drag::Outward,
+    queue: fn(&mut State, usize, *mut crate::ole_drag::DataObject, crate::ole_drag::Outward, bool),
+    run_queued: fn(),
+    dragging: fn() -> bool,
+    ole_init: fn(&mut Option<bool>) -> bool,
+    ole_uninit: unsafe fn(),
+}
+
 /// How a window takes drops of files and text: how it starts accepting them, and what a
 /// `WM_DROPFILES` says. Set by the first call asking about drops ([`Ui::files_hovered`],
 /// [`Ui::files_dropped`], [`Ui::text_hovered`], [`Ui::text_dropped`], through
@@ -3497,11 +3643,22 @@ impl Clipboard for SystemClipboard {
 struct Drops {
     take: fn(&mut Open, bool),
     dropped: unsafe fn(HANDLE, f32) -> [Option<Event>; 2],
+    finish: unsafe fn(HANDLE),
+    revoke: unsafe fn(HANDLE),
+    ole_init: fn(&mut Option<bool>) -> bool,
+    ole_uninit: unsafe fn(),
 }
 
 /// Hands the windows their drop handling, on this thread (see `Drops`).
 pub(crate) fn hand_drops() {
-    DROPS.set(Some(Drops { take: Open::take_files, dropped }));
+    DROPS.set(Some(Drops {
+        take: Open::take_files,
+        dropped,
+        finish: |drop| unsafe { DragFinish(drop) },
+        revoke: |hwnd| unsafe { _ = RevokeDragDrop(hwnd) },
+        ole_init: init_ole,
+        ole_uninit: uninit_ole,
+    }));
 }
 
 thread_local! {
@@ -4196,7 +4353,7 @@ pub(crate) mod tests {
         unsafe { window_proc(hwnd, WM_SIZE, 0, 0) };
         assert!(got.borrow().0.shown && got.borrow().1.is_none() && state(hwnd).ui.visible_access_nodes().is_empty());
         let pressed = person("Open a file", 1);
-        DIALOG.get().expect("the app's asking handed the dialog over")();
+        (DIALOG.get().expect("the app's asking handed the dialog over").answer)();
         pressed.join().unwrap();
         assert_eq!((got.borrow().1.clone(), got.borrow().0.shown, got.borrow().0.folder.clone()), (Some(folder.join("report.txt")), false, folder.clone()));
         unsafe { DestroyWindow(hwnd) };
@@ -6095,7 +6252,7 @@ RadioButton [Two] picked: True";
 
     /// A see-through window's picture, rows from the top.
     fn pictured(hwnd: HANDLE) -> (Vec<u32>, usize) {
-        let clear = kept(hwnd).transparent.as_ref().expect("a see-through window");
+        let clear = kept(hwnd).transparent.as_ref().expect("a see-through window").as_see_through();
         let [wide, high] = clear.size.map(|side| side as usize);
         (unsafe { std::slice::from_raw_parts(clear.pixels, wide * high) }.to_vec(), wide)
     }
@@ -6153,7 +6310,7 @@ RadioButton [Two] picked: True";
         assert!(ticked_pixels != pixels && ticked_pixels == afresh(hwnd));
         // Windows takes the picture when handed it.
         let whole = RECT { left: 0, top: 0, right: all.right - all.left, bottom: all.bottom - all.top };
-        assert!(kept(hwnd).transparent.as_ref().is_some_and(|clear| clear.show(hwnd, whole)));
+        assert!(kept(hwnd).transparent.as_ref().is_some_and(|clear| clear.as_see_through().show(hwnd, whole)));
         // A window of another size has a picture of that size, drawn afresh.
         unsafe { SetWindowPos(hwnd, 0, 0, 0, whole.right + 30, whole.bottom + 20, 0x0016) };
         pump();

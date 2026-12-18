@@ -67,7 +67,7 @@ impl Ui {
     /// Empty space taking whatever is left: pushes what follows to the far end.
     #[inline]
     pub fn spacer(&mut self) {
-        self.el().grow().show();
+        self.add_spacer();
     }
 
     /// Closes the last opened box: what is described next goes after it, not in it.
@@ -83,11 +83,11 @@ impl Ui {
             debug_assert!(self.first.is_some(), "ui.close() at {} closes no box: every box this run opened was closed already", std::panic::Location::caller());
             return self.end_window();
         }
-        while self.open.len() > 1 {
-            let Some(closed) = self.open.pop() else { return };
-            self.tree.specs[closed.at as usize].end = self.tree.specs.len() as u32;
+        let end = self.tree.specs.len() as u32;
+        while let Some(closed) = self.open.pop() {
+            self.tree.specs[closed.at as usize].end = end;
             self.layout_key = fold(self.layout_key, CLOSED);
-            if !closed.with_parent {
+            if !closed.with_parent || self.open.len() <= 1 {
                 return;
             }
         }
@@ -95,20 +95,27 @@ impl Ui {
 
     /// Appends a piece of text to this run's text; returns its range there.
     fn keep(&mut self, text: &str) -> [u32; 2] {
-        let (start, end) = (self.text_said, self.text_said + text.len());
+        let (start, len) = (self.text_said, text.len());
+        let end = start + len;
+        let bytes = self.tree.strings.as_bytes();
         // While this run repeats the last one's text in the same places, it is there already:
         // nothing is written, and its width is known. From the first piece that differs, the
         // rest is written again.
-        let same = self.same_text && self.tree.strings.as_bytes().get(start..end) == Some(text.as_bytes());
-        if !same {
-            self.tree.strings.truncate(start);
-            self.tree.strings.push_str(text);
+        if !(self.same_text && end <= bytes.len() && &bytes[start..end] == text.as_bytes()) {
+            self.keep_changed(start, text);
         }
-        (self.same_text, self.text_said) = (same, end);
+        self.text_said = end;
         // Piece boundaries matter to layout too: "1" and "23" are other boxes than "12" and
         // "3".
-        self.layout_key = fold(self.layout_key, text.len() as u64);
+        self.layout_key = fold(self.layout_key, len as u64);
         [start as u32, end as u32]
+    }
+    /// Writes a text piece that differed from last run's, from `start` on.
+    #[cold]
+    fn keep_changed(&mut self, start: usize, text: &str) {
+        self.same_text = false;
+        self.tree.strings.truncate(start);
+        self.tree.strings.push_str(text);
     }
 
     /// The id the next box here will get, to ask about it before it is made.
@@ -127,79 +134,160 @@ impl Ui {
         hash((self.tree.specs[around.at as usize].id, key.unwrap_or(around.children as u64 | 1 << 63)))
     }
 
-    /// Adds a built box to the open box; `stays_open` leaves it open for children. `sum` is the
-    /// hash of what layout reads of it.
-    fn add(&mut self, mut spec: Spec, mut sum: u64, key: Option<u64>, stays_open: bool) -> Response {
+    /// Fast path for `Ui::spacer`: a growing empty box with no id, input, focus or scroll.
+    fn add_spacer(&mut self) {
+        const GROW: u64 = 2 << 32 | 1.0f32.to_bits() as u64;
+        const SUM: u64 = mix(Part::Width as u64, 0) ^ mix(Part::Width as u64, GROW) ^ mix(Part::Height as u64, 0) ^ mix(Part::Height as u64, GROW);
+        let Some(around) = self.open.last_mut() else { return };
+        let (parent, seat, row, cells, columns) = (around.at, around.children, around.row, around.cells, around.columns);
         let at = self.tree.specs.len() as u32;
-        let Some(around) = self.open.last_mut() else { return Response::default() };
-        let (parent, layer, seat, columns) = (around.at, around.layer, around.children, around.columns);
-        let (row, cell) = (around.row, Some(columns[0].saturating_add(around.children)).filter(|column| around.cells && *column < columns[1]));
-        around.children += 1;
+        if (!self.enabled) | (row > 0.0) | (cells && columns[0].saturating_add(seat) < columns[1]) {
+            self.el().grow().show();
+            return;
+        }
+        around.children = seat + 1;
+        let mut spec = Spec::default();
+        spec.frame.parent = parent;
+        spec.frame.size = [Length::Grow(1.0); 2];
+        spec.end = at + 1;
+        debug_assert_eq!(SUM, spec.sum(), "spacer hash does not stand for spacer");
+        self.layout_key = fold(self.layout_key, SUM);
+        self.tree.specs.push(spec);
+        (self.join_next, self.cells_next) = (false, false);
+    }
+
+    /// Fast path for a plain closed box (no key, input, focus, scroll, offset, wrap or edit):
+    /// skips id hashing and all rare checks.
+    fn add_plain(&mut self, spec: &mut Spec, sum: u64) {
+        let Some(around) = self.open.last_mut() else { return };
+        let (parent, seat, row, cells, columns) = (around.at, around.children, around.row, around.cells, around.columns);
+        if (!self.enabled) | (row > 0.0) | (cells && columns[0].saturating_add(seat) < columns[1]) {
+            self.add_closed(spec, sum, None);
+            return;
+        }
+        let at = self.tree.specs.len() as u32;
+        around.children = seat + 1;
+        (spec.frame.parent, spec.end) = (parent, at + 1);
+        debug_assert_eq!(sum, spec.sum(), "the number kept for a box while it was described does not stand for the box");
+        self.layout_key = fold(self.layout_key, sum);
+        self.tree.specs.push(*spec);
+        (self.join_next, self.cells_next) = (false, false);
+    }
+
+    /// Adds a built box and leaves it open for children.
+    fn add_open(&mut self, spec: &mut Spec, sum: u64, key: Option<u64>) -> Id {
+        self.add::<true>(spec, sum, key)
+    }
+    /// Adds a built box without leaving it open.
+    fn add_closed(&mut self, spec: &mut Spec, sum: u64, key: Option<u64>) -> Id {
+        self.add::<false>(spec, sum, key)
+    }
+    /// Adds a built box to the open box; `OPEN` leaves it open for children. `sum` is the hash
+    /// of what layout reads of it. Returns the box's id (0 when nothing asks about it or no box
+    /// is open).
+    #[inline(always)]
+    fn add<const OPEN: bool>(&mut self, spec: &mut Spec, mut sum: u64, key: Option<u64>) -> Id {
+        let Some(around) = self.open.last_mut() else { return 0 };
+        let at = self.tree.specs.len() as u32;
+        let (parent, layer, seat, columns, row, cells) = (around.at, around.layer, around.children, around.columns, around.row, around.cells);
+        around.children = seat + 1;
         (spec.frame.parent, spec.end) = (parent, at + 1);
         // Rare: the box is fitted to a large list or a table, or it is disabled.
-        if row > 0.0 || cell.is_some() || !self.enabled {
-            sum = self.fit_in(&mut spec, row, cell);
+        if (!self.enabled) | (row > 0.0) | (cells && columns[0].saturating_add(seat) < columns[1]) {
+            let cell = cells.then(|| columns[0].saturating_add(seat)).filter(|column| *column < columns[1]);
+            sum = self.fit_in(spec, row, cell);
         }
         // Only a box that something will ask about needs an id: one with children, input,
         // focus, scrolling, or a key.
-        let scrolls = spec.frame.scroll != [false; 2];
-        if stays_open || key.is_some() || spec.frame.senses || spec.frame.focus || scrolls {
-            let (in_box, in_seat, ahead) = self.ahead.get();
-            spec.id = if key.is_none() && (in_box, in_seat) == (parent, seat) { ahead } else { hash((self.tree.specs[parent as usize].id, key.unwrap_or(seat as u64 | 1 << 63))) };
+        let scrolls = spec.frame.scroll[0] | spec.frame.scroll[1];
+        if OPEN || (key.is_some() | spec.frame.senses | spec.frame.focus | scrolls) {
+            spec.id = self.box_id(parent, seat, key);
         }
-        if scrolls {
-            spec.offset = self.scrolls.get(&spec.id).copied().unwrap_or_default();
-            self.scrollers.push(at);
-            sum ^= crate::layout::grow_where_it_scrolls(&mut spec.frame);
+        if scrolls | (spec.offset[0] != 0.0) | (spec.offset[1] != 0.0) {
+            sum ^= self.add_scroll_or_offset(spec, at, scrolls);
         }
-        // One that had a scroll bar keeps its gutter free: see `Ui::update_gutter`.
-        if scrolls && self.gutters.get(&spec.id).is_some_and(|gutter| gutter.reserved) {
-            let was = spec.frame.part(Part::Scroll);
-            spec.frame.reserve_gutter = true;
-            sum ^= mix(Part::Scroll as u64, was) ^ mix(Part::Scroll as u64, spec.frame.part(Part::Scroll));
-        }
-        if scrolls || spec.offset != [0.0; 2] {
-            self.offsets_key = fold(self.offsets_key, (spec.offset[0].to_bits() as u64) << 32 | spec.offset[1].to_bits() as u64);
-        }
-        if spec.content.shape().is_some_and(|(_, wrap)| wrap) {
-            self.tree.wrapping.push(at);
+        let (id, focus, edited, wraps) = (spec.id, spec.frame.focus, spec.select.is_some(), matches!(spec.content, Content::Text { wrap: true, .. }));
+        if wraps | edited {
+            if wraps {
+                self.tree.wrapping.push(at);
+            }
+            if edited {
+                self.typed_in = Some(at);
+            }
         }
         // What layout reads of this box joins the run's hash compared with the last run's; and
         // with it, whether what follows goes inside.
         debug_assert_eq!(sum, spec.sum(), "the number kept for a box while it was described does not stand for the box");
-        self.layout_key = fold(self.layout_key, sum ^ stays_open as u64);
-        let (id, senses, focus, edited) = (spec.id, spec.frame.senses, spec.frame.focus, spec.select.is_some());
-        self.tree.specs.push(spec);
+        self.layout_key = fold(self.layout_key, sum ^ OPEN as u64);
+        self.tree.specs.push(*spec);
         if focus {
             self.reachable.push((layer, id, at));
         }
-        if edited {
-            self.typed_in = Some(at);
+        if OPEN {
+            self.push_open(at, layer, columns);
+        } else {
+            (self.join_next, self.cells_next) = (false, false);
         }
-        if stays_open {
-            let (with_parent, cells) = (self.join_next, self.cells_next);
+        id
+    }
+
+    /// The id for a box in `parent` at sibling index `seat`, reusing `ahead` when `next_id`
+    /// already computed it.
+    #[inline(always)]
+    fn box_id(&self, parent: u32, seat: u32, key: Option<u64>) -> Id {
+        if let Some(key) = key {
+            return hash((self.tree.specs[parent as usize].id, key));
+        }
+        let (in_box, in_seat, ahead) = self.ahead.get();
+        if in_box == parent && in_seat == seat { ahead } else { hash((self.tree.specs[parent as usize].id, seat as u64 | 1 << 63)) }
+    }
+
+    /// Pushes box `at` onto the open stack, consuming any pending `join_next`/`cells_next` flags.
+    #[inline(always)]
+    fn push_open(&mut self, at: u32, layer: u32, columns: [u32; 2]) {
+        let (with_parent, cells) = (self.join_next, self.cells_next);
+        if with_parent | cells {
+            (self.join_next, self.cells_next) = (false, false);
+        }
+        #[cfg(debug_assertions)]
+        let opened = std::panic::Location::caller();
+        self.open.push(Open {
+            at,
+            children: 0,
+            with_parent,
+            layer,
+            columns,
+            cells,
+            row: 0.0,
+            count: 0,
             #[cfg(debug_assertions)]
-            let opened = std::panic::Location::caller();
-            self.open.push(Open {
-                at,
-                children: 0,
-                with_parent,
-                layer,
-                columns,
-                cells,
-                row: 0.0,
-                count: 0,
-                #[cfg(debug_assertions)]
-                opened,
-            });
+            opened,
+        });
+    }
+
+    /// Applies scroll state and gutter reservation (or folds a non-zero offset) for a box,
+    /// returning any change to its frame hash.
+    #[cold]
+    fn add_scroll_or_offset(&mut self, spec: &mut Spec, at: u32, scrolls: bool) -> u64 {
+        if !scrolls {
+            self.offsets_key = fold(self.offsets_key, (spec.offset[0].to_bits() as u64) << 32 | spec.offset[1].to_bits() as u64);
+            return 0;
         }
-        (self.join_next, self.cells_next) = (false, false);
-        // A part that asked about this box just before describing it already has the answer.
-        match senses {
-            true if self.asked.id == id => self.asked,
-            true => self.interact(id),
-            false => Response { id, ..Default::default() },
+        let id = spec.id;
+        let offset = if self.scrolls.is_empty() { [0.0; 2] } else { self.scrolls.get(&id).copied().unwrap_or_default() };
+        spec.offset = offset;
+        self.scrollers.push(at);
+        let mut frame = spec.frame;
+        let mut change = crate::layout::grow_where_it_scrolls(&mut frame);
+        // One that had a scroll bar keeps its gutter free: see `Ui::update_gutter`.
+        if !self.gutters.is_empty() && self.gutters.get(&id).is_some_and(|gutter| gutter.reserved) {
+            let was = frame.part(Part::Scroll);
+            frame.reserve_gutter = true;
+            change ^= mix(Part::Scroll as u64, was) ^ mix(Part::Scroll as u64, frame.part(Part::Scroll));
         }
+        spec.frame = frame;
+        self.offsets_key = fold(self.offsets_key, (offset[0].to_bits() as u64) << 32 | offset[1].to_bits() as u64);
+        change
     }
 
     /// For a box that is not exactly as described: in a large list, a row as high as the rows;
@@ -277,20 +365,36 @@ impl El<'_> {
     /// app's line when the run ends (see [`Ui::run`]).
     #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
-    pub fn open(self) -> Response {
+    pub fn open(mut self) -> Response {
         let ui = self.ui;
-        let opened = ui.add(self.spec, self.sum, self.key, true);
+        let senses = self.spec.frame.senses;
+        let id = ui.add_open(&mut self.spec, self.sum, self.key);
         // The app's call site: `add` itself only knows its own caller.
         #[cfg(debug_assertions)]
         if let Some(open) = ui.open.last_mut() {
             open.opened = std::panic::Location::caller();
         }
-        opened
+        // A part that asked about this box just before describing it already has the answer.
+        if senses && id != 0 { if ui.asked.id == id { ui.asked } else { ui.interact(id) } } else { Response { id, ..Default::default() } }
     }
     /// Adds the box, empty.
     #[inline]
-    pub fn show(self) -> Response {
-        self.ui.add(self.spec, self.sum, self.key, false)
+    pub fn show(mut self) -> Response {
+        let f = &self.spec.frame;
+        let plain = self.key.is_none()
+            && !f.senses
+            && !f.focus
+            && !(f.scroll[0] | f.scroll[1])
+            && self.spec.offset == [0.0; 2]
+            && self.spec.select.is_none()
+            && !matches!(self.spec.content, Content::Text { wrap: true, .. });
+        if plain {
+            self.ui.add_plain(&mut self.spec, self.sum);
+            return Response::default();
+        }
+        let senses = self.spec.frame.senses;
+        let id = self.ui.add_closed(&mut self.spec, self.sum, self.key);
+        if senses && id != 0 { if self.ui.asked.id == id { self.ui.asked } else { self.ui.interact(id) } } else { Response { id, ..Default::default() } }
     }
 
     /// Identifies this box among its siblings in any order: for boxes that keep state (a scroll
@@ -303,6 +407,11 @@ impl El<'_> {
     /// How it lays out its children: row, column, grid, stack.
     #[inline]
     pub fn flow(self, flow: Flow) -> Self {
+        match flow {
+            Flow::Grid(_) => self.ui.tree.grid = Some(&crate::layout::GRID_HOOKS),
+            Flow::Wrap => self.ui.tree.wrap_flow = Some(&crate::layout::WRAP_HOOKS),
+            _ => {}
+        }
         self.frame(Part::Flow, |frame| frame.flow = flow)
     }
     /// Width: fit to content ([`Length::Fit`]), fixed units ([`Length::Px`]), or a share of the

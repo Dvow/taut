@@ -26,7 +26,7 @@ use crate::event::{Button, Cursor, Event, Key, Mods};
 use crate::file_dialog::FileDialogRequest;
 use crate::geom::{Point, Rect, Size, pt, rect};
 use crate::id::{ById, Id, fold, hash, stir};
-use crate::layout::{Align, Content, FROZEN, Flow, Frame, NONE, Spec, Tree, fade_key};
+use crate::layout::{Align, Content, FROZEN, Flow, Frame, NONE, PAGE, Spec, Tree, fade_key};
 use crate::locale::Locale;
 use crate::paint::{Mask, Painter, bar, bar_id};
 use crate::platform::{Clipboard, Renderer, WindowPlacement};
@@ -105,6 +105,9 @@ pub(crate) struct Stored {
     smaller: Vec<(usize, Vec<u32>)>,
     /// An icon's other images, each made for a smaller size, smallest last.
     icon_images: Vec<IconImage>,
+    /// How pixels are chosen at a smaller size (see `mip_level`): set when a picture is handed
+    /// over, so a program with none carries no mipmap code.
+    pick: for<'a> fn(&'a mut Stored, f32, f32) -> (&'a [u32], usize),
     /// A video's frame left on the GPU, which this picture shows: its pixels are read back
     /// only where the CPU draws it.
     #[cfg(all(feature = "video", feature = "gpu-draw", not(target_family = "wasm")))]
@@ -125,6 +128,9 @@ impl Stored {
     /// (So a large photo shown small is drawn from about as many pixels as show, each averaging
     /// all of the photo under it.)
     pub fn shown(&mut self, wide: f32, high: f32) -> (&[u32], usize) {
+        (self.pick)(self, wide, high)
+    }
+    fn pick_shown(&mut self, wide: f32, high: f32) -> (&[u32], usize) {
         #[cfg(all(feature = "video", feature = "gpu-draw", not(target_family = "wasm")))]
         self.read_frame();
         let fits = |image: &&mut IconImage| image.width as f32 >= wide && (image.pixels.len() / image.width.max(1)) as f32 >= high;
@@ -387,8 +393,47 @@ fn take_in(places: &mut Vec<Rect>, area: Rect) {
 
 /// Two regions that touch or are near: the first first.
 fn touching(places: &[Rect]) -> Option<(usize, usize)> {
-    let mut pairs = (0..places.len()).flat_map(|one| (one + 1..places.len()).map(move |other| (one, other)));
-    pairs.find(|(one, other)| !places[*one].grow(NEAR).intersect(places[*other]).is_empty())
+    for one in 0..places.len() {
+        for other in one + 1..places.len() {
+            if !places[one].grow(NEAR).intersect(places[other]).is_empty() {
+                return Some((one, other));
+            }
+        }
+    }
+    None
+}
+
+/// What changed when nothing moved: each box whose look differs from what was on screen.
+fn find_changed(marks: &[(u64, Rect)], shown: &[(u64, Rect)], note: &mut impl FnMut(Rect)) {
+    for (&(look, area), &(before, was)) in marks.iter().zip(shown.iter()) {
+        if look != before {
+            note(area);
+            if was != area {
+                note(was);
+            }
+        }
+    }
+}
+
+/// The hash of `strings[start..end]`, reusing the cached value from `hashes` while `strings`
+/// and the visible boxes have not changed.
+#[inline(always)]
+fn text_hash(strings: &str, start: u32, end: u32, reuse: bool, hashes: &mut Vec<(u32, u32, u64)>, cursor: &mut usize) -> u64 {
+    if reuse {
+        let at = *cursor;
+        *cursor = at + 1;
+        if let Some(&(s, e, h)) = hashes.get(at)
+            && s == start
+            && e == end
+        {
+            return h;
+        }
+    }
+    let h = hash(&strings[start as usize..end as usize]);
+    if !reuse {
+        hashes.push((start, end, h));
+    }
+    h
 }
 
 /// What changed when the visible boxes differ from those on screen (something came, went or
@@ -499,8 +544,6 @@ pub struct Ui {
     /// A screen reader's text selection request until the box has it: the box, the byte range,
     /// and whether a run passed waiting for focus to arrive.
     pub(crate) reader_selects: Option<(Id, [usize; 2], bool)>,
-    /// Something follows the pointer: every move runs the interface.
-    moves_wanted: bool,
     pub(crate) tree: Tree,
     /// Everything layout reads this run, hashed as boxes are described; and that hash for the
     /// run last laid out. The same for scroll offsets, which move things without layout.
@@ -624,8 +667,9 @@ pub struct Ui {
     pub(crate) scrollers: Vec<u32>,
     pub(crate) typed_in: Option<u32>,
     /// The app draws the pointer itself ([`show_pointer`](Ui::show_pointer)), as of the last
-    /// run: every move is something to show.
+    /// run: every move is something to show. And whether something follows the pointer.
     pub(crate) pointer_shown: bool,
+    moves_wanted: bool,
     /// The box under the pointer, its layer, and since when (forgotten once pressed).
     pub(crate) hot: Id,
     pub(crate) hot_layer: Id,
@@ -713,6 +757,10 @@ pub struct Ui {
     /// redraw.
     pub(crate) marks: Vec<(u64, Rect)>,
     pub(crate) shown: Vec<(u64, Rect)>,
+    /// Cached `hash(&tree.strings[start..end])` for each visible text box from the last `mark`:
+    /// reused while `tree.strings` and `visible_boxes` have not changed.
+    text_hashes: Vec<(u32, u32, u64)>,
+    text_hashes_ready: bool,
     pub(crate) dirty: Rect,
     /// The dirty regions, while nobody has drawn (or asked for) them; and their bounding
     /// rectangle.
@@ -799,7 +847,6 @@ impl Ui {
             grids: Default::default(),
             notified: Vec::new(),
             reader_selects: None,
-            moves_wanted: false,
             tree: Tree::default(),
             layout_key: 0,
             laid_out_key: 0,
@@ -856,6 +903,7 @@ impl Ui {
             scrollers: Vec::new(),
             typed_in: None,
             pointer_shown: false,
+            moves_wanted: false,
             hot: 0,
             hot_layer: 0,
             rested: None,
@@ -915,6 +963,8 @@ impl Ui {
             closing: false,
             marks: Vec::new(),
             shown: Vec::new(),
+            text_hashes: Vec::new(),
+            text_hashes_ready: false,
             dirty: Rect::EMPTY,
             places: Vec::new(),
             around: Rect::EMPTY,
@@ -1064,17 +1114,27 @@ impl Ui {
 
     /// Takes in a user input event. Says whether the interface must run again for it (a pointer
     /// moving over nothing new changes nothing).
+    #[inline]
     pub fn event(&mut self, event: Event) -> bool {
-        // Alt released with nothing done meanwhile focuses the menu bar.
-        self.frame.alone &= matches!(event, Event::Move(_) | Event::Leave | Event::ModifiersChanged(_) | Event::KeyUp(_));
-        match event {
+        // Pointer moves are the hottest event and leave `frame.alone` unchanged: handle them
+        // inline without spilling `Event` or touching the rest of the match.
+        if let Event::Move(p) = event {
+            (self.input.pointer, self.input.moved) = (Some(p), true);
             // While something is held, the box under the pointer is found after the run: the
             // held thing may move with the pointer. (And under an open menu-bar menu the
             // pointer opens the others just by entering them: there every move counts.)
-            Event::Move(p) => {
-                (self.input.pointer, self.input.moved) = (Some(p), true);
-                return self.active != 0 || self.find_hot() || self.popups.first().is_some_and(|popup| popup.bar) || self.pointer_shown || self.moves_wanted;
-            }
+            return self.active != 0 || self.find_hot_at(p) || self.pointer_shown || self.moves_wanted || self.popups.first().is_some_and(|popup| popup.bar);
+        }
+        self.handle_event(event)
+    }
+
+    /// Handles every input event besides `Event::Move`.
+    #[inline(never)]
+    fn handle_event(&mut self, event: Event) -> bool {
+        // Alt released with nothing done meanwhile focuses the menu bar.
+        self.frame.alone &= matches!(event, Event::Leave | Event::ModifiersChanged(_) | Event::KeyUp(_));
+        match event {
+            Event::Move(_) => unreachable!(),
             // While something is held, the pointer leaving counts too: a drag out of the window
             // leaves then.
             Event::Leave => {
@@ -1135,18 +1195,40 @@ impl Ui {
         // Focus goes to the pressed box, or leaves the focused one. (A scroll bar is not a box:
         // dragging one moves nothing else.)
         if self.hot == 0 || self.visible_boxes.rects.contains_key(&self.hot) {
-            (self.focus, self.focus_shown) = (if self.stops().any(|(id, _)| id == self.hot) { self.hot } else { 0 }, false);
+            (self.focus, self.focus_shown) = (if self.stop_of(self.hot).is_some() { self.hot } else { 0 }, false);
         }
+    }
+
+    /// Which box is under the pointer at `p`? Fast path when `p` stays inside the cached safe
+    /// box and `hot` matches it; otherwise updates from `VisibleBoxes::hit_at`.
+    #[inline(always)]
+    fn find_hot_at(&mut self, p: Point) -> bool {
+        if self.visible_boxes.in_hot_safe(p) && self.hot == self.visible_boxes.hot_id() {
+            return false;
+        }
+        self.find_hot_slow(p)
+    }
+
+    #[inline(never)]
+    fn find_hot_slow(&mut self, p: Point) -> bool {
+        let (hot, layer) = self.visible_boxes.hit_at(p);
+        self.hot_layer = layer;
+        let changed = std::mem::replace(&mut self.hot, hot) != hot;
+        if changed {
+            self.rested = Some(self.now);
+        }
+        changed
     }
 
     /// Which box is under the pointer? Says whether that changed. (Always inlined: it is all a
     /// pointer move over nothing new costs, which must not depend on what a build decides.)
     #[inline(always)]
     pub(crate) fn find_hot(&mut self) -> bool {
-        let at = self.input.pointer.and_then(|p| self.visible_boxes.hits.iter().rposition(|(_, r)| r.contains(p)));
-        let hot = at.map_or(0, |at| self.visible_boxes.hits[at].0);
-        self.hot_layer = at.and_then(|at| self.visible_boxes.layers.iter().rev().find(|(first, _)| *first <= at)).map_or(0, |(_, id)| *id);
-        let changed = std::mem::replace(&mut self.hot, hot) != hot;
+        if let Some(p) = self.input.pointer {
+            return self.find_hot_at(p);
+        }
+        self.hot_layer = 0;
+        let changed = std::mem::replace(&mut self.hot, 0) != 0;
         if changed {
             self.rested = Some(self.now);
         }
@@ -1165,7 +1247,9 @@ impl Ui {
         std::mem::swap(&mut self.marks, &mut self.shown);
         self.boxes_moved = false;
         self.announced.clear();
-        self.start_windows();
+        if !self.seconds.is_empty() {
+            self.start_windows();
+        }
         if self.rooms.len() + self.gutters.len() > 4096 {
             self.rooms.clear(); // kept small: forgetting only costs one more run
             self.gutters.clear();
@@ -1176,7 +1260,9 @@ impl Ui {
         let mut settled = false;
         for _ in 0..GOES {
             self.begin();
-            self.expect_windows();
+            if !self.seconds.is_empty() {
+                self.expect_windows();
+            }
             build(self);
             // A second window the app forgot to close ends here.
             while self.first.is_some() {
@@ -1186,7 +1272,7 @@ impl Ui {
             self.settle();
             // Once nothing else asks for another pass, everything is where it stays: if
             // something else is now under the pointer, it may show that.
-            if !self.again && !self.find_hot() && !self.windows_stirred() {
+            if !self.again && !self.find_hot() && (self.seconds.is_empty() || !self.windows_stirred()) {
                 settled = true;
                 break;
             }
@@ -1208,14 +1294,20 @@ impl Ui {
         // (Which way Tab moved focus holds through all the run's passes: focus the app moved in
         // one reaches a box described before the move, in the next.)
         (self.stretched_to, self.arrowed, self.input.tabbed) = (0, 0, None);
-        self.tweens.retain(|_, tween| std::mem::take(&mut tween.asked));
+        if !self.tweens.is_empty() {
+            self.tweens.retain(|_, tween| std::mem::take(&mut tween.asked));
+        }
         // Requests for a box never described in the run are dropped.
         self.asks.settled();
         self.find_changes();
         self.scenes.settle();
-        self.finish_windows();
+        if !self.seconds.is_empty() {
+            self.finish_windows();
+        }
         self.forget_answer();
-        self.each_window(Ui::forget_answer);
+        if !self.seconds.is_empty() {
+            self.each_window(Ui::forget_answer);
+        }
         // A request for a slider no longer there is dropped.
         self.reader_sets = None;
         std::mem::replace(&mut self.dirty, Rect::EMPTY)
@@ -1267,7 +1359,8 @@ impl Ui {
         // The page scrolls vertically where its content is taller than the window (see
         // `Tree::scrolls`): scrolled as far as it was, keeping its scroll bar's track free
         // while it has one.
-        let (offset, strip) = (self.scrolls.get(&PAGE_ID).copied().unwrap_or_default(), self.gutters.get(&PAGE_ID).is_some_and(|gutter| gutter.reserved));
+        let offset = if self.scrolls.is_empty() { [0.0; 2] } else { self.scrolls.get(&PAGE_ID).copied().unwrap_or_default() };
+        let strip = !self.gutters.is_empty() && self.gutters.get(&PAGE_ID).is_some_and(|gutter| gutter.reserved);
         self.offsets_key = (offset[0].to_bits() as u64) << 32 | offset[1].to_bits() as u64;
         let frame = Frame { across: Align::Spread, reserve_gutter: strip, ..Default::default() };
         self.root(Spec { id: PAGE_ID, fill: self.theme.bg, frame, offset, ..Default::default() }, Anchor::Middle, false);
@@ -1343,11 +1436,16 @@ impl Ui {
         if let Some(page) = self.tree.specs.first_mut() {
             page.fill = self.theme.bg;
         }
-        self.walk_bar();
+        if !self.popups.is_empty() {
+            self.walk_bar();
+        }
         self.lay_out_boxes();
         self.reach_keyboard();
         self.mark();
-        self.place_cursor();
+        self.ime_area = None;
+        if self.typed_in.is_some() {
+            self.place_cursor();
+        }
         // And misspelled words in boxes that asked for checking: see `spell`.
         if let Some(hooks) = self.asks.spelling.hooks() {
             (hooks.settle)(self);
@@ -1382,7 +1480,8 @@ impl Ui {
         // Text the last run said and this one did not is dropped.
         let said_all = self.text_said == self.tree.strings.len();
         self.tree.strings.truncate(self.text_said);
-        let same = self.same_text && said_all && self.layout_key == self.laid_out_key;
+        let same_strings = self.same_text && said_all;
+        let same = same_strings && self.layout_key == self.laid_out_key;
         #[cfg(debug_assertions)]
         assert!(!same || self.frames_unchanged(), "the number that stands for the layout missed a change");
         // The resize flag is cleared either way: a layout done for what was said covers it too,
@@ -1391,20 +1490,33 @@ impl Ui {
         let scrolled = std::mem::replace(&mut self.visible_boxes_key, self.offsets_key) != self.offsets_key;
         self.laid_out_key = self.layout_key;
         if relaid {
-            let roots = self.layers.iter().map(|layer| layer.root);
-            self.tree.layout(roots, [self.size.w, self.size.h], self.text.as_mut(), self.scale);
-            self.measure();
-            if let Some(measured) = self.asks.measured {
-                measured(self);
-            }
+            self.relayout();
         }
         // Only when something moved does the pointer have new places to reach.
         let restacked = self.stack_layers();
-        if self.place_layers() || relaid || scrolled || restacked {
+        let took = (self.layers.len() > 1 && self.place_layers()) || relaid || scrolled || restacked;
+        if !same_strings || took {
+            self.text_hashes_ready = false;
+        }
+        if took {
             self.boxes_moved = true;
             let Ui { visible_boxes, tree, layers, stack, .. } = self;
             // A layer keeping the pointer to itself that is no popup is a dialog.
             visible_boxes.take(tree, stack.iter().map(|at| &layers[*at as usize]).map(|layer| (layer.root, layer.blocks, layer.blocks && layer.depth == 0, layer.height)));
+        }
+    }
+
+    /// Runs layout when what boxes ask of it changed, then checks measured rooms. Kept out of
+    /// `settle` so steady-state runs stay compact in instruction cache.
+    #[inline(never)]
+    fn relayout(&mut self) {
+        let roots = self.layers.iter().map(|layer| layer.root);
+        self.tree.layout(roots, [self.size.w, self.size.h], self.text.as_mut(), self.scale);
+        if !self.measures.is_empty() {
+            self.measure();
+        }
+        if let Some(measured) = self.asks.measured {
+            measured(self);
         }
     }
 
@@ -1436,6 +1548,7 @@ impl Ui {
 
     /// While a menu-bar menu is open, Left and Right that nothing in it used open the menu
     /// before or after.
+    #[cold]
     fn walk_bar(&mut self) {
         let Some(open) = self.popups.first().copied().filter(|popup| popup.bar) else { return };
         let step = self.key(Key::Right, Mods::NONE) as i32 - self.key(Key::Left, Mods::NONE) as i32;
@@ -1449,6 +1562,7 @@ impl Ui {
 
     /// Compares what parts read of the last layout with this one. A part that read something
     /// else gets the app's description run once more.
+    #[cold]
     fn measure(&mut self) {
         for i in 0..self.measures.len() {
             let Measure { at, within, id, read } = self.measures[i];
@@ -1480,10 +1594,20 @@ impl Ui {
     /// found in.
     fn stack_layers(&mut self) -> bool {
         let Ui { layers, stack, tree, floats, .. } = self;
-        floats.retain(|id| layers.iter().any(|layer| tree.specs[layer.root as usize].id == *id));
+        if !floats.is_empty() {
+            floats.retain(|id| layers.iter().any(|layer| tree.specs[layer.root as usize].id == *id));
+        }
         stack.clear();
         stack.extend(0..layers.len() as u32);
-        stack.sort_by_key(|at| layers[*at as usize].height);
+        // Sorted by height with an insertion sort over few layers: the standard sort would add
+        // several kilobytes to the program.
+        for at in 1..stack.len() {
+            let mut back = at;
+            while back > 0 && layers[stack[back - 1] as usize].height > layers[stack[back] as usize].height {
+                stack.swap(back - 1, back);
+                back -= 1;
+            }
+        }
         let mut order = 0;
         for (rank, at) in stack.iter().enumerate() {
             layers[*at as usize].rank = rank as u32;
@@ -1494,9 +1618,13 @@ impl Ui {
 
     /// Places what floats over the page: against a box, or at a corner. Says whether any of it
     /// moved.
+    #[cold]
     fn place_layers(&mut self) -> bool {
         let mut moved = false;
         for layer in &self.layers {
+            if matches!(layer.anchor, Anchor::Middle) {
+                continue;
+            }
             let Some(child) = self.tree.children(layer.root).next() else { continue };
             let place = &mut self.tree.places[child as usize];
             let Some(to) = layer.anchor.corner(place.dim, self.size) else { continue };
@@ -1532,12 +1660,20 @@ impl Ui {
             hide(self);
         }
         let Ui { keyed, layers, .. } = self;
-        let top = layers.iter().filter(|layer| layer.keys).map(|layer| layer.rank).max().unwrap_or(0);
+        let (mut top, mut covered) = (0, false);
+        for layer in layers.iter() {
+            if layer.keys {
+                (top, covered) = (top.max(layer.rank), true);
+            }
+        }
         keyed.clear();
         keyed.extend(layers.iter().map(|layer| layer.rank >= top));
-        let covered = layers.iter().any(|layer| layer.keys);
-        self.step_focus();
-        self.go_paged();
+        if !self.input.strokes.is_empty() {
+            self.step_focus();
+        }
+        if self.paged.is_some() {
+            self.go_paged();
+        }
         // Back to the box focused before something covered it, once all of that is gone, unless
         // focus went elsewhere meanwhile.
         if !covered && self.focus == 0 && self.covered_from != 0 {
@@ -1547,7 +1683,7 @@ impl Ui {
         if self.focus == 0 {
             return;
         }
-        let on = self.stops().find(|(id, _)| *id == self.focus).map(|(_, at)| at);
+        let on = self.stop_of(self.focus);
         if on.is_some() && !covered {
             self.covered_from = 0;
         }
@@ -1571,17 +1707,29 @@ impl Ui {
 
     /// After a key scrolled the focused box's container by a page or to an end: focus goes onto
     /// what shows now, not out of view with what it was on.
+    #[cold]
     fn go_paged(&mut self) {
         let Some((within, to)) = self.paged.take() else { return };
         let Some(around) = self.tree.specs.iter().position(|spec| spec.id == within) else { return };
         let inside = around as u32 + 1..self.tree.specs[around].end;
-        let stops = || self.stops().filter(|(_, at)| inside.contains(at));
-        let height = |at: u32| self.tree.rect_of(at).y + self.tree.rect_of(at).h / 2.0;
-        let found = match to {
-            Paged::First => stops().next(),
-            Paged::Last => stops().last(),
-            Paged::At(y) => stops().min_by(|a, b| (height(a.1) - y).abs().total_cmp(&(height(b.1) - y).abs())),
-        };
+        let mut found: Option<(Id, f32)> = None;
+        for (id, at) in self.stops() {
+            if !inside.contains(&at) {
+                continue;
+            }
+            if matches!(to, Paged::First) {
+                found = Some((id, 0.0));
+                break;
+            }
+            let r = self.tree.rect_of(at);
+            let score = match to {
+                Paged::At(y) => (r.y + r.h / 2.0 - y).abs(),
+                _ => f32::NEG_INFINITY,
+            };
+            if matches!(to, Paged::Last) || found.is_none_or(|(_, best)| score.total_cmp(&best).is_lt()) {
+                found = Some((id, score));
+            }
+        }
         if let Some((id, _)) = found {
             (self.focus, self.focus_shown, self.again) = (id, true, true);
         }
@@ -1590,8 +1738,9 @@ impl Ui {
     /// Where focus goes in box `at` (id `id`), which a key is scrolling by a page or to an end
     /// (Page Up, Page Down, Home, End: each 1 if pressed); `stuck` where the box could go no
     /// further. None where focus is not in it.
+    #[cold]
     fn paged_to(&self, at: u32, id: Id, stuck: bool, [up, down, home, end]: [f32; 4]) -> Option<(Id, Paged)> {
-        let on = self.stops().find(|(focus, _)| *focus == self.focus).map(|(_, on)| on)?;
+        let on = self.stop_of(self.focus)?;
         if !(at + 1..self.tree.specs[at as usize].end).contains(&on) {
             return None;
         }
@@ -1604,15 +1753,28 @@ impl Ui {
         Some((id, to))
     }
 
+    /// The nearest focusable box to `from` (at `here`) among `among` in direction `(axis, forward)`.
+    #[cold]
+    fn nearest_stop(&self, from: u32, here: Rect, among: std::ops::Range<u32>, axis: usize, forward: bool) -> Option<Id> {
+        let mut best: Option<(f32, Id)> = None;
+        for (id, at) in self.stops() {
+            if !among.contains(&at) || at == from {
+                continue;
+            }
+            let Some(far) = away(here, self.tree.rect_of(at), axis, forward) else { continue };
+            if best.is_none_or(|(was, _)| far.total_cmp(&was).is_lt()) {
+                best = Some((far, id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
     /// An arrow key nothing used moves focus to the nearest box that way. Inside a scroll box
     /// it stays inside while there is more that way: when the next box is not in view yet (a
     /// long list has only the visible rows), the box scrolls and the key counts once more.
+    #[cold]
     fn step_focus(&mut self) {
-        // (Most runs have no key at all.)
-        if self.input.strokes.is_empty() {
-            return;
-        }
-        let Some(from) = self.stops().find(|(id, _)| *id == self.focus).map(|(_, at)| at) else { return };
+        let Some(from) = self.stop_of(self.focus) else { return };
         // In a roving group (radio buttons, tabs), arrows go round the group.
         if self.rover(self.focus).is_some_and(|rover| self.rove(rover)) {
             return;
@@ -1628,13 +1790,7 @@ impl Ui {
             around = self.tree.specs[around as usize].frame.parent;
         }
         let inside = if around == NONE { 0..0 } else { around + 1..self.tree.specs[around as usize].end };
-        // The nearest box that way, among these indices.
-        let nearest = |among: std::ops::Range<u32>| {
-            let others = self.stops().filter(|(_, at)| among.contains(at) && *at != from);
-            let ways = others.filter_map(|(id, at)| away(here, self.tree.rect_of(at), axis, forward).map(|far| (far, id)));
-            ways.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, id)| id)
-        };
-        let (near, anywhere) = (nearest(inside), nearest(0..NONE));
+        let (near, anywhere) = (self.nearest_stop(from, here, inside, axis, forward), self.nearest_stop(from, here, 0..NONE, axis, forward));
         // That box, if it can scroll further that way: its id and offset.
         let scrolled = self.tree.specs.get(around as usize).map(|spec| (spec.id, spec.offset, self.tree.scroll_end(around, axis)));
         let further = scrolled.filter(|(_, offset, end)| if forward { offset[axis] < end - 0.5 } else { offset[axis] > 0.5 });
@@ -1655,6 +1811,7 @@ impl Ui {
     /// Arrow keys in a roving group, focus on `rover`: they go round the group, wrapping. Among
     /// radio buttons all four do, and the one reached selects itself; among tabs Left and Right
     /// do, Home and End go to the ends. Says whether focus moved.
+    #[cold]
     fn rove(&mut self, rover: Rover) -> bool {
         let group: Vec<Id> = self.rovers.iter().filter(|other| other.group == rover.group).map(|other| other.id).collect();
         let (count, here) = (group.len() as i64, group.iter().position(|id| *id == rover.id).unwrap_or(0) as i64);
@@ -1667,6 +1824,11 @@ impl Ui {
         true
     }
 
+    /// The box index of `id` if focus can reach it now, else `None`.
+    fn stop_of(&self, id: Id) -> Option<u32> {
+        self.stops().find(|(stop, _)| *stop == id).map(|(_, at)| at)
+    }
+
     /// The boxes focus can be on now, in Tab order, each with its index: those in the topmost
     /// layer that keeps the keyboard, and in what lies over it.
     fn stops(&self) -> impl Iterator<Item = (Id, u32)> + '_ {
@@ -1676,6 +1838,11 @@ impl Ui {
     /// Each visible box's look, as a number that changes when the look does.
     fn mark(&mut self) {
         self.marks.clear();
+        let reuse = self.text_hashes_ready;
+        if !reuse {
+            self.text_hashes.clear();
+        }
+        let mut text_i = 0;
         // (What was held until now is released by the time this is drawn.)
         let lit = if self.active != 0 && self.input.down[0] { self.active } else { self.hot };
         let ring = if self.focus_shown { self.focus } else { 0 };
@@ -1684,12 +1851,13 @@ impl Ui {
         let written = |font: Font, color: Color, wrap: bool, side: Align| {
             pair(font.size.to_bits(), color.0) ^ ((wrap as u64) << 8 | (side as u64) << 16 | (font.decoration as u64) << 20) << 40 ^ (font.face.number() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         };
-        let Ui { tree, visible_boxes, marks, icons, shapes, pictures, scenes, blends, .. } = self;
+        let Ui { tree, visible_boxes, marks, icons, shapes, pictures, scenes, blends, text_hashes, .. } = self;
         // A gradient's stops, as one number.
         let blend = |from: u32, to: u32| blends[from as usize..to as usize].iter().fold(1, |all, (at, color)| fold(all, pair(at.to_bits(), color.0)));
         for seen in visible_boxes.boxes.iter().filter(|seen| !seen.leaving) {
             let spec = &tree.specs[seen.at as usize];
-            let (ringed, scrolls) = (ring != 0 && spec.id == ring, tree.has_bar(seen.at, 0) || tree.has_bar(seen.at, 1));
+            let scrolls = (spec.frame.scroll != [false; 2] || seen.at == PAGE) && (tree.has_bar(seen.at, 0) || tree.has_bar(seen.at, 1));
+            let ringed = ring != 0 && spec.id == ring;
             // (A box that draws nothing keeps its place in the list, so that while nothing
             // moves this run's list matches the last one by index. A box with only a shadow
             // draws it.)
@@ -1700,7 +1868,7 @@ impl Ui {
             // Its content, as two numbers: what, and how.
             let [what, how] = match spec.content {
                 Content::None => [0, 0],
-                Content::Text { start, end, font, color, wrap, side } => [hash(&tree.strings[start as usize..end as usize]), written(font, color, wrap, side)],
+                Content::Text { start, end, font, color, wrap, side } => [text_hash(&tree.strings, start, end, reuse, text_hashes, &mut text_i), written(font, color, wrap, side)],
                 Content::Icon { icon, color } => [icons[icon as usize].look(), pair(icons[icon as usize].path.len() as u32, color.0)],
                 Content::Shape { shape } => [shapes[shape as usize].key(), 0],
                 Content::Picture { picture, keep } => [picture as u64 | (keep as u64) << 32, pictures.get(picture).map_or(0, |stored| stored.version as u64)],
@@ -1713,18 +1881,27 @@ impl Ui {
             };
             let marked = spec.select.map_or(u64::MAX, |[from, to]| pair(from, to));
             let flags = ringed as u32 | ((lit == bar_id(spec.id, 1)) as u32) << 1 | ((lit == bar_id(spec.id, 0)) as u32) << 2;
-            let words = [what, how, marked, pair(spec.fill.0, spec.border.0), pair(spec.border_width.to_bits(), spec.radius.to_bits()), pair(spec.frame.shadow.to_bits(), flags)];
-            let moved = [pair(spec.offset[0].to_bits(), spec.offset[1].to_bits()), pair(tree.extent(seen.at, 0).to_bits(), tree.extent(seen.at, 1).to_bits())];
+            let words = [
+                what,
+                how,
+                marked,
+                pair(spec.fill.0, spec.border.0),
+                pair(spec.border_width.to_bits(), spec.radius.to_bits()),
+                pair(spec.frame.shadow.to_bits(), flags),
+                pair(spec.offset[0].to_bits(), spec.offset[1].to_bits()),
+                pair(tree.extent(seen.at, 0).to_bits(), tree.extent(seen.at, 1).to_bits()),
+            ];
             // (How see-through it is goes in last, on its own: a layer is kept by the rest.)
-            let look = stir(words.iter().chain(&moved).fold(seen.place, |look, word| fold(look, *word)));
+            let look = stir(words.into_iter().fold(seen.place, fold));
             marks.push((look ^ fade_key(spec.fade), seen.area));
         }
+        self.text_hashes_ready = true;
     }
 
     /// Where the text cursor is: kept for the editing box, and scrolled into view when it just
     /// moved.
+    #[cold]
     fn place_cursor(&mut self) {
-        self.ime_area = None;
         let Some(at) = self.typed_in else { return };
         let (spec, place) = (&self.tree.specs[at as usize], &self.tree.places[at as usize]);
         let (Some([_, cursor]), Content::Text { start, end, font, wrap, side, .. }) = (spec.select, spec.content) else { return };
@@ -1766,6 +1943,7 @@ impl Ui {
     }
 
     /// Scrolls the boxes around box `at` so that `spot` is in view.
+    #[cold]
     pub(crate) fn show(&mut self, at: u32, mut spot: Rect) {
         // How far to scroll so a stretch is in view; its start wins when it is too long.
         let slide = |at: f32, len: f32, view: f32, room: f32| if at < view { at - view } else { (at + len - view - room).max(0.0).min(at - view) };
@@ -1803,6 +1981,24 @@ impl Ui {
         }
     }
 
+    /// Keys that scroll: Page Up, Page Down, Home, End; and with nothing focused, Left and Right.
+    #[cold]
+    fn scroll_keys(&mut self) -> [f32; 6] {
+        let arrows = self.focus == 0;
+        let keys = [Key::PageUp, Key::PageDown, Key::Home, Key::End, Key::Left, Key::Right];
+        keys.map(|key| ((arrows || !matches!(key, Key::Left | Key::Right)) && self.key(key, Mods::NONE)) as i32 as f32)
+    }
+
+    /// Updates a scroller's stored offset when it changed.
+    #[cold]
+    fn set_scroll(&mut self, id: Id, stored: Option<[f32; 2]>, offset: [f32; 2]) {
+        if offset == [0.0; 2] && stored.is_some() {
+            self.scrolls.remove(&id);
+        } else if offset != [0.0; 2] && stored != Some(offset) {
+            self.scrolls.insert(id, offset);
+        }
+    }
+
     /// Scrolling: by the wheel (the innermost box under the pointer with more content, each
     /// axis separately) or by dragging a bar. Nothing scrolls past its end.
     fn scroll(&mut self) {
@@ -1811,24 +2007,26 @@ impl Ui {
         // asked for the key (least of all a text box). They scroll what the wheel would;
         // without the pointer over a scroll box, the first one.
         // (With nothing focused, Left and Right scroll sideways a line.)
-        let arrows = self.focus == 0;
-        let keys = [Key::PageUp, Key::PageDown, Key::Home, Key::End, Key::Left, Key::Right];
-        let [up, down, home, end, left, right] = keys.map(|key| ((arrows || !matches!(key, Key::Left | Key::Right)) && self.key(key, Mods::NONE)) as i32 as f32);
+        let [up, down, home, end, left, right] = if self.input.strokes.is_empty() { [0.0; 6] } else { self.scroll_keys() };
+        let (key_x, key_y) = (left + right > 0.0, up + down + home + end > 0.0);
         let in_reach = &self.visible_boxes.scrollers[self.visible_boxes.covered.min(self.visible_boxes.scrollers.len())..];
         let under = |axis: usize| in_reach.iter().rev().find(|s| pointer.is_some_and(|p| s.visible.contains(p)) && self.tree.overflows(s.at, axis)).map(|s| s.at);
-        let wheeled = [under(0), under(1)];
-        let first = |axis: usize| wheeled[axis].or(in_reach.iter().find(|s| self.tree.overflows(s.at, axis)).map(|s| s.at));
-        let keyed = [first(0).filter(|_| left + right > 0.0), first(1).filter(|_| up + down + home + end > 0.0)];
+        let wheeled = [if wheel[0] != 0.0 || key_x { under(0) } else { None }, if wheel[1] != 0.0 || key_y { under(1) } else { None }];
+        let first = |axis: usize| wheeled[axis].or_else(|| in_reach.iter().find(|s| self.tree.overflows(s.at, axis)).map(|s| s.at));
+        let keyed = [if key_x { first(0) } else { None }, if key_y { first(1) } else { None }];
         let paged = |room: f32| (down - up) * (room - 40.0).max(20.0) + (end - home) * f32::MAX / 2.0;
+        let mouse = pointer.filter(|_| self.input.pressed[0] || self.input.down[0]);
         for i in 0..self.scrollers.len() {
             let at = self.scrollers[i];
             let (id, was) = (self.tree.specs[at as usize].id, self.tree.specs[at as usize].offset);
-            let lies = self.visible_boxes.scrollers.iter().find(|s| s.at == at).map(|s| s.rect);
-            let mut offset = self.scrolls.get(&id).copied().unwrap_or(was);
+            let stored = if self.scrolls.is_empty() { None } else { self.scrolls.get(&id).copied() };
+            let mut offset = stored.unwrap_or(was);
             // (Where the app asked it to go, if it did: see `scroll_state`.)
             let asked = if self.asks.scroll_requests.is_empty() { None } else { self.asks.take_scroll_request(id) };
+            let drag = mouse.filter(|_| (0..2).any(|a| self.hot == bar_id(id, a) && self.input.pressed[0] || self.active == bar_id(id, a) && self.input.down[0]));
+            let lies = drag.and_then(|_| self.visible_boxes.scrollers.iter().find(|s| s.at == at).map(|s| s.rect));
             for axis in 0..2 {
-                let held = lies.and_then(|r| bar(&self.tree, at, r, axis)).zip(pointer).and_then(|(bar, p)| self.drag_bar(at, axis, bar, p));
+                let held = lies.and_then(|r| bar(&self.tree, at, r, axis)).zip(drag).and_then(|(bar, p)| self.drag_bar(at, axis, bar, p));
                 // (Keys scroll the box they are for: sideways a line, down a page.)
                 let by_key = if keyed[axis] == Some(at) { [(right - left) * LINE, paged(self.tree.available(at, 1))][axis] } else { 0.0 };
                 let by_person = by_key + if wheeled[axis] == Some(at) { wheel[axis] } else { 0.0 };
@@ -1847,10 +2045,9 @@ impl Ui {
                 self.paged = self.paged_to(at, id, offset == was, [up, down, home, end]);
                 self.again |= self.paged.is_some();
             }
-            match offset == [0.0; 2] {
-                true => self.scrolls.remove(&id),
-                false => self.scrolls.insert(id, offset),
-            };
+            if offset != stored.unwrap_or_default() {
+                self.set_scroll(id, stored, offset);
+            }
         }
     }
 
@@ -1864,21 +2061,32 @@ impl Ui {
     fn update_gutter(&mut self, at: u32) -> bool {
         let (spec, dim) = (&self.tree.specs[at as usize], self.tree.places[at as usize].dim);
         let (id, reserved, wanted) = (spec.id, spec.frame.reserve_gutter, self.tree.has_bar(at, 1));
-        let mut gutter = self.gutters.get(&id).copied().unwrap_or_default();
+        if reserved == wanted && self.gutters.is_empty() {
+            return false;
+        }
+        self.update_gutter_slow(id, reserved, wanted, dim)
+    }
+
+    #[cold]
+    fn update_gutter_slow(&mut self, id: Id, reserved: bool, wanted: bool, dim: [f32; 2]) -> bool {
+        let prev = self.gutters.get(&id).copied();
+        let mut gutter = prev.unwrap_or_default();
         let flips = reserved != wanted && !(reserved && gutter.pinned == dim);
         gutter = match flips {
             true => Gutter { reserved: wanted, flips: gutter.flips.saturating_add(1), pinned: if wanted && gutter.flips > 0 { dim } else { gutter.pinned } },
             false => Gutter { flips: 0, ..gutter },
         };
-        match gutter == Gutter::default() {
-            true => self.gutters.remove(&id),
-            false => self.gutters.insert(id, gutter),
-        };
+        if gutter == Gutter::default() && prev.is_some() {
+            self.gutters.remove(&id);
+        } else if gutter != Gutter::default() && prev != Some(gutter) {
+            self.gutters.insert(id, gutter);
+        }
         flips
     }
 
     /// The bar scrolling box `at` along `axis` (its track, the bar's start and length), with
     /// the pointer at `p`: the scroll offset while the bar is held.
+    #[cold]
     fn drag_bar(&mut self, at: u32, axis: usize, (strip, from, long): (Rect, f32, f32), p: Point) -> Option<f32> {
         let id = bar_id(self.tree.specs[at as usize].id, axis);
         let (p, start, run) = [(p.x, strip.x, strip.w), (p.y, strip.y, strip.h)][axis];
@@ -1909,23 +2117,27 @@ impl Ui {
         note(waiting);
         // Nothing moved since the last run: the visible boxes match one for one, and a box
         // whose look changed is redrawn.
-        let same = !self.boxes_moved && marks.len() == shown.len();
-        let differ = marks.iter().zip(shown.iter()).filter(|((look, _), (before, _))| same && look != before);
-        differ.for_each(|((_, area), (_, was))| [*area, *was].into_iter().for_each(&mut note));
-        if !same {
+        if !self.boxes_moved && marks.len() == shown.len() {
+            find_changed(marks, shown, &mut note);
+        } else {
             find_moved(counts, marks, shown, &mut note);
         }
         // Regions that came to touch merge. Where they cover most of their bounding rectangle,
         // that is drawn in one go.
-        while let Some((one, other)) = touching(places) {
-            let gone = places.swap_remove(other);
-            places[one] = places[one].union(gone);
-        }
-        let around = places.iter().fold(Rect::EMPTY, |all, place| all.union(*place));
-        if places.iter().map(|place| place.w * place.h).sum::<f32>() * 2.0 > around.w * around.h {
-            places.clear();
-            take_in(places, around);
-        }
+        let around = if places.len() <= 1 {
+            places.first().copied().unwrap_or(Rect::EMPTY)
+        } else {
+            while let Some((one, other)) = touching(places) {
+                let gone = places.swap_remove(other);
+                places[one] = places[one].union(gone);
+            }
+            let around = places.iter().fold(Rect::EMPTY, |all, place| all.union(*place));
+            if places.iter().map(|place| place.w * place.h).sum::<f32>() * 2.0 > around.w * around.h {
+                places.clear();
+                take_in(places, around);
+            }
+            around
+        };
         (self.dirty, self.around) = (self.dirty.intersect(window), around);
     }
     /// The regions changed since last drawn or asked: the rectangles the runs since returned
@@ -1976,8 +2188,8 @@ impl Ui {
     /// What the user is doing with the box of this id.
     pub fn interact(&mut self, id: Id) -> Response {
         let rect = self.visible_boxes.rects.get(&id).copied().unwrap_or(Rect::EMPTY);
-        self.asked = Response { id, rect, ..Default::default() };
         if !self.enabled {
+            self.asked = Response { id, rect, ..Default::default() };
             return self.asked;
         }
         let hovered = self.hot == id;
@@ -2152,6 +2364,7 @@ impl Ui {
         self.focus_shown
     }
     /// Moves focus to the next focusable box, or the previous: what Tab does.
+    #[cold]
     pub fn move_focus(&mut self, forward: bool) {
         let stops: Vec<Id> = self.stops().map(|(id, _)| id).collect();
         let count = stops.len();
@@ -2159,9 +2372,12 @@ impl Ui {
         // Tab stop that way.
         let from = stops.iter().position(|id| *id == self.focus).unwrap_or(if forward { count.saturating_sub(1) } else { 0 });
         let left = self.rover(self.focus).map(|rover| rover.group);
-        let mut steps = (1..=count).map(|step| stops[if forward { (from + step) % count } else { (from + 2 * count - step) % count }]);
-        if let Some(onto) = steps.find(|id| self.stops_at(*id, left)) {
-            (self.focus, self.focus_shown, self.reveal, self.again, self.input.tabbed) = (onto, true, true, true, Some(!forward));
+        for step in 1..=count {
+            let onto = stops[if forward { (from + step) % count } else { (from + 2 * count - step) % count }];
+            if self.stops_at(onto, left) {
+                (self.focus, self.focus_shown, self.reveal, self.again, self.input.tabbed) = (onto, true, true, true, Some(!forward));
+                return;
+            }
         }
     }
     /// Box `id` as a member of a roving group, if it is one.
@@ -2235,6 +2451,7 @@ impl Ui {
             version: 0,
             smaller: Vec::new(),
             icon_images: Vec::new(),
+            pick: Stored::pick_shown,
             #[cfg(all(feature = "video", feature = "gpu-draw", not(target_family = "wasm")))]
             frame: None,
         }))
@@ -2272,6 +2489,7 @@ impl Ui {
                 version: 0,
                 smaller: Vec::new(),
                 icon_images,
+                pick: Stored::pick_shown,
                 #[cfg(all(feature = "video", feature = "gpu-draw", not(target_family = "wasm")))]
                 frame: None,
             })));
