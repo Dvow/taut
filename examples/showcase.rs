@@ -1,7 +1,8 @@
-//! Interactive 3D & animation showcase for taut: zero dependencies, multi-core 3D scene
-//! background, live vector FX, physics particles, projected 3D HUD tags, and translucent
-//! animated controls.
+//! Interactive 3D & motion showcase for taut: zero dependencies, smooth Phong-lit liquid-chrome
+//! 3D sculptures, undulating 3D wave horizon, tapered centripetal Catmull-Rom cursor ribbons,
+//! harmonic vector scopes, and translucent controls.
 //!   cargo run --release --example showcase
+#![windows_subsystem = "windows"]
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 use taut::{Align, Camera, Color, Flow, Key, Length, Mesh, MeshInstance, Mods, Path, Theme, Ui, Window};
@@ -20,46 +21,50 @@ struct Palette {
 
 const PALETTES: [Palette; 4] = [
     Palette {
-        name: "Cyber Neon",
-        bg: Color::rgb(0x060816),
-        panel: Color::rgb(0x0d1228),
+        name: "Cyber",
+        bg: Color::rgb(0x050712),
+        panel: Color::rgb(0x0c1124),
         primary: Color::rgb(0x00e5ff),
         secondary: Color::rgb(0xff2bd6),
         tertiary: Color::rgb(0x7c5cff),
-        highlight: Color::rgb(0xffc43d),
-        wire: Color::rgb(0x36f0ff),
+        highlight: Color::rgb(0xfff0b8),
+        wire: Color::rgb(0x38f2ff),
     },
     Palette {
         name: "Aurora",
-        bg: Color::rgb(0x040d15),
-        panel: Color::rgb(0x0a1b28),
+        bg: Color::rgb(0x040b12),
+        panel: Color::rgb(0x091824),
         primary: Color::rgb(0x00f5a8),
-        secondary: Color::rgb(0x00c8ff),
-        tertiary: Color::rgb(0xa855f7),
-        highlight: Color::rgb(0xb8ffe8),
+        secondary: Color::rgb(0x00c2ff),
+        tertiary: Color::rgb(0x9b5cff),
+        highlight: Color::rgb(0xd8fff2),
         wire: Color::rgb(0x4dffca),
     },
     Palette {
-        name: "Solar Flare",
-        bg: Color::rgb(0x130608),
-        panel: Color::rgb(0x230d12),
+        name: "Solar",
+        bg: Color::rgb(0x110508),
+        panel: Color::rgb(0x210c11),
         primary: Color::rgb(0xff6b1a),
         secondary: Color::rgb(0xff1e56),
         tertiary: Color::rgb(0xffc837),
-        highlight: Color::rgb(0xfff1a8),
+        highlight: Color::rgb(0xfff4c4),
         wire: Color::rgb(0xff9e44),
     },
     Palette {
-        name: "Synthwave",
-        bg: Color::rgb(0x10051d),
-        panel: Color::rgb(0x1d0b33),
+        name: "Synth",
+        bg: Color::rgb(0x0d0418),
+        panel: Color::rgb(0x19092d),
         primary: Color::rgb(0xff3c9e),
         secondary: Color::rgb(0x24e0ff),
         tertiary: Color::rgb(0xff8c42),
-        highlight: Color::rgb(0xffe066),
+        highlight: Color::rgb(0xfff099),
         wire: Color::rgb(0xff77c8),
     },
 ];
+
+const GRID: usize = 42;
+const KNOT_SEGS: usize = 120;
+const KNOT_SIDES: usize = 22;
 
 struct Spark {
     x: f32,
@@ -80,15 +85,30 @@ struct Ripple {
     color: Color,
 }
 
+struct Bokeh {
+    nx: f32,
+    ny: f32,
+    radius: f32,
+    speed: f32,
+    phase: f32,
+    depth: f32,
+    slot: usize,
+}
+
 struct Meshes {
     terrain: Mesh,
     knot: Mesh,
+    ring: Mesh,
     crystal: Mesh,
     core: Mesh,
     shard: Mesh,
     terrain_tris: Vec<[u32; 3]>,
     terrain_pts: Vec<[f32; 3]>,
     terrain_cols: Vec<Color>,
+    knot_pts: Vec<[f32; 3]>,
+    knot_norms: Vec<[f32; 3]>,
+    knot_uv: Vec<f32>,
+    knot_cols: Vec<Color>,
     total_tris: usize,
 }
 
@@ -109,10 +129,12 @@ struct Showcase {
     cam_pitch: f32,
     cam_dist: f32,
     burst_energy: f32,
+    burst_radius: f32,
     rng: u64,
     sparks: Vec<Spark>,
     ripples: Vec<Ripple>,
     trail: Vec<([f32; 2], f32)>,
+    bokeh: Vec<Bokeh>,
     last_tick: Instant,
     fps_smooth: f32,
     frame_ms_smooth: f32,
@@ -122,33 +144,45 @@ struct Showcase {
 
 impl Showcase {
     fn new() -> Self {
-        Self {
+        let mut app = Self {
             meshes: None,
             palette: 0,
             applied_palette: usize::MAX,
             paused: false,
-            wireframe: true,
+            wireframe: false,
             waves_on: true,
             tags_on: true,
             auto_orbit: true,
-            controls_open: true,
+            controls_open: false,
             speed: 1.0,
-            wave_height: 1.15,
+            wave_height: 1.1,
             sim_time: 0.0,
-            cam_yaw: 0.4,
-            cam_pitch: 0.34,
-            cam_dist: 24.5,
+            cam_yaw: 0.45,
+            cam_pitch: 0.30,
+            cam_dist: 23.5,
             burst_energy: 0.0,
+            burst_radius: 0.0,
             rng: 0x9e37_79b9_7f4a_7c15,
             sparks: Vec::new(),
             ripples: Vec::new(),
             trail: Vec::new(),
+            bokeh: Vec::new(),
             last_tick: Instant::now(),
             fps_smooth: 60.0,
             frame_ms_smooth: 16.6,
             viewport_w: 1280.0,
             viewport_h: 760.0,
+        };
+        for i in 0..14 {
+            let nx = app.next_rand();
+            let ny = app.next_rand();
+            let radius = 24.0 + app.next_rand() * 72.0;
+            let speed = 0.25 + app.next_rand() * 0.45;
+            let phase = app.next_rand() * TAU;
+            let depth = 0.35 + app.next_rand() * 0.9;
+            app.bokeh.push(Bokeh { nx, ny, radius, speed, phase, depth, slot: i % 3 });
         }
+        app
     }
 
     fn next_rand(&mut self) -> f32 {
@@ -161,22 +195,23 @@ impl Showcase {
     fn spawn_burst(&mut self, x: f32, y: f32, count: usize, big: bool) {
         let p = PALETTES[self.palette];
         let colors = [p.primary, p.secondary, p.tertiary, p.highlight];
-        self.burst_energy = (self.burst_energy + if big { 1.4 } else { 0.65 }).min(2.0);
-        self.ripples.push(Ripple { x, y, age: 0.0, max_r: if big { 420.0 } else { 210.0 }, color: p.primary });
+        self.burst_energy = (self.burst_energy + if big { 1.5 } else { 0.7 }).min(2.0);
+        self.burst_radius = 0.0;
+        self.ripples.push(Ripple { x, y, age: 0.0, max_r: if big { 460.0 } else { 220.0 }, color: p.primary });
         if big {
-            self.ripples.push(Ripple { x, y, age: -0.09, max_r: 310.0, color: p.secondary });
-            self.ripples.push(Ripple { x, y, age: -0.18, max_r: 220.0, color: p.highlight });
+            self.ripples.push(Ripple { x, y, age: -0.08, max_r: 340.0, color: p.secondary });
+            self.ripples.push(Ripple { x, y, age: -0.16, max_r: 230.0, color: p.highlight });
         }
         for i in 0..count {
-            let angle = (i as f32 / count as f32) * TAU + (self.next_rand() - 0.5) * 0.28;
-            let spd = (if big { 140.0 } else { 85.0 }) + self.next_rand() * (if big { 340.0 } else { 210.0 });
+            let angle = (i as f32 / count as f32) * TAU + (self.next_rand() - 0.5) * 0.24;
+            let spd = (if big { 150.0 } else { 95.0 }) + self.next_rand() * (if big { 360.0 } else { 220.0 });
             let life = 0.55 + self.next_rand() * 0.85;
-            let size = (if big { 3.5 } else { 2.5 }) + self.next_rand() * 4.5;
+            let size = (if big { 3.5 } else { 2.4 }) + self.next_rand() * 4.2;
             let color = colors[i % colors.len()];
             self.sparks.push(Spark { x, y, vx: angle.cos() * spd, vy: angle.sin() * spd, age: 0.0, life, size, color });
         }
-        if self.sparks.len() > 140 {
-            let drop_n = self.sparks.len() - 140;
+        if self.sparks.len() > 160 {
+            let drop_n = self.sparks.len() - 160;
             self.sparks.drain(..drop_n);
         }
     }
@@ -199,35 +234,136 @@ fn transform_3x4(pos: [f32; 3], rot: [f32; 3], scale: f32) -> [[f32; 4]; 3] {
     [[r00, r01, r02, pos[0]], [r10, r11, r12, pos[1]], [r20, r21, r22, pos[2]]]
 }
 
-/// Builds a (p, q) torus knot tube mesh with iridescent per-vertex colors.
-fn build_torus_knot(segs: usize, sides: usize, p_twist: f32, q_twist: f32, pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
-    let mut pts = Vec::with_capacity(segs * sides);
-    let mut cols = Vec::with_capacity(segs * sides);
-    let mut tris = Vec::with_capacity(segs * sides * 2);
+fn mul_mat3(m: &[[f32; 4]; 3], v: [f32; 3]) -> [f32; 3] {
+    [m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2], m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2], m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2]]
+}
+
+fn mul_point(m: &[[f32; 4]; 3], v: [f32; 3]) -> [f32; 3] {
+    let r = mul_mat3(m, v);
+    [r[0] + m[0][3], r[1] + m[1][3], r[2] + m[2][3]]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let l = dot3(v, v).sqrt().max(1e-6);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn gradient3(a: Color, b: Color, c: Color, t: f32) -> Color {
+    let t = t.rem_euclid(1.0);
+    if t < 1.0 / 3.0 {
+        a.lerp(b, t * 3.0)
+    } else if t < 2.0 / 3.0 {
+        b.lerp(c, (t - 1.0 / 3.0) * 3.0)
+    } else {
+        c.lerp(a, (t - 2.0 / 3.0) * 3.0)
+    }
+}
+
+struct KnotGeom {
+    pts: Vec<[f32; 3]>,
+    norms: Vec<[f32; 3]>,
+    uvs: Vec<f32>,
+    tris: Vec<[u32; 3]>,
+}
+
+/// High-res smooth (2, 3) torus knot with analytical surface normals for liquid-chrome shading.
+fn build_torus_knot() -> KnotGeom {
+    let mut pts = Vec::with_capacity(KNOT_SEGS * KNOT_SIDES);
+    let mut norms = Vec::with_capacity(KNOT_SEGS * KNOT_SIDES);
+    let mut uvs = Vec::with_capacity(KNOT_SEGS * KNOT_SIDES);
+    let mut tris = Vec::with_capacity(KNOT_SEGS * KNOT_SIDES * 2);
     let sample = |t: f32| -> [f32; 3] {
-        let r = 2.7 + 1.05 * (q_twist * t).cos();
-        [r * (p_twist * t).cos(), 1.25 * (q_twist * t).sin(), r * (p_twist * t).sin()]
+        let r = 2.8 + 1.08 * (3.0 * t).cos();
+        [r * (2.0 * t).cos(), 1.32 * (3.0 * t).sin(), r * (2.0 * t).sin()]
     };
-    for i in 0..segs {
-        let t = (i as f32 / segs as f32) * TAU;
+    for i in 0..KNOT_SEGS {
+        let t = (i as f32 / KNOT_SEGS as f32) * TAU;
         let c = sample(t);
-        let c_next = sample(t + 0.01);
+        let c_next = sample(t + 0.005);
         let tang = norm3([c_next[0] - c[0], c_next[1] - c[1], c_next[2] - c[2]]);
         let up = if tang[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
         let side = norm3(cross3(tang, up));
         let binorm = cross3(side, tang);
-        let u = i as f32 / segs as f32;
-        let tube_r = 0.56 + 0.12 * (t * 6.0).sin();
-        let base_col = gradient3(pal.primary, pal.secondary, pal.tertiary, u);
-        for j in 0..sides {
-            let a = (j as f32 / sides as f32) * TAU;
+        let u = i as f32 / KNOT_SEGS as f32;
+        let tube_r = 0.62 + 0.14 * (t * 6.0).sin();
+        for j in 0..KNOT_SIDES {
+            let a = (j as f32 / KNOT_SIDES as f32) * TAU;
             let (sa, ca) = a.sin_cos();
-            let px = c[0] + (side[0] * ca + binorm[0] * sa) * tube_r;
-            let py = c[1] + (side[1] * ca + binorm[1] * sa) * tube_r;
-            let pz = c[2] + (side[2] * ca + binorm[2] * sa) * tube_r;
-            pts.push([px, py, pz]);
-            let rim = 0.5 + 0.5 * sa;
-            cols.push(base_col.lerp(pal.highlight, rim * 0.32));
+            let n = norm3([side[0] * ca + binorm[0] * sa, side[1] * ca + binorm[1] * sa, side[2] * ca + binorm[2] * sa]);
+            pts.push([c[0] + n[0] * tube_r, c[1] + n[1] * tube_r, c[2] + n[2] * tube_r]);
+            norms.push(n);
+            uvs.push(u);
+        }
+    }
+    for i in 0..KNOT_SEGS {
+        let ni = (i + 1) % KNOT_SEGS;
+        for j in 0..KNOT_SIDES {
+            let nj = (j + 1) % KNOT_SIDES;
+            let a = (i * KNOT_SIDES + j) as u32;
+            let b = (ni * KNOT_SIDES + j) as u32;
+            let c = (ni * KNOT_SIDES + nj) as u32;
+            let d = (i * KNOT_SIDES + nj) as u32;
+            tris.push([a, b, c]);
+            tris.push([a, c, d]);
+        }
+    }
+    KnotGeom { pts, norms, uvs, tris }
+}
+
+/// Computes live per-vertex smooth Phong + Blinn-Phong specular + Fresnel iridescent chrome lighting.
+fn shade_liquid_knot(m: &mut Meshes, model: &[[f32; 4]; 3], eye: [f32; 3], light1: [f32; 3], light2: [f32; 3], time: f32, pal: Palette) {
+    m.knot_cols.clear();
+    let l1 = norm3(light1);
+    let l2 = norm3(light2);
+    let ambient = pal.bg.lerp(pal.tertiary, 0.28);
+    for idx in 0..m.knot_pts.len() {
+        let wp = mul_point(model, m.knot_pts[idx]);
+        let wn = norm3(mul_mat3(model, m.knot_norms[idx]));
+        let view = norm3([eye[0] - wp[0], eye[1] - wp[1], eye[2] - wp[2]]);
+        let ndv = dot3(wn, view).clamp(0.0, 1.0);
+        let fresnel = (1.0 - ndv).powf(2.4);
+
+        let diff1 = dot3(wn, l1).max(0.0);
+        let diff2 = dot3(wn, l2).max(0.0);
+
+        let h1 = norm3([l1[0] + view[0], l1[1] + view[1], l1[2] + view[2]]);
+        let h2 = norm3([l2[0] + view[0], l2[1] + view[1], l2[2] + view[2]]);
+        let spec1 = dot3(wn, h1).max(0.0).powi(24);
+        let spec2 = dot3(wn, h2).max(0.0).powi(18);
+
+        let shift = m.knot_uv[idx] + time * 0.14 + fresnel * 0.35;
+        let base = gradient3(pal.primary, pal.secondary, pal.tertiary, shift);
+        let lit = ambient.lerp(base, (0.28 + diff1 * 0.62 + diff2 * 0.35).min(1.0));
+        let rimmed = lit.lerp(pal.primary.lerp(pal.highlight, 0.5), fresnel * 0.72);
+        let gloss = rimmed.lerp(pal.highlight, (spec1 * 0.85 + spec2 * 0.45).min(1.0));
+        m.knot_cols.push(gloss.lerp(Color::WHITE, (spec1 * 0.55).min(1.0)));
+    }
+}
+
+/// Builds a sleek thin 3D orbital halo ring.
+fn build_ring(segs: usize, sides: usize, major: f32, minor: f32, pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
+    let mut pts = Vec::with_capacity(segs * sides);
+    let mut cols = Vec::with_capacity(segs * sides);
+    let mut tris = Vec::with_capacity(segs * sides * 2);
+    for i in 0..segs {
+        let u = i as f32 / segs as f32;
+        let a = u * TAU;
+        let (sa, ca) = a.sin_cos();
+        let c = gradient3(pal.primary, pal.highlight, pal.secondary, u * 2.0);
+        for j in 0..sides {
+            let b = (j as f32 / sides as f32) * TAU;
+            let (sb, cb) = b.sin_cos();
+            let r = major + minor * cb;
+            pts.push([r * ca, minor * sb, r * sa]);
+            cols.push(c);
         }
     }
     for i in 0..segs {
@@ -245,7 +381,7 @@ fn build_torus_knot(segs: usize, sides: usize, p_twist: f32, q_twist: f32, pal: 
     (pts, tris, cols)
 }
 
-/// Builds an elongated faceted crystal (bipyramid) mesh.
+/// Builds an elongated faceted crystal mesh.
 fn build_crystal(rings: usize, pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
     let mut pts = Vec::with_capacity(rings + 2);
     let mut cols = Vec::with_capacity(rings + 2);
@@ -256,7 +392,7 @@ fn build_crystal(rings: usize, pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, V
     cols.push(pal.tertiary);
     for i in 0..rings {
         let a = (i as f32 / rings as f32) * TAU;
-        pts.push([a.cos() * 0.85, 0.0, a.sin() * 0.85]);
+        pts.push([a.cos() * 0.82, 0.0, a.sin() * 0.82]);
         cols.push(pal.primary.lerp(pal.secondary, i as f32 / rings as f32));
     }
     for i in 0..rings {
@@ -268,10 +404,10 @@ fn build_crystal(rings: usize, pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, V
     (pts, tris, cols)
 }
 
-/// Builds an icosahedron mesh for the glowing inner core.
-fn build_icosahedron(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
+/// Builds a subdivided geodesic icosphere (80 triangles) for the glowing inner core.
+fn build_geodesic(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
     let phi = (1.0 + 5.0f32.sqrt()) * 0.5;
-    let raw = [
+    let base_pts: Vec<[f32; 3]> = [
         [-1.0, phi, 0.0],
         [1.0, phi, 0.0],
         [-1.0, -phi, 0.0],
@@ -284,10 +420,11 @@ fn build_icosahedron(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>)
         [phi, 0.0, 1.0],
         [-phi, 0.0, -1.0],
         [-phi, 0.0, 1.0],
-    ];
-    let pts: Vec<[f32; 3]> = raw.into_iter().map(norm3).collect();
-    let cols: Vec<Color> = pts.iter().map(|p| pal.secondary.lerp(pal.highlight, (p[1] * 0.5 + 0.5).clamp(0.0, 1.0))).collect();
-    let tris = vec![
+    ]
+    .into_iter()
+    .map(norm3)
+    .collect();
+    let base_tris: [[usize; 3]; 20] = [
         [0, 11, 5],
         [0, 5, 1],
         [0, 1, 7],
@@ -309,10 +446,22 @@ fn build_icosahedron(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>)
         [8, 6, 7],
         [9, 8, 1],
     ];
+    let mut pts = base_pts;
+    let mut tris = Vec::with_capacity(80);
+    let mid = |a: [f32; 3], b: [f32; 3]| norm3([a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
+    for [a, b, c] in base_tris {
+        let ab = pts.len() as u32;
+        pts.push(mid(pts[a], pts[b]));
+        let bc = pts.len() as u32;
+        pts.push(mid(pts[b], pts[c]));
+        let ca = pts.len() as u32;
+        pts.push(mid(pts[c], pts[a]));
+        let (a, b, c) = (a as u32, b as u32, c as u32);
+        tris.extend([[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]);
+    }
+    let cols = pts.iter().map(|p| pal.secondary.lerp(pal.highlight, (p[1] * 0.5 + 0.5).clamp(0.0, 1.0))).collect();
     (pts, tris, cols)
 }
-
-const GRID: usize = 36;
 
 fn terrain_topology() -> Vec<[u32; 3]> {
     let mut tris = Vec::with_capacity((GRID - 1) * (GRID - 1) * 2);
@@ -329,97 +478,88 @@ fn terrain_topology() -> Vec<[u32; 3]> {
     tris
 }
 
-fn fill_terrain(pts: &mut Vec<[f32; 3]>, cols: &mut Vec<Color>, time: f32, amp: f32, burst: f32, pal: Palette) {
+fn fill_terrain(pts: &mut Vec<[f32; 3]>, cols: &mut Vec<Color>, time: f32, amp: f32, burst: f32, burst_r: f32, pal: Palette) {
     pts.clear();
     cols.clear();
-    let span = 38.0;
+    let span = 44.0;
     let half = span * 0.5;
     let step = span / (GRID - 1) as f32;
-    let dark_floor = pal.bg.lerp(pal.panel, 0.85);
     for gz in 0..GRID {
         let z = -half + gz as f32 * step;
         for gx in 0..GRID {
             let x = -half + gx as f32 * step;
             let r = (x * x + z * z).sqrt();
-            let w1 = (x * 0.34 + time * 1.8).sin() * (z * 0.31 - time * 1.4).cos();
-            let w2 = (r * 0.52 - time * 3.0).sin() * (1.0 / (1.0 + r * 0.06));
-            let pulse = (r * 0.9 - time * 7.5).sin() * burst * 0.95 * (1.0 / (1.0 + r * 0.1));
-            let y = -5.6 + (w1 * 1.35 + w2 * 1.25) * amp + pulse;
+            let w1 = (x * 0.30 + time * 1.65).sin() * (z * 0.28 - time * 1.35).cos();
+            let w2 = (r * 0.48 - time * 2.8).sin() / (1.0 + r * 0.055);
+            let ring_dist = (r - burst_r).abs();
+            let ring_wave = (-ring_dist * ring_dist * 0.14).exp() * burst * 1.6;
+            let y = -5.8 + (w1 * 1.25 + w2 * 1.15) * amp + ring_wave;
             pts.push([x, y, z]);
-            let h_norm = ((y + 7.6) / 4.2).clamp(0.0, 1.0);
-            let edge_fade = (1.0 - (r / 22.0).clamp(0.0, 1.0)).powf(0.8);
-            let peak = pal.tertiary.lerp(pal.primary, h_norm).lerp(pal.secondary, (w2 * 0.5 + 0.5) * 0.45);
-            let col = dark_floor.lerp(peak, (0.25 + h_norm * 0.75) * edge_fade);
-            cols.push(col);
+
+            // Smooth horizon fade + crest specular highlights + traveling shockwave ring glow.
+            let h_norm = ((y + 7.6) / 3.9).clamp(0.0, 1.0);
+            let fog = (1.0 - (r / 22.5).clamp(0.0, 1.0)).powf(1.35);
+            let crest = (h_norm - 0.55).max(0.0) * 2.2;
+            let base = pal.tertiary.lerp(pal.primary, h_norm).lerp(pal.secondary, (w2 * 0.5 + 0.5) * 0.42);
+            let lit = base.lerp(pal.highlight, (crest * 0.32 + ring_wave * 0.45).clamp(0.0, 0.9));
+            cols.push(pal.bg.lerp(lit, (0.14 + h_norm * 0.86) * fog));
         }
-    }
-}
-
-fn norm3(v: [f32; 3]) -> [f32; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-    [v[0] / l, v[1] / l, v[2] / l]
-}
-
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn gradient3(a: Color, b: Color, c: Color, t: f32) -> Color {
-    let t = t.rem_euclid(1.0);
-    if t < 1.0 / 3.0 {
-        a.lerp(b, t * 3.0)
-    } else if t < 2.0 / 3.0 {
-        b.lerp(c, (t - 1.0 / 3.0) * 3.0)
-    } else {
-        c.lerp(a, (t - 2.0 / 3.0) * 3.0)
     }
 }
 
 fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
     let pal = PALETTES[app.palette];
-    if app.meshes.is_none() {
-        let terrain_tris = terrain_topology();
-        let mut terrain_pts = Vec::with_capacity(GRID * GRID);
-        let mut terrain_cols = Vec::with_capacity(GRID * GRID);
-        fill_terrain(&mut terrain_pts, &mut terrain_cols, 0.0, app.wave_height, 0.0, pal);
-        let terrain = ui.add_mesh(terrain_pts.clone(), terrain_tris.clone());
-        ui.color_mesh(terrain, terrain_cols.clone());
-
-        let (k_pts, k_tris, k_cols) = build_torus_knot(72, 14, 2.0, 3.0, pal);
-        let knot_count = k_tris.len();
-        let knot = ui.add_mesh(k_pts, k_tris);
-        ui.color_mesh(knot, k_cols);
-
-        let (c_pts, c_tris, c_cols) = build_crystal(6, pal);
-        let crystal_count = c_tris.len();
-        let crystal = ui.add_mesh(c_pts, c_tris);
-        ui.color_mesh(crystal, c_cols);
-
-        let (o_pts, o_tris, o_cols) = build_icosahedron(pal);
-        let core_count = o_tris.len();
-        let core = ui.add_mesh(o_pts, o_tris);
-        ui.color_mesh(core, o_cols);
-
-        let (s_pts, s_tris, s_cols) = build_crystal(4, pal);
-        let shard_count = s_tris.len();
-        let shard = ui.add_mesh(s_pts, s_tris);
-        ui.color_mesh(shard, s_cols);
-
-        let total_tris = terrain_tris.len() + knot_count + core_count + crystal_count * 6 + shard_count * 16;
-        app.meshes = Some(Meshes { terrain, knot, crystal, core, shard, terrain_tris, terrain_pts, terrain_cols, total_tris });
-        app.applied_palette = app.palette;
-    } else if app.applied_palette != app.palette {
-        let meshes = app.meshes.as_ref().unwrap();
-        let (_, _, k_cols) = build_torus_knot(72, 14, 2.0, 3.0, pal);
-        ui.color_mesh(meshes.knot, k_cols);
-        let (_, _, c_cols) = build_crystal(6, pal);
-        ui.color_mesh(meshes.crystal, c_cols);
-        let (_, _, o_cols) = build_icosahedron(pal);
-        ui.color_mesh(meshes.core, o_cols);
-        let (_, _, s_cols) = build_crystal(4, pal);
-        ui.color_mesh(meshes.shard, s_cols);
-        app.applied_palette = app.palette;
+    if let Some(meshes) = &app.meshes {
+        if app.applied_palette != app.palette {
+            let (_, _, r_cols) = build_ring(72, 10, 5.2, 0.075, pal);
+            ui.color_mesh(meshes.ring, r_cols);
+            let (_, _, c_cols) = build_crystal(6, pal);
+            ui.color_mesh(meshes.crystal, c_cols);
+            let (_, _, o_cols) = build_geodesic(pal);
+            ui.color_mesh(meshes.core, o_cols);
+            let (_, _, s_cols) = build_crystal(4, pal);
+            ui.color_mesh(meshes.shard, s_cols);
+            app.applied_palette = app.palette;
+        }
+        return;
     }
+
+    let terrain_tris = terrain_topology();
+    let mut terrain_pts = Vec::with_capacity(GRID * GRID);
+    let mut terrain_cols = Vec::with_capacity(GRID * GRID);
+    fill_terrain(&mut terrain_pts, &mut terrain_cols, 0.0, app.wave_height, 0.0, 0.0, pal);
+    let terrain = ui.add_mesh(terrain_pts.clone(), terrain_tris.clone());
+    ui.color_mesh(terrain, terrain_cols.clone());
+
+    let KnotGeom { pts: knot_pts, norms: knot_norms, uvs: knot_uv, tris: k_tris } = build_torus_knot();
+    let knot_count = k_tris.len();
+    let knot_cols = vec![pal.primary; knot_pts.len()];
+    let knot = ui.add_mesh(knot_pts.clone(), k_tris);
+    ui.color_mesh(knot, knot_cols.clone());
+
+    let (r_pts, r_tris, r_cols) = build_ring(72, 10, 5.2, 0.075, pal);
+    let ring_count = r_tris.len();
+    let ring = ui.add_mesh(r_pts, r_tris);
+    ui.color_mesh(ring, r_cols);
+
+    let (c_pts, c_tris, c_cols) = build_crystal(6, pal);
+    let crystal_count = c_tris.len();
+    let crystal = ui.add_mesh(c_pts, c_tris);
+    ui.color_mesh(crystal, c_cols);
+
+    let (o_pts, o_tris, o_cols) = build_geodesic(pal);
+    let core_count = o_tris.len();
+    let core = ui.add_mesh(o_pts, o_tris);
+    ui.color_mesh(core, o_cols);
+
+    let (s_pts, s_tris, s_cols) = build_crystal(4, pal);
+    let shard_count = s_tris.len();
+    let shard = ui.add_mesh(s_pts, s_tris);
+    ui.color_mesh(shard, s_cols);
+
+    let total_tris = terrain_tris.len() + knot_count + ring_count * 2 + core_count + crystal_count * 6 + shard_count * 18;
+    app.meshes = Some(Meshes { terrain, knot, ring, crystal, core, shard, terrain_tris, terrain_pts, terrain_cols, knot_pts, knot_norms, knot_uv, knot_cols, total_tris });
+    app.applied_palette = app.palette;
 }
 
 fn step_simulation(app: &mut Showcase, ui: &mut Ui) {
@@ -428,25 +568,25 @@ fn step_simulation(app: &mut Showcase, ui: &mut Ui) {
     app.last_tick = now;
 
     let fps = 1.0 / real_dt;
-    app.fps_smooth = app.fps_smooth * 0.9 + fps * 0.1;
-    app.frame_ms_smooth = app.frame_ms_smooth * 0.9 + (real_dt * 1000.0) * 0.1;
+    app.fps_smooth = app.fps_smooth * 0.92 + fps * 0.08;
+    app.frame_ms_smooth = app.frame_ms_smooth * 0.92 + (real_dt * 1000.0) * 0.08;
 
     if !app.paused {
         let dt = real_dt * app.speed;
         app.sim_time += dt;
         if app.auto_orbit {
-            app.cam_yaw += dt * 0.34;
+            app.cam_yaw += dt * 0.28;
         }
     }
-    app.burst_energy = (app.burst_energy - real_dt * 1.35).max(0.0);
+    app.burst_energy = (app.burst_energy - real_dt * 1.15).max(0.0);
+    app.burst_radius += real_dt * 18.0;
 
-    // Update particles and shockwave ripples even while 3D pause is active.
     for spark in &mut app.sparks {
         spark.age += real_dt;
         spark.x += spark.vx * real_dt;
         spark.y += spark.vy * real_dt;
-        spark.vx *= 1.0 - 1.8 * real_dt;
-        spark.vy = spark.vy * (1.0 - 1.5 * real_dt) + 120.0 * real_dt;
+        spark.vx *= 1.0 - 1.9 * real_dt;
+        spark.vy = spark.vy * (1.0 - 1.6 * real_dt) + 95.0 * real_dt;
     }
     app.sparks.retain(|s| s.age < s.life);
 
@@ -458,27 +598,16 @@ fn step_simulation(app: &mut Showcase, ui: &mut Ui) {
     for (_, age) in &mut app.trail {
         *age += real_dt;
     }
-    app.trail.retain(|(_, age)| *age < 0.34);
+    app.trail.retain(|(_, age)| *age < 0.36);
     if let Some(ptr) = ui.pointer() {
         let cur = [ptr.x, ptr.y];
-        let should_push = app.trail.last().is_none_or(|(p, _)| (p[0] - cur[0]).hypot(p[1] - cur[1]) >= 8.0);
+        let should_push = app.trail.last().is_none_or(|(p, _)| (p[0] - cur[0]).hypot(p[1] - cur[1]) >= 9.0);
         if should_push {
             app.trail.push((cur, 0.0));
-            if app.trail.len() > 28 {
+            if app.trail.len() > 26 {
                 app.trail.remove(0);
             }
         }
-    }
-
-    // Update animated 3D wave terrain mesh.
-    let pal = PALETTES[app.palette];
-    let time = app.sim_time;
-    let amp = if app.waves_on { app.wave_height } else { 0.08 };
-    let burst = app.burst_energy;
-    if let Some(m) = app.meshes.as_mut() {
-        fill_terrain(&mut m.terrain_pts, &mut m.terrain_cols, time, amp, burst, pal);
-        ui.set_mesh(m.terrain, m.terrain_pts.clone(), m.terrain_tris.clone());
-        ui.color_mesh(m.terrain, m.terrain_cols.clone());
     }
 }
 
@@ -490,88 +619,98 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
 
     ensure_meshes(app, ui);
     step_simulation(app, ui);
-
-    // Request continuous smooth frames.
     ui.wake_after(Duration::from_millis(8));
 
-    // Keyboard shortcuts.
     if ui.key(Key::Space, Mods::NONE) {
         app.paused = !app.paused;
     }
     if ui.key(Key::Char('b'), Mods::NONE) || ui.key(Key::Char('B'), Mods::NONE) {
-        let (cx, cy) = (app.viewport_w * 0.5, app.viewport_h * 0.5);
-        app.spawn_burst(cx, cy, 48, true);
+        app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 52, true);
     }
     if ui.key(Key::Char('w'), Mods::NONE) || ui.key(Key::Char('W'), Mods::NONE) {
         app.wireframe = !app.wireframe;
     }
 
     let time = app.sim_time;
-    let total_tris = app.meshes.as_ref().unwrap().total_tris;
-    let meshes = app.meshes.as_ref().unwrap();
+    let (px_norm, py_norm) = ui.pointer().map(|p| ((p.x / app.viewport_w.max(1.0) - 0.5) * 2.0, (p.y / app.viewport_h.max(1.0) - 0.5) * 2.0)).unwrap_or((0.0, 0.0));
 
-    // Pointer parallax subtly tilts the camera look target.
-    let (px_norm, py_norm) = ui
-        .pointer()
-        .map(|p| ((p.x / app.viewport_w.max(1.0) - 0.5) * 2.0, (p.y / app.viewport_h.max(1.0) - 0.5) * 2.0))
-        .unwrap_or((0.0, 0.0));
+    let pitch = (app.cam_pitch + (time * 0.42).sin() * 0.055).clamp(-0.30, 1.10);
+    let dist = app.cam_dist - app.burst_energy * 0.9;
+    let eye = [app.cam_yaw.cos() * pitch.cos() * dist, pitch.sin() * dist + 2.0, app.cam_yaw.sin() * pitch.cos() * dist];
+    let target = [px_norm * 1.25, -0.35 - py_norm * 0.85, 0.0];
+    let light1 = [(time * 0.85).cos() * 0.85, 0.95, (time * 0.85).sin() * 0.85];
+    let light2 = [-(time * 0.6).cos() * 0.75, -0.35, -(time * 0.6).sin() * 0.75];
+    let camera = Camera::look_at(eye, target).fov(50.0).depth_range(0.5, 240.0).light_from(light1);
 
-    let pitch = (app.cam_pitch + (time * 0.45).sin() * 0.06).clamp(-0.35, 1.15);
-    let dist = app.cam_dist - app.burst_energy * 1.1;
-    let eye = [app.cam_yaw.cos() * pitch.cos() * dist, pitch.sin() * dist + 2.2, app.cam_yaw.sin() * pitch.cos() * dist];
-    let target = [px_norm * 1.4, -0.4 - py_norm * 0.9, 0.0];
-    let light_dir = [(time * 0.9).cos() * 0.7, 0.95, (time * 0.9).sin() * 0.7];
-    let camera = Camera::look_at(eye, target).fov(52.0).depth_range(0.5, 220.0).light_from(light_dir);
+    let knot_bob = (time * 1.45).sin() * 0.52 + 1.15;
+    let knot_scale = 1.0 + app.burst_energy * 0.13;
+    let knot_mat = transform_3x4([0.0, knot_bob, 0.0], [time * 0.58, time * 0.82, time * 0.36], knot_scale);
 
-    // Build 3D scene instances.
-    let mut instances: Vec<MeshInstance> = Vec::with_capacity(28);
+    // Update animated 3D terrain + live liquid-chrome per-vertex specular shading on the centerpiece.
+    let amp = if app.waves_on { app.wave_height } else { 0.06 };
+    let (terrain_m, knot_m, ring_m, crystal_m, core_m, shard_m, total_tris) = {
+        let m = app.meshes.as_mut().unwrap();
+        fill_terrain(&mut m.terrain_pts, &mut m.terrain_cols, time, amp, app.burst_energy, app.burst_radius, pal);
+        ui.set_mesh(m.terrain, m.terrain_pts.clone(), m.terrain_tris.clone());
+        ui.color_mesh(m.terrain, m.terrain_cols.clone());
 
-    // 1. Undulating 3D wave terrain floor.
-    let terrain_inst = if app.wireframe { meshes.terrain.filled(Color::WHITE).outlined(pal.wire.with_alpha(0.28)) } else { meshes.terrain.filled(Color::WHITE) };
+        shade_liquid_knot(m, &knot_mat, eye, light1, light2, time, pal);
+        ui.color_mesh(m.knot, m.knot_cols.clone());
+        (m.terrain, m.knot, m.ring, m.crystal, m.core, m.shard, m.total_tris)
+    };
+
+    // Assemble 3D scene instances.
+    let mut instances: Vec<MeshInstance> = Vec::with_capacity(32);
+
+    // 1. Undulating horizon terrain (unlit vertex-colored crests + subtle wireframe).
+    let terrain_inst = if app.wireframe { terrain_m.filled(Color::WHITE).outlined(pal.wire.with_alpha(0.30)) } else { terrain_m.filled(Color::WHITE).outlined(pal.wire.with_alpha(0.10)) };
     instances.push(terrain_inst);
 
-    // 2. Central spinning 3D torus knot sculpture.
-    let knot_bob = (time * 1.6).sin() * 0.55 + 1.1;
-    let knot_scale = 1.0 + app.burst_energy * 0.14;
-    let knot_mat = transform_3x4([0.0, knot_bob, 0.0], [time * 0.65, time * 0.9, time * 0.4], knot_scale);
-    let mut knot_inst = meshes.knot.filled(Color::WHITE).transform(knot_mat).one_sided();
+    // 2. Smooth Phong/Fresnel liquid-chrome 3D torus knot (.unlit() preserves exact smooth vertex shading!).
+    let mut knot_inst = knot_m.filled(Color::WHITE).transform(knot_mat).unlit().one_sided();
     if app.wireframe {
         knot_inst = knot_inst.outlined(pal.highlight.with_alpha(0.32));
     }
     instances.push(knot_inst);
 
-    // 3. Counter-rotating inner glowing icosahedron core.
-    let core_scale = 1.25 + (time * 3.8).sin() * 0.14 + app.burst_energy * 0.25;
-    let core_mat = transform_3x4([0.0, knot_bob, 0.0], [-time * 1.4, -time * 1.9, time * 0.8], core_scale);
-    instances.push(meshes.core.filled(Color::WHITE).outlined(pal.highlight.with_alpha(0.75)).transform(core_mat).one_sided());
+    // 3. Dual intersecting gyroscope halo rings orbiting the sculpture.
+    let ring1_mat = transform_3x4([0.0, knot_bob, 0.0], [0.55 + time * 0.4, time * 0.7, 0.25], 1.0 + app.burst_energy * 0.08);
+    let ring2_mat = transform_3x4([0.0, knot_bob, 0.0], [-0.7 - time * 0.35, -time * 0.55, 0.85], 1.18 + app.burst_energy * 0.12);
+    instances.push(ring_m.filled(Color::WHITE).transform(ring1_mat).unlit().one_sided());
+    instances.push(ring_m.filled(Color::WHITE).transform(ring2_mat).unlit().one_sided());
 
-    // 4. Six orbiting faceted 3D crystals (track their positions for 3D HUD tags!).
+    // 4. Pulsing glowing geodesic core inside the knot.
+    let core_scale = 1.18 + (time * 3.4).sin() * 0.12 + app.burst_energy * 0.24;
+    let core_mat = transform_3x4([0.0, knot_bob, 0.0], [-time * 1.2, -time * 1.7, time * 0.7], core_scale);
+    instances.push(core_m.filled(Color::WHITE).outlined(pal.highlight.with_alpha(0.55)).transform(core_mat).one_sided());
+
+    // 5. Six orbiting faceted crystals tracked by projected 3D HUD reticles.
     let mut orb_positions = [[0.0f32; 3]; 6];
     for (i, slot) in orb_positions.iter_mut().enumerate() {
         let frac = i as f32 / 6.0;
-        let angle = time * (0.72 + (i % 2) as f32 * 0.18) + frac * TAU;
-        let radius = 7.4 + (time * 1.3 + frac * TAU).sin() * 0.9 + app.burst_energy * 0.7;
-        let y = 1.3 + (angle * 2.0 + time).sin() * 2.2;
+        let angle = time * (0.65 + (i % 2) as f32 * 0.16) + frac * TAU;
+        let radius = 7.8 + (time * 1.2 + frac * TAU).sin() * 0.85 + app.burst_energy * 0.65;
+        let y = 1.4 + (angle * 2.0 + time).sin() * 2.1;
         let pos = [angle.cos() * radius, y, angle.sin() * radius];
         *slot = pos;
-        let mat = transform_3x4(pos, [time * 1.7 + frac * 4.0, -angle * 1.5, time * 1.1], 0.78 + 0.15 * (time * 3.0 + i as f32).sin());
-        let mut c_inst = meshes.crystal.filled(Color::WHITE).transform(mat).one_sided();
+        let mat = transform_3x4(pos, [time * 1.5 + frac * 4.0, -angle * 1.4, time * 0.9], 0.74 + 0.14 * (time * 2.8 + i as f32).sin());
+        let mut c_inst = crystal_m.filled(Color::WHITE).transform(mat).one_sided();
         if app.wireframe {
             c_inst = c_inst.outlined(pal.primary.with_alpha(0.6));
         }
         instances.push(c_inst);
     }
 
-    // 5. Sixteen sweeping outer halo shards forming a tilted 3D ring.
-    for i in 0..16 {
-        let frac = i as f32 / 16.0;
-        let angle = -time * 0.28 + frac * TAU;
-        let r = 13.8 + (frac * TAU * 3.0 + time).sin() * 0.8;
+    // 6. Eighteen distant horizon shards forming a tilted luminous ring.
+    for i in 0..18 {
+        let frac = i as f32 / 18.0;
+        let angle = -time * 0.22 + frac * TAU;
+        let r = 14.5 + (frac * TAU * 3.0 + time).sin() * 0.9;
         let x = angle.cos() * r;
         let z = angle.sin() * r;
-        let y = 1.8 + x * 0.22 + (time * 1.5 + i as f32).sin() * 0.7;
-        let mat = transform_3x4([x, y, z], [time * 0.8 + i as f32, angle, time * 1.2], 0.42);
-        instances.push(meshes.shard.filled(Color::WHITE).outlined(pal.secondary.with_alpha(0.4)).transform(mat).one_sided());
+        let y = 1.6 + x * 0.20 + (time * 1.3 + i as f32).sin() * 0.65;
+        let mat = transform_3x4([x, y, z], [time * 0.7 + i as f32, angle, time * 1.0], 0.36);
+        instances.push(shard_m.filled(Color::WHITE).outlined(pal.secondary.with_alpha(0.32)).transform(mat).one_sided());
     }
 
     // === FULL-WINDOW STACK ===
@@ -588,67 +727,76 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     }
     if let Some((delta, start)) = ui.drag_delta(&scene_box, [app.cam_yaw, app.cam_pitch, 0.0, 0.0]) {
         app.cam_yaw = start[0] - delta.x * 0.008;
-        app.cam_pitch = (start[1] + delta.y * 0.006).clamp(-0.32, 1.12);
+        app.cam_pitch = (start[1] + delta.y * 0.006).clamp(-0.28, 1.08);
     }
     if let Some([_, dy]) = ui.wheel_delta(&scene_box) {
-        app.cam_dist = (app.cam_dist - dy * 0.035).clamp(11.0, 44.0);
+        app.cam_dist = (app.cam_dist - dy * 0.035).clamp(11.0, 42.0);
     }
     if scene_box.clicked
         && let Some(ptr) = ui.pointer()
     {
-        app.spawn_burst(ptr.x - scene_box.rect.x, ptr.y - scene_box.rect.y, 28, false);
+        app.spawn_burst(ptr.x - scene_box.rect.x, ptr.y - scene_box.rect.y, 32, false);
     }
 
-    // Layer 1: Atmospheric Floating Radial Glow Orbs
+    // Layer 1: Atmospheric Parallax Bokeh & Radial Glow Orbs
     let (w, h) = (app.viewport_w, app.viewport_h);
-    let orb1_x = w * (0.18 + 0.08 * (time * 0.55).sin());
-    let orb1_y = h * (0.22 + 0.09 * (time * 0.43).cos());
-    ui.el()
-        .place(Align::Start)
-        .offset(orb1_x - 160.0, orb1_y - 160.0)
-        .size(320.0, 320.0)
-        .gradient_around(&[(0.0, pal.primary.with_alpha(0.16)), (0.55, pal.primary.with_alpha(0.05)), (1.0, Color::NONE)])
-        .show();
+    draw_ambient_bokeh(ui, app, w, h, px_norm, py_norm, pal);
 
-    let orb2_x = w * (0.82 + 0.07 * (time * 0.48 + 1.4).cos());
-    let orb2_y = h * (0.68 + 0.08 * (time * 0.62).sin());
-    ui.el()
-        .place(Align::Start)
-        .offset(orb2_x - 180.0, orb2_y - 180.0)
-        .size(360.0, 360.0)
-        .gradient_around(&[(0.0, pal.secondary.with_alpha(0.17)), (0.55, pal.secondary.with_alpha(0.05)), (1.0, Color::NONE)])
-        .show();
-
-    // Layer 2: Flowing Glowing 2D Bezier Energy Ribbons
+    // Layer 2: Exact-Derivative Smooth Cubic Bezier Energy Ribbons
     draw_energy_ribbons(ui, w, h, time, app.burst_energy, pal);
 
-    // Layer 3: Projected 3D HUD Reticles & Live Coordinate Tags on Orbiting Crystals
+    // Layer 3: Projected 3D HUD Reticles & Live Altitude Tags (isolated container so dynamic child count never shifts HUD IDs)
+    ui.el().flow(Flow::Stack).grow().key("layer_3d_tags").open();
     if app.tags_on {
         draw_3d_tags(ui, &camera, scene_box.rect, &orb_positions, time, pal);
     }
+    ui.close();
 
-    // Layer 4: Interactive Shockwave Ripples, Sparks, and Pointer Trail
+    // Layer 4: Shockwaves, Sparks & Tapered Centripetal Catmull-Rom Cursor Ribbon
+    ui.el().flow(Flow::Stack).grow().key("layer_fx").open();
     draw_particles_and_trail(ui, app, pal);
+    ui.close();
 
-    // Layer 5: Translucent Glassmorphic HUD Overlay
+    // Layer 5: Minimal Gallery-Grade Translucent HUD (stable keyed container so buttons/sliders never shift IDs mid-click)
+    ui.el().flow(Flow::Stack).grow().key("layer_hud").open();
     draw_hud(ui, app, pal, total_tris);
+    ui.close();
 
     ui.close();
+}
+
+fn draw_ambient_bokeh(ui: &mut Ui, app: &Showcase, w: f32, h: f32, px_norm: f32, py_norm: f32, pal: Palette) {
+    let time = app.sim_time;
+    let cols = [pal.primary, pal.secondary, pal.tertiary];
+    for b in &app.bokeh {
+        let drift_x = (time * b.speed + b.phase).sin() * 28.0 * b.depth - px_norm * 24.0 * b.depth;
+        let drift_y = (time * b.speed * 0.78 + b.phase).cos() * 22.0 * b.depth - py_norm * 18.0 * b.depth;
+        let cx = b.nx * w + drift_x;
+        let cy = b.ny * h + drift_y;
+        let breathe = 0.65 + 0.35 * (time * 1.4 + b.phase).sin();
+        let col = cols[b.slot];
+        let d = b.radius * 2.0;
+        ui.el()
+            .place(Align::Start)
+            .offset(cx - b.radius, cy - b.radius)
+            .size(d, d)
+            .gradient_around(&[(0.0, col.with_alpha(0.095 * breathe)), (0.55, col.with_alpha(0.03 * breathe)), (1.0, Color::NONE)])
+            .show();
+    }
 }
 
 fn draw_energy_ribbons(ui: &mut Ui, w: f32, h: f32, time: f32, burst: f32, pal: Palette) {
     let ribbon_colors = [pal.primary, pal.secondary, pal.tertiary];
     for (idx, &col) in ribbon_colors.iter().enumerate() {
         let fi = idx as f32;
-        let base_y = h * (0.76 + fi * 0.055);
-        let amp = (28.0 + fi * 10.0) * (1.0 + burst * 0.55);
-        let speed = 1.15 + fi * 0.35;
-        let phase = time * speed + fi * 1.9;
-        let k1 = TAU * 1.5;
-        let k2 = TAU * 3.1;
+        let base_y = h * (0.79 + fi * 0.048);
+        let amp = (24.0 + fi * 9.0) * (1.0 + burst * 0.55);
+        let speed = 1.05 + fi * 0.32;
+        let phase = time * speed + fi * 2.1;
+        let (k1, k2) = (TAU * 1.4, TAU * 2.9);
         let sample = |u: f32| -> (f32, f32) {
-            let y = base_y + (u * k1 + phase).sin() * amp + (u * k2 - phase * 1.3).cos() * (amp * 0.35);
-            let dy_du = (u * k1 + phase).cos() * (amp * k1) - (u * k2 - phase * 1.3).sin() * (amp * 0.35 * k2);
+            let y = base_y + (u * k1 + phase).sin() * amp + (u * k2 - phase * 1.25).cos() * (amp * 0.32);
+            let dy_du = (u * k1 + phase).cos() * (amp * k1) - (u * k2 - phase * 1.25).sin() * (amp * 0.32 * k2);
             (y, dy_du)
         };
         let mut path = Path::new();
@@ -659,19 +807,13 @@ fn draw_energy_ribbons(ui: &mut Ui, w: f32, h: f32, time: f32, burst: f32, pal: 
         path.move_to(0.0, y0);
         for s in 1..=steps {
             let u1 = s as f32 * du;
-            let x0 = (s - 1) as f32 * dx;
-            let x1 = s as f32 * dx;
+            let (x0, x1) = ((s - 1) as f32 * dx, s as f32 * dx);
             let (y1, dy1) = sample(u1);
-            // Exact cubic Hermite -> Bezier using true wave derivatives.
-            let c1x = x0 + dx / 3.0;
-            let c1y = y0 + dy0 * (du / 3.0);
-            let c2x = x1 - dx / 3.0;
-            let c2y = y1 - dy1 * (du / 3.0);
-            path.cubic_to(c1x, c1y, c2x, c2y, x1, y1);
+            path.cubic_to(x0 + dx / 3.0, y0 + dy0 * (du / 3.0), x1 - dx / 3.0, y1 - dy1 * (du / 3.0), x1, y1);
             (y0, dy0) = (y1, dy1);
         }
-        ui.el().place(Align::Start).size(w, h).outline(&path, 5.5, col.with_alpha(0.14)).show();
-        ui.el().place(Align::Start).size(w, h).outline(&path, 1.8, col.with_alpha(0.62)).show();
+        ui.el().place(Align::Start).size(w, h).outline(&path, 5.5, col.with_alpha(0.11)).show();
+        ui.el().place(Align::Start).size(w, h).outline(&path, 1.5, col.with_alpha(0.55)).show();
     }
 }
 
@@ -679,32 +821,29 @@ fn draw_3d_tags(ui: &mut Ui, camera: &Camera, rect: taut::Rect, orbs: &[[f32; 3]
     let t = ui.theme;
     for (i, &pos) in orbs.iter().enumerate() {
         let Some(screen) = camera.project(pos, rect) else { continue };
-        let sx = screen.x - rect.x;
-        let sy = screen.y - rect.y;
-        if sx < 40.0 || sx > rect.w - 140.0 || sy < 72.0 || sy > rect.h - 90.0 {
+        let (sx, sy) = (screen.x - rect.x, screen.y - rect.y);
+        if sx < 44.0 || sx > rect.w - 130.0 || sy < 74.0 || sy > rect.h - 105.0 {
             continue;
         }
-        let pulse = 0.55 + 0.45 * (time * 3.4 + i as f32).sin();
+        let pulse = 0.55 + 0.45 * (time * 3.2 + i as f32).sin();
         let accent = if i % 2 == 0 { pal.primary } else { pal.secondary };
-        // Rotating diamond reticle around the 3D crystal
         let mut ret = Path::new();
-        let r = 11.0 + pulse * 3.0;
-        ret.move_to(18.0, 18.0 - r).line_to(18.0 + r, 18.0).line_to(18.0, 18.0 + r).line_to(18.0 - r, 18.0).close();
-        ui.el().place(Align::Start).offset(sx - 18.0, sy - 18.0).size(36.0, 36.0).outline(&ret, 1.4, accent.with_alpha(0.82)).show();
+        let r = 10.0 + pulse * 2.5;
+        ret.circle(18.0, 18.0, r);
+        ui.el().place(Align::Start).offset(sx - 18.0, sy - 18.0).size(36.0, 36.0).outline(&ret, 1.2, accent.with_alpha(0.75)).show();
 
-        // Compact floating coordinate tag
         ui.row()
             .place(Align::Start)
-            .offset(sx + 16.0, sy - 11.0)
-            .pad((7.0, 3.0))
+            .offset(sx + 15.0, sy - 10.0)
+            .pad((7.0, 2.5))
             .gap(5.0)
             .align(Align::Start, Align::Center)
-            .fill(pal.panel.with_alpha(0.76))
-            .border(accent.with_alpha(0.55), 1.0)
-            .radius(5.0)
+            .fill(pal.panel.with_alpha(0.70))
+            .border(accent.with_alpha(0.45), 1.0)
+            .radius(999.0)
             .open();
-        ui.el().size(6.0, 6.0).radius(3.0).fill(accent.with_alpha(0.5 + 0.5 * pulse)).show();
-        ui.text(&format!("ORB-0{}  {:.1}m", i + 1, pos[1] + 5.6), t.small_font.mono(), Color::WHITE.with_alpha(0.92));
+        ui.el().size(5.0, 5.0).radius(2.5).fill(accent.with_alpha(0.55 + 0.45 * pulse)).show();
+        ui.text(&format!("0{} · {:.1}m", i + 1, pos[1] + 5.8), t.small_font.mono(), Color::WHITE.with_alpha(0.88));
         ui.close();
     }
 }
@@ -712,7 +851,6 @@ fn draw_3d_tags(ui: &mut Ui, camera: &Camera, rect: taut::Rect, orbs: &[[f32; 3]
 fn draw_particles_and_trail(ui: &mut Ui, app: &Showcase, pal: Palette) {
     let (w, h) = (app.viewport_w, app.viewport_h);
 
-    // Expanding shockwave ripples
     for r in &app.ripples {
         if r.age < 0.0 {
             continue;
@@ -720,74 +858,87 @@ fn draw_particles_and_trail(ui: &mut Ui, app: &Showcase, pal: Palette) {
         let u = (r.age / 1.15).clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - u).powi(3);
         let rad = 12.0 + ease * r.max_r;
-        let alpha = (1.0 - u).powi(2) * 0.85;
+        let alpha = (1.0 - u).powi(2) * 0.82;
         let mut ring = Path::new();
         ring.circle(r.x, r.y, rad);
-        ui.el().place(Align::Start).size(w, h).outline(&ring, 2.0 + (1.0 - u) * 3.5, r.color.with_alpha(alpha)).show();
+        ui.el().place(Align::Start).size(w, h).outline(&ring, 1.8 + (1.0 - u) * 3.2, r.color.with_alpha(alpha)).show();
     }
 
-    // Physics spark particles with glow halos
     for s in &app.sparks {
         let u = (s.age / s.life).clamp(0.0, 1.0);
         let alpha = (1.0 - u).powf(1.4);
         let sz = s.size * (1.0 - u * 0.55);
-        let glow = sz * 3.2;
-        ui.el()
-            .place(Align::Start)
-            .offset(s.x - glow * 0.5, s.y - glow * 0.5)
-            .size(glow, glow)
-            .gradient_around(&[(0.0, s.color.with_alpha(alpha * 0.65)), (1.0, Color::NONE)])
-            .show();
+        let glow = sz * 3.4;
+        ui.el().place(Align::Start).offset(s.x - glow * 0.5, s.y - glow * 0.5).size(glow, glow).gradient_around(&[(0.0, s.color.with_alpha(alpha * 0.65)), (1.0, Color::NONE)]).show();
         ui.el().place(Align::Start).offset(s.x - sz * 0.5, s.y - sz * 0.5).size(sz, sz).radius(sz * 0.5).fill(Color::WHITE.with_alpha(alpha)).show();
     }
 
-    // True C1 centripetal Catmull-Rom cubic Bezier pointer trail (zero straight-line polylines)
+    // Tapered C1 centripetal Catmull-Rom cubic Bezier cursor ribbon: fades and widens smoothly toward the tip.
     let mut pts: Vec<[f32; 2]> = app.trail.iter().map(|(p, _)| *p).collect();
     if let Some(ptr) = ui.pointer() {
         let cur = [ptr.x, ptr.y];
         if pts.last().is_some_and(|p| (p[0] - cur[0]).hypot(p[1] - cur[1]) > 1.5) {
             pts.push(cur);
         }
+        // Subtle precision halo around cursor
+        let halo_r = 16.0 + (app.sim_time * 3.5).sin() * 2.0;
+        let mut halo = Path::new();
+        halo.circle(cur[0], cur[1], halo_r);
+        ui.el().place(Align::Start).size(w, h).outline(&halo, 1.1, pal.primary.with_alpha(0.32)).show();
     }
     if pts.len() >= 2 {
-        let mut tp = Path::new();
-        smooth_catmull_rom(&mut tp, &pts);
-        ui.el().place(Align::Start).size(w, h).outline(&tp, 7.0, pal.primary.with_alpha(0.20)).show();
-        ui.el().place(Align::Start).size(w, h).outline(&tp, 2.4, pal.highlight.with_alpha(0.82)).show();
+        let segs = catmull_rom_cubics(&pts);
+        let total = segs.len().max(1);
+        let bands = 4.min(total);
+        for b in 0..bands {
+            let start = (b * total) / bands;
+            let end = ((b + 1) * total) / bands;
+            if start >= end {
+                continue;
+            }
+            let frac = (b + 1) as f32 / bands as f32;
+            let mut sub = Path::new();
+            let first = segs[start];
+            sub.move_to(first[0][0], first[0][1]);
+            for seg in &segs[start..end] {
+                sub.cubic_to(seg[1][0], seg[1][1], seg[2][0], seg[2][1], seg[3][0], seg[3][1]);
+            }
+            let glow_w = 2.0 + frac * 7.5;
+            let core_w = 0.7 + frac * 2.1;
+            let tint = pal.secondary.lerp(pal.primary, frac);
+            ui.el().place(Align::Start).size(w, h).outline(&sub, glow_w, tint.with_alpha(0.06 + frac * 0.16)).show();
+            ui.el().place(Align::Start).size(w, h).outline(&sub, core_w, pal.highlight.with_alpha(0.18 + frac * 0.72)).show();
+        }
     }
 }
 
-/// Converts sampled points into a continuous C1 centripetal Catmull-Rom cubic Bezier spline.
-fn smooth_catmull_rom(path: &mut Path, pts: &[[f32; 2]]) {
+/// Converts sampled points into continuous C1 centripetal Catmull-Rom cubic Bezier segments `[p1, c1, c2, p2]`.
+fn catmull_rom_cubics(pts: &[[f32; 2]]) -> Vec<[[f32; 2]; 4]> {
     let n = pts.len();
+    let mut out = Vec::with_capacity(n.saturating_sub(1));
     if n < 2 {
-        return;
+        return out;
     }
-    path.move_to(pts[0][0], pts[0][1]);
     if n == 2 {
-        let mid = [(pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5];
-        path.quad_to(mid[0], mid[1], pts[1][0], pts[1][1]);
-        return;
+        let (a, b) = (pts[0], pts[1]);
+        let c1 = [a[0] + (b[0] - a[0]) / 3.0, a[1] + (b[1] - a[1]) / 3.0];
+        let c2 = [b[0] - (b[0] - a[0]) / 3.0, b[1] - (b[1] - a[1]) / 3.0];
+        out.push([a, c1, c2, b]);
+        return out;
     }
     let dt_half = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]).max(1e-3).sqrt();
     for i in 0..(n - 1) {
         let p0 = if i == 0 { [2.0 * pts[0][0] - pts[1][0], 2.0 * pts[0][1] - pts[1][1]] } else { pts[i - 1] };
-        let p1 = pts[i];
-        let p2 = pts[i + 1];
+        let (p1, p2) = (pts[i], pts[i + 1]);
         let p3 = if i + 2 < n { pts[i + 2] } else { [2.0 * pts[n - 1][0] - pts[n - 2][0], 2.0 * pts[n - 1][1] - pts[n - 2][1]] };
-
-        let t01 = dt_half(p0, p1);
-        let t12 = dt_half(p1, p2);
-        let t23 = dt_half(p2, p3);
-
-        // Non-uniform centripetal Catmull-Rom tangents scaled to [0, t12] -> cubic Bezier control points.
+        let (t01, t12, t23) = (dt_half(p0, p1), dt_half(p1, p2), dt_half(p2, p3));
         let m1x = (p2[0] - p1[0]) + t12 * ((p1[0] - p0[0]) / t01 - (p2[0] - p0[0]) / (t01 + t12));
         let m1y = (p2[1] - p1[1]) + t12 * ((p1[1] - p0[1]) / t01 - (p2[1] - p0[1]) / (t01 + t12));
         let m2x = (p2[0] - p1[0]) + t12 * ((p3[0] - p2[0]) / t23 - (p3[0] - p1[0]) / (t12 + t23));
         let m2y = (p2[1] - p1[1]) + t12 * ((p3[1] - p2[1]) / t23 - (p3[1] - p1[1]) / (t12 + t23));
-
-        path.cubic_to(p1[0] + m1x / 3.0, p1[1] + m1y / 3.0, p2[0] - m2x / 3.0, p2[1] - m2y / 3.0, p2[0], p2[1]);
+        out.push([p1, [p1[0] + m1x / 3.0, p1[1] + m1y / 3.0], [p2[0] - m2x / 3.0, p2[1] - m2y / 3.0], p2]);
     }
+    out
 }
 
 fn draw_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, total_tris: usize) {
@@ -795,122 +946,85 @@ fn draw_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, total_tris: usize) {
     let time = app.sim_time;
 
     // === TOP FLOATING BAR ===
-    ui.row()
-        .w(Length::Grow(1.0))
-        .place((Align::Start, Align::Start))
-        .pad((16.0, 14.0))
-        .gap(10.0)
-        .align(Align::Start, Align::Center)
-        .open();
+    ui.row().w(Length::Grow(1.0)).place((Align::Start, Align::Start)).pad((18.0, 14.0)).gap(10.0).align(Align::Start, Align::Center).open();
 
-    // Brand + Live Telemetry Pill
-    ui.row()
-        .pad((14.0, 9.0))
-        .gap(12.0)
-        .align(Align::Start, Align::Center)
-        .fill(pal.panel.with_alpha(0.78))
-        .border(pal.primary.with_alpha(0.45), 1.0)
-        .radius(12.0)
-        .shadow(16.0)
-        .open();
+    // Clean minimal brand + telemetry pill
+    ui.row().pad((14.0, 8.0)).gap(12.0).align(Align::Start, Align::Center).fill(pal.panel.with_alpha(0.72)).border(Color::WHITE.with_alpha(0.14), 1.0).radius(999.0).shadow(16.0).open();
 
-    // Animated pulsing orb badge
-    let pulse = 0.5 + 0.5 * (time * 4.2).sin();
-    ui.el()
-        .size(12.0, 12.0)
-        .radius(6.0)
-        .gradient_around(&[(0.0, pal.highlight), (0.6, pal.primary), (1.0, pal.primary.with_alpha(0.25 + 0.55 * pulse))])
-        .show();
+    let pulse = 0.5 + 0.5 * (time * 3.8).sin();
+    ui.el().size(10.0, 10.0).radius(5.0).gradient_around(&[(0.0, pal.highlight), (0.55, pal.primary), (1.0, pal.primary.with_alpha(0.25 + 0.6 * pulse))]).show();
 
-    ui.column().gap(1.0).open();
-    ui.text("TAUT LIVE 3D & MOTION", t.font.bold(), Color::WHITE);
-    ui.text("Zero deps · Multi-core 3D + Vector FX · Drag to orbit · Click to burst", t.small_font, Color::WHITE.with_alpha(0.65));
-    ui.close();
-
-    stat_chip(ui, "FPS", &format!("{:.0}", app.fps_smooth), pal.primary);
-    stat_chip(ui, "FRAME", &format!("{:.1} ms", app.frame_ms_smooth), pal.secondary);
-    stat_chip(ui, "3D TRIS", &format!("{total_tris}"), pal.tertiary);
-    stat_chip(ui, "SPARKS", &format!("{}", app.sparks.len()), pal.highlight);
+    ui.text("taut", t.font.bold(), Color::WHITE);
+    ui.text("0 deps · live 3D + vector FX", t.small_font, Color::WHITE.with_alpha(0.55));
+    stat_pill(ui, &format!("{:.0} fps", app.fps_smooth), pal.primary);
+    stat_pill(ui, &format!("{:.1} ms", app.frame_ms_smooth), pal.secondary);
+    stat_pill(ui, &format!("{:.1}k tris", total_tris as f32 / 1000.0), pal.tertiary);
     ui.close();
 
     ui.spacer();
 
-    // Palette Switcher Pill
-    ui.row()
-        .pad((8.0, 6.0))
-        .gap(6.0)
-        .align(Align::Start, Align::Center)
-        .fill(pal.panel.with_alpha(0.78))
-        .border(Color::WHITE.with_alpha(0.14), 1.0)
-        .radius(12.0)
-        .shadow(14.0)
-        .open();
+    // Sleek palette switcher
+    ui.row().pad((6.0, 5.0)).gap(5.0).align(Align::Start, Align::Center).fill(pal.panel.with_alpha(0.72)).border(Color::WHITE.with_alpha(0.14), 1.0).radius(999.0).shadow(14.0).open();
     for (idx, p) in PALETTES.iter().enumerate() {
         let active = app.palette == idx;
         let btn = ui
             .row()
-            .pad((9.0, 5.0))
+            .pad((10.0, 5.0))
             .gap(6.0)
             .align(Align::Start, Align::Center)
-            .fill(if active { p.primary.with_alpha(0.25) } else { Color::NONE })
-            .border(if active { p.primary.with_alpha(0.85) } else { Color::WHITE.with_alpha(0.08) }, 1.0)
-            .radius(8.0)
+            .fill(if active { p.primary.with_alpha(0.22) } else { Color::NONE })
+            .border(if active { p.primary.with_alpha(0.8) } else { Color::NONE }, 1.0)
+            .radius(999.0)
             .sense()
             .open();
-        ui.el().size(9.0, 9.0).radius(4.5).gradient_along(45.0, &[(0.0, p.primary), (1.0, p.secondary)]).show();
-        ui.text(p.name, t.small_font.bold(), if active { Color::WHITE } else { Color::WHITE.with_alpha(0.72) });
+        ui.el().size(8.0, 8.0).radius(4.0).gradient_along(45.0, &[(0.0, p.primary), (1.0, p.secondary)]).show();
+        ui.text(p.name, t.small_font.bold(), if active { Color::WHITE } else { Color::WHITE.with_alpha(0.65) });
         ui.close();
         if btn.clicked {
             app.palette = idx;
-            app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 36, true);
+            app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 42, true);
         }
     }
     ui.close();
     ui.close();
 
-    // === BOTTOM-LEFT LIVE SPECTRUM + LISSAJOUS PULSE CARD ===
+    // === BOTTOM-LEFT COMPACT HARMONIC SCOPE + SPECTRUM ===
     ui.column()
         .place((Align::Start, Align::End))
-        .offset(16.0, -16.0)
-        .w(Length::Px(332.0))
-        .pad(14.0)
-        .gap(10.0)
-        .fill(pal.panel.with_alpha(0.78))
-        .border(pal.secondary.with_alpha(0.38), 1.0)
-        .radius(14.0)
+        .offset(18.0, -18.0)
+        .w(Length::Px(308.0))
+        .pad(13.0)
+        .gap(9.0)
+        .fill(pal.panel.with_alpha(0.72))
+        .border(Color::WHITE.with_alpha(0.13), 1.0)
+        .radius(16.0)
         .shadow(18.0)
         .open();
 
     ui.row().align(Align::Start, Align::Center).gap(8.0).open();
-    ui.text("HARMONIC WAVE MONITOR", t.small_font.bold(), pal.primary);
+    ui.text("HARMONIC FIELD", t.small_font.bold(), pal.primary);
     ui.spacer();
-    let energy_pct = ((0.35 + 0.35 * (time * 1.7).sin() + app.burst_energy * 0.45).clamp(0.0, 1.0) * 100.0) as u32;
-    ui.text(&format!("ENERGY {energy_pct}%"), t.small_font.mono(), pal.highlight);
+    ui.text("drag · scroll · click", t.small_font, Color::WHITE.with_alpha(0.45));
     ui.close();
 
     ui.row().gap(12.0).align(Align::Start, Align::Center).open();
 
-    // Animated Lissajous orbital scope using exact derivative cubic Bezier segments
-    let scope_size = 76.0;
-    let mut liss = Path::new();
-    let mut liss2 = Path::new();
+    // Exact-derivative cubic Bezier Lissajous orbital scope
+    let scope_size = 68.0;
+    let (mut liss, mut liss2) = (Path::new(), Path::new());
     let segs = 24;
     let da = TAU / segs as f32;
     let liss_pt = |a: f32, fx: f32, px: f32, fy: f32, py: f32, r: f32| -> (f32, f32, f32, f32) {
-        let x = 38.0 + (a * fx + px).sin() * r;
-        let y = 38.0 + (a * fy + py).cos() * r;
-        let dx = (a * fx + px).cos() * (r * fx);
-        let dy = -(a * fy + py).sin() * (r * fy);
-        (x, y, dx, dy)
+        (34.0 + (a * fx + px).sin() * r, 34.0 + (a * fy + py).cos() * r, (a * fx + px).cos() * (r * fx), -(a * fy + py).sin() * (r * fy))
     };
-    let (mut x0, mut y0, mut dx0, mut dy0) = liss_pt(0.0, 3.0, time * 2.1, 2.0, -time * 1.5, 29.0);
-    let (mut u0, mut v0, mut du0, mut dv0) = liss_pt(0.0, 2.0, -time * 1.8, 5.0, time * 1.3, 22.0);
+    let (mut x0, mut y0, mut dx0, mut dy0) = liss_pt(0.0, 3.0, time * 2.0, 2.0, -time * 1.4, 25.0);
+    let (mut u0, mut v0, mut du0, mut dv0) = liss_pt(0.0, 2.0, -time * 1.7, 5.0, time * 1.2, 19.0);
     liss.move_to(x0, y0);
     liss2.move_to(u0, v0);
     for s in 1..=segs {
         let a = s as f32 * da;
-        let (x1, y1, dx1, dy1) = liss_pt(a, 3.0, time * 2.1, 2.0, -time * 1.5, 29.0);
-        let (u1, v1, du1, dv1) = liss_pt(a, 2.0, -time * 1.8, 5.0, time * 1.3, 22.0);
+        let (x1, y1, dx1, dy1) = liss_pt(a, 3.0, time * 2.0, 2.0, -time * 1.4, 25.0);
+        let (u1, v1, du1, dv1) = liss_pt(a, 2.0, -time * 1.7, 5.0, time * 1.2, 19.0);
         let k = da / 3.0;
         liss.cubic_to(x0 + dx0 * k, y0 + dy0 * k, x1 - dx1 * k, y1 - dy1 * k, x1, y1);
         liss2.cubic_to(u0 + du0 * k, v0 + dv0 * k, u1 - du1 * k, v1 - dv1 * k, u1, v1);
@@ -919,46 +1033,26 @@ fn draw_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, total_tris: usize) {
     }
     liss.close();
     liss2.close();
-    ui.el()
-        .flow(Flow::Stack)
-        .size(scope_size, scope_size)
-        .radius(38.0)
-        .fill(pal.bg.with_alpha(0.82))
-        .border(pal.primary.with_alpha(0.35), 1.0)
-        .open();
-    ui.el().size(scope_size, scope_size).outline(&liss, 1.6, pal.primary.with_alpha(0.85)).show();
-    ui.el().size(scope_size, scope_size).outline(&liss2, 1.3, pal.secondary.with_alpha(0.8)).show();
-    let dot_x = 38.0 + (time * 3.6).sin() * 29.0 - 3.5;
-    let dot_y = 38.0 + (time * 2.4).cos() * 29.0 - 3.5;
-    ui.el().place(Align::Start).offset(dot_x, dot_y).size(7.0, 7.0).radius(3.5).fill(pal.highlight).show();
+    ui.el().flow(Flow::Stack).size(scope_size, scope_size).radius(34.0).fill(pal.bg.with_alpha(0.84)).border(pal.primary.with_alpha(0.32), 1.0).open();
+    ui.el().size(scope_size, scope_size).outline(&liss, 1.5, pal.primary.with_alpha(0.88)).show();
+    ui.el().size(scope_size, scope_size).outline(&liss2, 1.2, pal.secondary.with_alpha(0.78)).show();
+    let dot_x = 34.0 + (time * 3.4).sin() * 25.0 - 3.0;
+    let dot_y = 34.0 + (time * 2.2).cos() * 25.0 - 3.0;
+    ui.el().place(Align::Start).offset(dot_x, dot_y).size(6.0, 6.0).radius(3.0).fill(pal.highlight).show();
     ui.close();
 
-    // 22-band live animated gradient equalizer bars
-    ui.row().h(Length::Px(74.0)).gap(4.0).align(Align::Start, Align::End).open();
-    for b in 0..22 {
-        let fb = b as f32 / 21.0;
-        let v1 = (time * 4.6 + fb * 7.5).sin() * 0.5 + 0.5;
-        let v2 = (time * 2.9 - fb * 11.0).cos() * 0.5 + 0.5;
-        let center_boost = 1.0 - (fb - 0.5).abs() * 0.9;
-        let h_bar = (10.0 + (v1 * 0.58 + v2 * 0.42) * center_boost * (52.0 + app.burst_energy * 16.0)).clamp(8.0, 72.0);
+    // 20-band gradient equalizer
+    ui.row().h(Length::Px(64.0)).gap(4.0).align(Align::Start, Align::End).open();
+    for b in 0..20 {
+        let fb = b as f32 / 19.0;
+        let v1 = (time * 4.4 + fb * 7.2).sin() * 0.5 + 0.5;
+        let v2 = (time * 2.7 - fb * 10.5).cos() * 0.5 + 0.5;
+        let boost = 1.0 - (fb - 0.5).abs() * 0.85;
+        let h_bar = (9.0 + (v1 * 0.58 + v2 * 0.42) * boost * (46.0 + app.burst_energy * 16.0)).clamp(8.0, 62.0);
         let top_col = gradient3(pal.primary, pal.secondary, pal.highlight, fb);
-        ui.el()
-            .size(5.5, h_bar)
-            .radius(3.0)
-            .gradient(top_col, pal.tertiary.with_alpha(0.35))
-            .show();
+        ui.el().size(5.5, h_bar).radius(3.0).gradient(top_col, pal.tertiary.with_alpha(0.3)).show();
     }
     ui.close();
-    ui.close();
-
-    // Animated gradient pulse bar
-    let bar_fill = (0.25 + 0.75 * ((time * 1.4).sin() * 0.5 + 0.5 + app.burst_energy * 0.35).clamp(0.0, 1.0)) * 304.0;
-    ui.el().size(304.0, 6.0).radius(3.0).fill(Color::WHITE.with_alpha(0.1)).open();
-    ui.el()
-        .size(bar_fill, 6.0)
-        .radius(3.0)
-        .gradient_across(pal.primary, pal.secondary)
-        .show();
     ui.close();
     ui.close();
 
@@ -966,30 +1060,22 @@ fn draw_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, total_tris: usize) {
     let open_amt = ui.animate(ui.id("controls_drawer"), if app.controls_open { 1.0 } else { 0.0 }, Duration::from_millis(240));
     ui.column()
         .place((Align::End, Align::End))
-        .offset(-16.0, -16.0)
-        .w(Length::Px(286.0))
-        .pad(14.0)
+        .offset(-18.0, -18.0)
+        .w(Length::Px(272.0))
+        .pad(13.0)
         .gap(9.0)
-        .fill(pal.panel.with_alpha(0.82))
-        .border(pal.primary.with_alpha(0.42), 1.0)
-        .radius(14.0)
-        .shadow(20.0)
+        .fill(pal.panel.with_alpha(0.76))
+        .border(Color::WHITE.with_alpha(0.14), 1.0)
+        .radius(16.0)
+        .shadow(18.0)
         .open();
 
-    ui.row().align(Align::Start, Align::Center).gap(8.0).open();
-    ui.text("EFFECT CONTROLS", t.small_font.bold(), pal.primary);
-    ui.spacer();
-    if ui.button(if app.controls_open { "Hide" } else { "Controls" }).clicked {
-        app.controls_open = !app.controls_open;
-    }
-    ui.close();
-
     if open_amt > 0.02 {
-        ui.column().gap(8.0).opacity(open_amt).open();
-        ui.row().gap(8.0).open();
-        let pause_label = if app.paused { "Resume" } else { "Pause" };
+        ui.column().key("tune_body").gap(8.0).opacity(open_amt).open();
+        ui.row().gap(6.0).open();
+        let pause_label = if app.paused { "Play" } else { "Pause" };
         ui.toggle(&mut app.paused, pause_label);
-        ui.toggle(&mut app.wireframe, "Wireframe");
+        ui.toggle(&mut app.wireframe, "Wire");
         ui.toggle(&mut app.auto_orbit, "Orbit");
         ui.close();
 
@@ -999,41 +1085,41 @@ fn draw_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, total_tris: usize) {
         ui.close();
 
         ui.row().gap(8.0).align(Align::Start, Align::Center).open();
-        ui.text("Speed", t.small_font, Color::WHITE.with_alpha(0.75));
+        ui.text("Speed", t.small_font, Color::WHITE.with_alpha(0.72));
         ui.slider(&mut app.speed, 0.0..=3.0);
         ui.text(&format!("{:.1}x", app.speed), t.small_font.mono(), pal.primary);
         ui.close();
 
         ui.row().gap(8.0).align(Align::Start, Align::Center).open();
-        ui.text("Waves", t.small_font, Color::WHITE.with_alpha(0.75));
+        ui.text("Waves", t.small_font, Color::WHITE.with_alpha(0.72));
         ui.slider(&mut app.wave_height, 0.0..=2.4);
         ui.text(&format!("{:.1}", app.wave_height), t.small_font.mono(), pal.secondary);
         ui.close();
-
-        if ui.primary_button("Supernova Burst  [B]").clicked {
-            let (cx, cy) = (app.viewport_w * 0.5, app.viewport_h * 0.46);
-            app.spawn_burst(cx, cy, 52, true);
-        }
         ui.close();
     }
+
+    // Keyed bottom action bar so the Tune/Close button stays stationary as the drawer expands upward.
+    ui.row().key("tune_bar").align(Align::Start, Align::Center).gap(8.0).open();
+    if ui.primary_button("Supernova [B]").clicked {
+        app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.46, 56, true);
+    }
+    ui.spacer();
+    if ui.button(if app.controls_open { "Close" } else { "Tune" }).clicked {
+        app.controls_open = !app.controls_open;
+    }
+    ui.close();
     ui.close();
 }
 
-fn stat_chip(ui: &mut Ui, label: &str, value: &str, color: Color) {
+fn stat_pill(ui: &mut Ui, text: &str, color: Color) {
     let t = ui.theme;
-    ui.column()
-        .pad((8.0, 3.0))
-        .fill(color.with_alpha(0.11))
-        .border(color.with_alpha(0.32), 1.0)
-        .radius(7.0)
-        .open();
-    ui.text(label, t.small_font, Color::WHITE.with_alpha(0.55));
-    ui.text(value, t.small_font.bold().mono(), color);
+    ui.row().pad((8.0, 2.5)).fill(color.with_alpha(0.13)).border(color.with_alpha(0.32), 1.0).radius(999.0).open();
+    ui.text(text, t.small_font.bold().mono(), color);
     ui.close();
 }
 
 fn main() {
     let mut app = Showcase::new();
-    let window = Window { title: "taut — Live 3D & Animation Showcase", width: 1280.0, height: 760.0, ..Default::default() };
+    let window = Window { title: "taut — Live 3D & Motion Showcase", width: 1280.0, height: 760.0, ..Default::default() };
     taut::run(window, move |ui| describe(&mut app, ui));
 }
