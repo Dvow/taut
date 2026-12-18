@@ -3,8 +3,25 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
-## Unreleased
+## 0.4.0 (2026-12-18)
 
+- **Frosted glass:** `El::backdrop_blur(radius)` blurs what lies behind a box within its shape
+  (rounded corners included) before its fill, border and content are drawn; cached per frame across
+  paint strips, link-stripped when unused.
+- **Spring physics:** `Ui::spring(id, target, Spring::SNAPPY)` (`SMOOTH`, `BOUNCY`, or custom
+  stiffness and damping) moves values with velocity preserved across mid-flight target changes,
+  snapping immediately with reduced motion.
+- **Scoped ids:** `Ui::push_id`, `Ui::pop_id` and `Ui::scope(key, |ui| …)` isolate dynamic or
+  conditional boxes so their count never shifts the ids of widgets described after them.
+- **`Color::rgba(r, g, b, a)`** constructs a colour directly from 8-bit channels.
+- **Faster core, 3D and codecs, and smaller binaries:** faster frame building, layout, hit-testing,
+  2D/3D CPU rasterization, text drawing, 2× faster 4K JPEG encoding and ~3× faster 1080p lossy WebP
+  decoding; stripped `hello` on Windows down to ~340 KB (`opt-level = "s"`).
+- **Fixed:** `Ui::wheel_delta` indexing the in-progress tree when a scroll box appeared later in
+  the window, off-clip opacity layer bounds, a `made_codes` aliasing bug in progressive JPEG
+  encoding, and null-HWND hit checks in Windows OLE drag.
+- **New example:** `showcase`, an interactive 3D, frosted-glass, spring, node-graph, 10k-table,
+  charts, code-editor, SVG and PDF studio.
 - **Text centred in its box:** a line of text in a button, menu item, list row or any box now
   has the band from its baseline to its cap height in the middle, and every line in one font
   has the same baseline. Before, a label with lowercase letters sat up to a pixel and a half
