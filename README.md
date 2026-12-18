@@ -37,12 +37,13 @@ takes `&mut` to what it changes and returns what the user did.
 
 ## Why taut
 
-- **Small:** the program above is 457 KB on Windows, 758 KB on Linux (GPUI 3.8 MB, iced 5.9 MB,
-  Slint 7.8 MB, egui 8.3 MB). Only the parts called are compiled in.
-- **No dependencies:** 0 crates (iced 159, egui 179, Slint 245, GPUI 437). No GPU needed.
-- **Fast:** a 1,000-row window is described and redrawn in 172 µs (one frame: Dear ImGui 244 µs,
-  egui 6,114 µs); a change in a long list costs 24 µs to finished pixels (GPUI 1,339 µs). Idle
-  costs nothing.
+- **Small:** the program above is 369 KB on Windows, 758 KB on Linux (Dioxus 2.8 MB, Tauri 2.9 MB,
+  iced 5.4 MB, GPUI 6.2 MB, egui 7.6 MB, Slint 7.8 MB). Only the parts called are compiled in.
+- **No dependencies:** 0 crates (iced 202, egui 228, Tauri 277, Slint 325, GPUI 334, Dioxus 356).
+  No GPU needed.
+- **Fast:** a 1,000-row window is described and redrawn in 172 µs (one frame: Dear ImGui 183 µs,
+  egui 5,716 µs); a change in a virtualized list costs 10 µs to finished pixels (Slint 129 µs,
+  GPUI 236 µs before GPU draw, egui 336 µs), and a quiet pointer move 2 ns. Idle costs nothing.
 - **Accessible:** full keyboard use; screen readers through UI Automation, AT-SPI,
   NSAccessibility, UIAccessibility and Android's accessibility nodes.
 - **Tested:** over 1,100 tests on Windows 11, Ubuntu and Arch Linux, and on macOS 26, the iOS 26 simulator and an Android 15 emulator; every
@@ -113,14 +114,14 @@ changed ([chapter 9](docs/09-inside-another-program.md)):
 
 ## Beside other Rust libraries
 
-A label and a button, built for size on Windows, 2026-11-15:
+A label and a button, built for size on Windows, 2026-12-18:
 
-| | taut | egui | iced | Slint |
-| --- | --- | --- | --- | --- |
-| Program | 457 KB | 8.3 MB | 5.9 MB | 7.8 MB |
-| Other crates | 0 | 179 | 159 | 245 |
-| Drawn by | CPU; shown by Direct3D 11/12, Vulkan, OpenGL, Metal or the CPU, same pixels; or drawn by any of them (`gpu-draw`) | GPU (wgpu or OpenGL) | GPU (wgpu), or CPU | GPU (OpenGL, Skia), or CPU |
-| Screen readers | own (UI Automation, AT-SPI) | AccessKit | none in 0.14 | AccessKit |
+| | taut | GPUI | egui | iced | Slint |
+| --- | --- | --- | --- | --- | --- |
+| Program | 369 KB | 6.2 MB | 7.6 MB | 5.4 MB | 7.8 MB |
+| Other crates | 0 | 334 | 228 | 202 | 325 |
+| Drawn by | CPU; shown by Direct3D 11/12, Vulkan, OpenGL, Metal or the CPU, same pixels; or drawn by any of them (`gpu-draw`) | GPU (Direct3D 11, Metal, Vulkan through Blade) | GPU (wgpu or OpenGL) | GPU (wgpu), or CPU | GPU (OpenGL, Skia), or CPU |
+| Screen readers | own (UI Automation, AT-SPI, NSAccessibility, UIAccessibility, Android) | AccessKit | AccessKit | none in 0.14 | AccessKit |
 
 [More libraries, and Dear ImGui part by part](docs/beside-other-libraries.md).
 

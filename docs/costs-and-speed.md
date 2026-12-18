@@ -1,7 +1,8 @@
 # Costs and speed
 
-Sizes, memory, CPU, and speed beside Dear ImGui, egui, GPUI, libpng and libjpeg-turbo, each with
-its date. Methods: [how it is tested](how-it-is-tested.md).
+Sizes, memory, CPU, and speed beside Dear ImGui, egui, GPUI, iced, Slint, Dioxus, Tauri, libpng
+and libjpeg-turbo, each with its date. Methods: [how it is tested](how-it-is-tested.md) and
+`benchmarks/run.ps1`.
 
 ## What it costs
 
@@ -72,10 +73,13 @@ dialog are compiled in only when called. What calls can't reveal is a feature, o
 - Linux is larger by Rust's backtrace support (about 165 KB) and by carrying X11, Wayland and
   AT-SPI, since which is needed is known only at run time.
 
-Same window, same profile (Windows, 2026-11-15): egui 0.37 (eframe, wgpu) 8.3 MB, 179 crates;
-iced 0.14 (wgpu, tiny-skia) 5.9 MB, 159 crates; Slint 1.18 (femtovg, software) 7.8 MB, 245
-crates; GPUI 0.2.2 (Direct3D 11) 3.8 MB, 437 crates (2026-11-28). Private memory (2026-11-11):
-egui 126.7 MB, iced 17.2 MB, Slint 7.3 MB.
+Same window, same profile (Windows, 2026-12-18, `rustc 1.100.1`, `benchmarks/run.ps1`): taut
+0.3.0 369 KB (0 third-party crates); Dioxus 0.7.10 (WebView2) 2.8 MB, 356 crates; Tauri 2.13.1
+(WebView2, embedded HTML) 2.9 MB, 277 crates; iced 0.14.0 (wgpu, tiny-skia) 5.4 MB, 202 crates;
+GPUI 0.3.0 (Direct3D 11, AccessKit) 6.2 MB, 334 crates; egui 0.38.1 (eframe, wgpu, glow, AccessKit)
+7.6 MB, 228 crates; Slint 1.19.1 (femtovg, software, AccessKit) 7.8 MB, 325 crates; Dear ImGui
+0.12.0 (core C++ library alone, no window or renderer) 349 KB, 14 crates. Private memory
+(2026-11-11): egui 126.7 MB, iced 17.2 MB, Slint 7.3 MB.
 
 ## GPU or CPU
 
@@ -265,7 +269,41 @@ Dear ImGui and egui frames end at GPU triangle lists; taut's include finished pi
 - Long lists belong in `rows`, `list` or a table, so cost doesn't grow with length.
 - Dragging describes at most twice per move; moving a panel doesn't re-lay out.
 
-### Beside GPUI
+### Side-by-side suite (2026-12-18)
+
+The same 1200×800 window (bar 44, rows 38, gap 6; 100 / 1,000 / 10,000 rows) built and run on the
+same machine (`rustc 1.100.1`, Windows 11, Ryzen 5 5600X) via `benchmarks/run.ps1`; best of N runs.
+taut, Slint (`MinimalSoftwareWindow`) and iced (`iced_tiny_skia`) end at finished pixels; Dear
+ImGui and egui end at GPU triangle lists; GPUI 0.3.0 (`VisualTestContext`) ends at its CPU `Scene`
+before GPU draw. Hover, click (mean of press and release) and whole redraw in µs; quiet pointer
+move in ns:
+
+| Virtualized list (10,000 rows) | Ends at | Hover (µs) | Click (µs) | Whole redraw (µs) | Quiet move (ns) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **taut 0.3.0** (`rows`) | pixels | 10.0 | 11.1 | 190.8 | 1.7 |
+| Dear ImGui 0.12.0 (`ListClipper`) | GPU triangles | 17.0 | 17.2 | 17.0 | 17,000 |
+| Slint 1.19.1 (`ListView`) | pixels | 128.5 | 215.4 | 652.2 | 5,363 |
+| GPUI 0.3.0 (`uniform_list`) | GPU scene | 236.0 | 268.8 | 264.4 | 1,211 |
+| egui 0.38.1 (`show_rows`) | GPU triangles | 336.4 | 274.5 | 330.2 | 312,700 |
+
+| Plain scroll column (10,000 rows) | Ends at | Hover (µs) | Click (µs) | Whole redraw (µs) | Quiet move (ns) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **taut 0.3.0** | pixels | 1,693 | 2,537 | 1,857 | 1.7 |
+| Dear ImGui 0.12.0 | GPU triangles | 1,719 | 1,713 | 2,214 | 1,711,800 |
+| iced 0.14.0 | pixels | 5,045 | 13,542 | 18,741 | 2,289,150 |
+| egui 0.38.1 | GPU triangles | 65,612 | 63,494 | 66,496 | 61,489,100 |
+| Slint 1.19.1 | pixels | 81,218 | 86,216 | 43,579 | 1,985,922 |
+| GPUI 0.3.0 | GPU scene | 257,175 | 315,922 | 321,316 | 830,720 |
+
+- In a virtualized 10,000-row list taut draws finished pixels 13× faster on hover than Slint, 24×
+  faster than GPUI's CPU scene pass alone, and 34× faster than egui's triangle pass; quiet pointer
+  moves cost 1.7 ns (710× faster than GPUI, 3,150× faster than Slint, 180,000× faster than egui).
+- In a 10,000-row plain scroll column taut is 125–173× faster than GPUI's CPU scene pass, 23–48×
+  faster than Slint, 25–39× faster than egui, and 3–10× faster than iced.
+- Dioxus and Tauri render asynchronously in an out-of-process WebView2 instance and are compared on
+  binary size and dependency count above.
+
+### Beside GPUI (end-to-end GPU finish, 2026-11-28)
 
 The same window in GPUI 0.2.2 (Zed's library), same machine, in turns, 2026-11-28; best of 3
 runs. Both sides: fixed sizes (bar 44, rows 38, gap 6), the system's font, the same pointer
