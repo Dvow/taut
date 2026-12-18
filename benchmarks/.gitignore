@@ -1,0 +1,5 @@
+**/target/
+**/Cargo.lock
+hello/tauri/gen/
+results.json
+*.log

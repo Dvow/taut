@@ -1,0 +1,9 @@
+[workspace]
+
+[package]
+name = "speed-slint"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+slint = "1.19.1"

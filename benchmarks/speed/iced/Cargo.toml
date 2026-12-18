@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "speed-iced"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+iced_core = "0.14.0"
+iced_runtime = "0.14.0"
+iced_widget = "0.14.2"
+iced_renderer = { version = "0.14.0", default-features = false, features = ["tiny-skia"] }
+iced_tiny_skia = { version = "0.14.1", default-features = false }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }

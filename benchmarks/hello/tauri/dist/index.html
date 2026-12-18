@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Hello</title>
+  <style>
+    body { margin: 0; padding: 16px; font-family: system-ui, sans-serif; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+    p { margin: 0; }
+  </style>
+</head>
+<body>
+  <p id="lbl">Pressed 0 times</p>
+  <button id="btn">Press</button>
+  <script>
+    let n = 0;
+    document.getElementById('btn').addEventListener('click', () => {
+      n += 1;
+      document.getElementById('lbl').textContent = `Pressed ${n} times`;
+    });
+  </script>
+</body>
+</html>

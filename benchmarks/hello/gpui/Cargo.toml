@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "hello-gpui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
