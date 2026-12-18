@@ -42,12 +42,15 @@ pub(crate) enum Fade {
     Ends,
 }
 
-/// A scrolling box in view: where it is, and the part of it that can be seen.
+/// A scrolling box in view: where it is, the part of it that can be seen, and whether its
+/// content overflows either axis (recorded when laid out so `Ui::wheel_delta` can check it while
+/// the next run's tree is still being built).
 pub(crate) struct Scroller {
     pub at: u32,
     pub id: Id,
     pub rect: Rect,
     pub visible: Rect,
+    pub overflows: bool,
 }
 
 /// Where boxes lie as they are walked, parents first: for the boxes entered, innermost last,
@@ -278,7 +281,8 @@ impl VisibleBoxes {
         }
         // The page scrolls too, where its content is larger than the window.
         if spec.frame.scroll != [false; 2] || at == PAGE && page_scrolls(tree) {
-            self.scrollers.push(Scroller { at, id: spec.id, rect: r, visible: seen });
+            let overflows = tree.overflows(at, 0) || tree.overflows(at, 1);
+            self.scrollers.push(Scroller { at, id: spec.id, rect: r, visible: seen, overflows });
         }
         if !area.is_empty() {
             let bits = |r: Rect| [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()];

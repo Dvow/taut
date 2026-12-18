@@ -446,6 +446,9 @@ pub(crate) struct Spec {
     /// keeping its room: see [`El::opacity`](crate::El::opacity) and
     /// [`El::hidden`](crate::El::hidden)).
     pub fade: u8,
+    /// Backdrop blur radius in units: 0 none, 1..=64 frosted glass behind this box
+    /// (see [`El::backdrop_blur`](crate::El::backdrop_blur)). Fits in `Spec`'s trailing padding.
+    pub blur: u8,
 }
 
 /// A fade's contribution to the layout hash: a box hidden or shown is surveyed again, and one

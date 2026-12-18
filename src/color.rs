@@ -17,6 +17,10 @@ impl Color {
     pub const fn rgb(rgb: u32) -> Self {
         Color(0xff00_0000 | rgb)
     }
+    /// A colour from red, green, blue and alpha channels (0 to 255).
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Color((a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32)
+    }
     /// The same colour with this alpha: 0.0 transparent, 1.0 opaque.
     pub const fn with_alpha(self, alpha: f32) -> Self {
         let a = (self.a() as f32 * alpha.clamp(0.0, 1.0) + 0.5) as u32;
@@ -519,6 +523,13 @@ mod tests {
         // Repeats after eight; the same set on any light ground, and on any dark one.
         assert_eq!((Color::series(9, Color::WHITE), Color::series(3, Color::rgb(0xf5f6f8))), (Color::series(1, Color::WHITE), Color::series(3, Color::WHITE)));
         assert_ne!(Color::series(0, Color::WHITE), Color::series(0, Color::BLACK));
+    }
+
+    #[test]
+    fn rgba_packs_argb_channels() {
+        assert_eq!(Color::rgba(0x8b, 0x93, 0xff, 0x80), Color(0x808b_93ff));
+        assert_eq!(Color::rgba(0xff, 0xff, 0xff, 0xff), Color::WHITE);
+        assert_eq!(Color::rgba(0, 0, 0, 0), Color::NONE);
     }
 
     #[test]

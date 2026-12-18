@@ -79,6 +79,7 @@ takes `&mut` to what it changes and returns what the user did.
 | --- | --- |
 | `hello` | the program above |
 | `gallery` | most parts, on nine pages (the pictures above) |
+| `showcase` | live 3D scene, frosted glass, springs, node graph, 10k table, charts, code editor, SVG and PDF |
 | `todo` | a to-do list kept in a file (built in chapter 4 of the book) |
 | `file_browser` | a file browser: folder tree, sortable table |
 | `editor` | a text editor: tabs, find and replace, menus |

@@ -208,12 +208,45 @@ impl Ui {
     pub fn id(&self, key: impl Hash) -> Id {
         self.id_for(Some(hash(key)))
     }
+    /// Begins an id scope keyed by `key` inside the current box: sibling counts inside the scope
+    /// start at 0 and cannot shift the ids of boxes described after [`Ui::pop_id`].
+    pub fn push_id(&mut self, key: impl Hash) {
+        let depth = self.open.len();
+        let Some(around) = self.open.last_mut() else { return };
+        self.id_scopes.push((depth, around.id_seed, around.children));
+        around.id_seed = fold(around.id_seed, hash(key));
+        around.children = 0;
+    }
+    /// Ends the last id scope started by [`Ui::push_id`], restoring the parent box's sibling
+    /// counter and advancing it by one.
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn pop_id(&mut self) {
+        let depth = self.open.len();
+        let Some((at, seed, children)) = self.id_scopes.pop() else {
+            debug_assert!(false, "ui.pop_id() at {} has no matching ui.push_id()", std::panic::Location::caller());
+            return;
+        };
+        debug_assert_eq!(at, depth, "ui.pop_id() at {} does not match the box that called ui.push_id()", std::panic::Location::caller());
+        if let Some(around) = self.open.last_mut() {
+            (around.id_seed, around.children) = (seed, children + 1);
+        }
+    }
+    /// Runs `body` inside an id scope keyed by `key` ([`Ui::push_id`] … [`Ui::pop_id`]). Dynamic
+    /// or conditional boxes inside `body` never shift the ids of widgets described after it.
+    pub fn scope<R>(&mut self, key: impl Hash, body: impl FnOnce(&mut Self) -> R) -> R {
+        self.push_id(key);
+        let out = body(self);
+        self.pop_id();
+        out
+    }
     #[inline(always)]
     fn id_for(&self, key: Option<u64>) -> Id {
         let Some(around) = self.open.last() else { return 0 };
         // A box without a key is identified by its index among its siblings.
         let id = stir(fold(around.id_seed, key.unwrap_or(around.children as u64 | 1 << 63)));
-        debug_assert_eq!(id, hash((self.tree.specs[around.at as usize].id, key.unwrap_or(around.children as u64 | 1 << 63))));
+        if self.id_scopes.is_empty() {
+            debug_assert_eq!(id, hash((self.tree.specs[around.at as usize].id, key.unwrap_or(around.children as u64 | 1 << 63))));
+        }
         id
     }
 
@@ -787,6 +820,16 @@ impl El<'_> {
     pub fn shadow(self, reach: f32) -> Self {
         self.ui.shows.shadow = Some(|canvas, r, radius, reach, color| canvas.shadow(r, radius, reach, color));
         self.frame(Part::Shadow, |frame| frame.shadow = reach)
+    }
+    /// Blurs what lies behind this box within its shape (including rounded corners) before
+    /// drawing its fill, border and content: frosted glass (`radius` in units, 0 for none).
+    pub fn backdrop_blur(mut self, radius: f32) -> Self {
+        let blur = if radius.is_finite() { radius.clamp(0.0, 64.0).round() as u8 } else { 0 };
+        self.spec.blur = blur;
+        if blur > 0 {
+            self.ui.shows.backdrop_blur = Some(crate::paint::backdrop_blur);
+        }
+        self
     }
     /// Draws it, with its content, as one layer at this opacity: 1 opaque, 0.5 half transparent
     /// (a part not ready yet, one fading with [`Ui::animate`]). At 0 it is hidden, as `hidden`

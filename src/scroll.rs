@@ -266,7 +266,7 @@ impl Ui {
         }
         let r = of.rect;
         let inside = |s: &crate::visible_boxes::Scroller| s.rect.x >= r.x && s.rect.y >= r.y && s.rect.right() <= r.right() && s.rect.bottom() <= r.bottom() && s.id != of.id;
-        if self.visible_boxes.scrollers.iter().any(|s| inside(s) && s.visible.contains(pointer) && (self.tree.overflows(s.at, 0) || self.tree.overflows(s.at, 1))) {
+        if self.visible_boxes.scrollers.iter().any(|s| inside(s) && s.visible.contains(pointer) && s.overflows) {
             return None;
         }
         self.input.wheel = [0.0; 2];

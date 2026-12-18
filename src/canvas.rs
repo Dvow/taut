@@ -142,6 +142,65 @@ impl<'a> Canvas<'a> {
         self.with_clip(area, draw);
     }
 
+    /// Whether this canvas records for the GPU (marks the GPU pass as needing CPU fallback).
+    pub(crate) fn gpu_fallback(&mut self) -> bool {
+        #[cfg(feature = "gpu-draw")]
+        if let Some(list) = self.list.as_deref_mut() {
+            list.failed = true;
+            return true;
+        }
+        false
+    }
+    /// The window pixels covered by box `r` (units), matching `rounded_picture`.
+    pub(crate) fn backdrop_rect(&self, r: Rect) -> [i32; 4] {
+        let s = self.scale;
+        [whole(r.x * s), whole(r.y * s), whole(r.right() * s), whole(r.bottom() * s)]
+    }
+    /// Whether this canvas's buffer and clip completely cover window pixels `area`.
+    pub(crate) fn covers_rect(&self, [x0, y0, x1, y1]: [i32; 4]) -> bool {
+        let [cx0, cy0, cx1, cy1] = self.clip;
+        x0 >= self.origin.0 && y0 >= self.origin.1 && x1 <= self.origin.0 + self.width && y1 <= self.origin.1 + self.height && x0 >= cx0 && y0 >= cy0 && x1 <= cx1 && y1 <= cy1
+    }
+    /// Copies window pixels `area` out of this canvas into `out` (reusing its allocation).
+    pub(crate) fn copy_rect(&self, [x0, y0, x1, y1]: [i32; 4], out: &mut Vec<u32>) {
+        out.clear();
+        let (w, stride) = ((x1 - x0).max(0) as usize, self.width as usize);
+        if w == 0 || y0 >= y1 {
+            return;
+        }
+        out.reserve(w * (y1 - y0) as usize);
+        let mut at = ((y0 - self.origin.1) * self.width + (x0 - self.origin.0)) as usize;
+        for _ in y0..y1 {
+            out.extend_from_slice(&self.pixels[at..at + w]);
+            at += stride;
+        }
+    }
+    /// Blits blurred pixels `src` (covering window pixels `area`) onto this canvas, clipped to
+    /// `self.clip` and masked by rounded rectangle `r` with corner `radius`.
+    pub(crate) fn blit_blurred(&mut self, src: &[u32], area: [i32; 4], r: Rect, radius: f32) {
+        let ([ax0, ay0, ax1, ay1], [cx0, cy0, cx1, cy1]) = (area, self.clip);
+        let (aw, rad) = ((ax1 - ax0).max(0) as usize, radius * self.scale);
+        let (x0, y0, x1, y1) = (ax0.max(cx0), ay0.max(cy0), ax1.min(cx1), ay1.min(cy1));
+        if aw == 0 || x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let rect_px = self.backdrop_rect(r);
+        let cr = if rad > 0.0 { (rad.ceil() as i32 + 1).min((rect_px[3] - rect_px[1]) / 2 + 1) } else { 0 };
+        let (covered, span) = (corners(rect_px, rad), (x1 - x0) as usize);
+        for y in y0..y1 {
+            let from = (y - ay0) as usize * aw + (x0 - ax0) as usize;
+            let srow = &src[from..from + span];
+            let drow = self.row(y, x0, x1);
+            if cr == 0 || (y >= rect_px[1] + cr && y < rect_px[3] - cr) {
+                drow.copy_from_slice(srow);
+                continue;
+            }
+            for (i, (dst, &px)) in drow.iter_mut().zip(srow).enumerate() {
+                *dst = mix_cover(*dst, px, covered(x0 + i as i32, y));
+            }
+        }
+    }
+
     /// Saves the pixels under `area` (units) within the clip, appended to `kept`: what a
     /// translucent box covers (see [`El::opacity`](crate::El::opacity)). Returns their window
     /// pixel rect, for `let_through`.
@@ -1031,6 +1090,150 @@ impl<'a> Canvas<'a> {
             dst += stride;
             src += width;
         }
+    }
+}
+
+/// Blurs an ARGB pixel buffer `buf` (`w`×`h`) in place using a 3-pass separable box blur
+/// approximating a Gaussian of radius `radius_px` (O(1) per pixel, exact identity on solid
+/// colours). For larger radii (`radius_px >= 6` and `w, h >= 8`), blurs at half resolution with
+/// bilinear upsampling for ~4× higher throughput.
+#[cold]
+#[inline(never)]
+pub(crate) fn blur_pixels(buf: &mut [u32], tmp: &mut Vec<u32>, w: usize, h: usize, radius_px: usize) {
+    if w == 0 || h == 0 || radius_px == 0 {
+        return;
+    }
+    if radius_px >= 6 && w >= 8 && h >= 8 {
+        blur_half(buf, tmp, w, h, radius_px);
+        return;
+    }
+    let k = (radius_px * 5 / 12).clamp(1, 32);
+    tmp.resize(w * h, 0);
+    for _ in 0..3 {
+        blur_h(buf, tmp, w, h, k);
+        blur_v(tmp, buf, w, h, k);
+    }
+}
+
+/// Half-resolution 3-pass box blur with 2×2 box downsample and bilinear upsample (exact identity
+/// on solid colours, ~4× faster for frosted-glass panels).
+fn blur_half(buf: &mut [u32], tmp: &mut Vec<u32>, w: usize, h: usize, radius_px: usize) {
+    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+    let k = (radius_px * 5 / 24).clamp(1, 24);
+    tmp.resize(hw * hh * 2, 0);
+    let (small, work) = tmp.split_at_mut(hw * hh);
+    downsample_2x(buf, w, h, small, hw, hh);
+    for _ in 0..3 {
+        blur_h(small, work, hw, hh, k);
+        blur_v(work, small, hw, hh, k);
+    }
+    upsample_2x(small, hw, hh, buf, w, h);
+}
+
+fn downsample_2x(src: &[u32], w: usize, h: usize, dst: &mut [u32], hw: usize, hh: usize) {
+    for y in 0..hh {
+        let (y0, y1) = (y * 2, (y * 2 + 1).min(h - 1));
+        let (r0, r1) = (&src[y0 * w..(y0 + 1) * w], &src[y1 * w..(y1 + 1) * w]);
+        for (x, out) in dst[y * hw..(y + 1) * hw].iter_mut().enumerate() {
+            let (x0, x1) = (x * 2, (x * 2 + 1).min(w - 1));
+            let (a, b, c, d) = (r0[x0], r0[x1], r1[x0], r1[x1]);
+            let rb = ((a & 0x00ff_00ff) + (b & 0x00ff_00ff) + (c & 0x00ff_00ff) + (d & 0x00ff_00ff) + 0x0002_0002) >> 2 & 0x00ff_00ff;
+            let ag = ((a >> 8 & 0x00ff_00ff) + (b >> 8 & 0x00ff_00ff) + (c >> 8 & 0x00ff_00ff) + (d >> 8 & 0x00ff_00ff) + 0x0002_0002) >> 2 & 0x00ff_00ff;
+            *out = rb | ag << 8;
+        }
+    }
+}
+
+fn upsample_2x(src: &[u32], hw: usize, hh: usize, dst: &mut [u32], w: usize, h: usize) {
+    for y in 0..h {
+        let (sy0, sy1, wy) = (y >> 1, ((y + 1) >> 1).min(hh - 1), if y & 1 == 0 { 0u32 } else { 128u32 });
+        let (r0, r1) = (&src[sy0 * hw..(sy0 + 1) * hw], &src[sy1 * hw..(sy1 + 1) * hw]);
+        for (x, out) in dst[y * w..(y + 1) * w].iter_mut().enumerate() {
+            let (sx0, sx1, wx) = (x >> 1, ((x + 1) >> 1).min(hw - 1), if x & 1 == 0 { 0u32 } else { 128u32 });
+            let top = if wx == 0 { r0[sx0] } else { between(r0[sx0], r0[sx1], wx) };
+            let bot = if wy == 0 {
+                top
+            } else if wx == 0 {
+                r1[sx0]
+            } else {
+                between(r1[sx0], r1[sx1], wx)
+            };
+            *out = if wy == 0 { top } else { between(top, bot, wy) };
+        }
+    }
+}
+
+/// One horizontal sliding-window box blur pass of radius `k` (`win = 2*k + 1`).
+fn blur_h(src: &[u32], dst: &mut [u32], w: usize, h: usize, k: usize) {
+    let win = (2 * k + 1) as u64;
+    let inv = (1u64 << 24) / win + 1;
+    let last = w - 1;
+    for y in 0..h {
+        let (srow, drow) = (&src[y * w..(y + 1) * w], &mut dst[y * w..(y + 1) * w]);
+        let (mut sa, mut sr, mut sg, mut sb) = unpack_scaled(srow[0], (k + 1) as u32);
+        for x in 1..=k {
+            add_px(&mut sa, &mut sr, &mut sg, &mut sb, srow[x.min(last)]);
+        }
+        for (x, out) in drow.iter_mut().enumerate() {
+            *out = pack_blurred(sa, sr, sg, sb, inv);
+            let old = srow[x.saturating_sub(k)];
+            let new = srow[(x + k + 1).min(last)];
+            step_px(&mut sa, &mut sr, &mut sg, &mut sb, old, new);
+        }
+    }
+}
+
+/// One vertical sliding-window box blur pass of radius `k` (`win = 2*k + 1`).
+fn blur_v(src: &[u32], dst: &mut [u32], w: usize, h: usize, k: usize) {
+    let win = (2 * k + 1) as u64;
+    let inv = (1u64 << 24) / win + 1;
+    let last = h - 1;
+    for x in 0..w {
+        let (mut sa, mut sr, mut sg, mut sb) = unpack_scaled(src[x], (k + 1) as u32);
+        for y in 1..=k {
+            add_px(&mut sa, &mut sr, &mut sg, &mut sb, src[y.min(last) * w + x]);
+        }
+        for y in 0..h {
+            dst[y * w + x] = pack_blurred(sa, sr, sg, sb, inv);
+            let old = src[y.saturating_sub(k) * w + x];
+            let new = src[(y + k + 1).min(last) * w + x];
+            step_px(&mut sa, &mut sr, &mut sg, &mut sb, old, new);
+        }
+    }
+}
+
+#[inline(always)]
+fn unpack_scaled(px: u32, n: u32) -> (u32, u32, u32, u32) {
+    ((px >> 24) * n, ((px >> 16) & 0xff) * n, ((px >> 8) & 0xff) * n, (px & 0xff) * n)
+}
+#[inline(always)]
+fn add_px(sa: &mut u32, sr: &mut u32, sg: &mut u32, sb: &mut u32, px: u32) {
+    (*sa, *sr, *sg, *sb) = (*sa + (px >> 24), *sr + ((px >> 16) & 0xff), *sg + ((px >> 8) & 0xff), *sb + (px & 0xff));
+}
+#[inline(always)]
+fn step_px(sa: &mut u32, sr: &mut u32, sg: &mut u32, sb: &mut u32, old: u32, new: u32) {
+    *sa = *sa + (new >> 24) - (old >> 24);
+    *sr = *sr + ((new >> 16) & 0xff) - ((old >> 16) & 0xff);
+    *sg = *sg + ((new >> 8) & 0xff) - ((old >> 8) & 0xff);
+    *sb = *sb + (new & 0xff) - (old & 0xff);
+}
+#[inline(always)]
+fn pack_blurred(sa: u32, sr: u32, sg: u32, sb: u32, inv: u64) -> u32 {
+    let a = ((sa as u64 * inv) >> 24) as u32;
+    let r = ((sr as u64 * inv) >> 24) as u32;
+    let g = ((sg as u64 * inv) >> 24) as u32;
+    let b = ((sb as u64 * inv) >> 24) as u32;
+    a << 24 | r << 16 | g << 8 | b
+}
+
+#[inline(always)]
+fn mix_cover(dst: u32, px: u32, cov: u32) -> u32 {
+    if cov == 255 {
+        px
+    } else if cov == 0 {
+        dst
+    } else {
+        between(dst, px, cov)
     }
 }
 

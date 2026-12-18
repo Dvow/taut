@@ -175,6 +175,8 @@ pub(crate) struct Shows {
     pub shape: Option<fn(&crate::pen::Inked, &mut Canvas, Point)>,
     /// Draws a box's shadow, as [`Canvas::shadow`] does.
     pub shadow: Option<ShowsShadow>,
+    /// Blurs the backdrop behind a frosted-glass box (`El::backdrop_blur`).
+    pub backdrop_blur: Option<ShowsBlur>,
     /// Fills a box with a gradient, as [`Canvas::gradient`] does.
     pub gradient: Option<ShowsGradient>,
     /// Draws see-through boxes, each as one layer kept between paints (see `Fades`).
@@ -193,6 +195,8 @@ type ShowsAnimation = for<'r> fn(&'r mut crate::animation::LoadedAnimation, usiz
 type ShowsGradient = fn(&mut Canvas, Rect, f32, &[(f32, Color)], Option<f32>);
 /// Draws a box's shadow: its place, corner radius, reach and colour.
 type ShowsShadow = fn(&mut Canvas, Rect, f32, f32, Color);
+/// Captures and blurs a box's backdrop before its fill, border and content are drawn.
+type ShowsBlur = fn(&mut Painter<'_>, &[VisibleBox], usize, &mut Canvas<'_>);
 /// Lays a picture into a box: its pixels, row length, the box, its corner radius.
 type ShowsPicture = fn(&mut Canvas, &[u32], usize, Rect, f32);
 
@@ -209,6 +213,90 @@ pub(crate) static FADES: Fades = Fades { draw: |painter, seen, at, canvas| paint
 /// The most pixels a see-through box's layer may hold (16 MB): one larger is drawn afresh each
 /// time.
 const LAYER_MOST: usize = 2048 * 2048;
+
+/// One cached blurred backdrop for a glass box spanning multiple horizontal paint strips of the
+/// same frame (`blur_gen`).
+struct BlurEntry {
+    at: usize,
+    area: [i32; 4],
+    r_px: usize,
+    pixels: Vec<u32>,
+}
+
+/// Per-frame thread-local cache + scratch buffers for [`backdrop_blur`].
+#[derive(Default)]
+struct BlurCache {
+    frame_gen: u64,
+    used: usize,
+    entries: Vec<BlurEntry>,
+    tmp: Vec<u32>,
+}
+
+/// Captures what lies behind box `seen[at]` (`El::backdrop_blur`), draws any drop shadow,
+/// blurs the captured backdrop once per frame (reused across all paint strips), and blits it
+/// through the box's rounded corners.
+#[cold]
+#[inline(never)]
+pub(crate) fn backdrop_blur(painter: &mut Painter<'_>, seen: &[VisibleBox], at: usize, canvas: &mut Canvas<'_>) {
+    thread_local! {
+        static CACHE: std::cell::RefCell<BlurCache> = std::cell::RefCell::new(BlurCache::default());
+    }
+    if canvas.gpu_fallback() {
+        return;
+    }
+    let (spec, r, scale) = (&painter.tree.specs[seen[at].at as usize], seen[at].rect, canvas.scale());
+    let [win_w, win_h] = painter.tree.places[PAGE as usize].dim.map(|side| (side * scale).round() as i32);
+    let raw = canvas.backdrop_rect(r);
+    let area = [raw[0].max(0), raw[1].max(0), raw[2].min(win_w), raw[3].min(win_h)];
+    let (w, h, vis) = ((area[2] - area[0]).max(0) as usize, (area[3] - area[1]).max(0) as usize, canvas.within_clip(area));
+    if w == 0 || h == 0 || w * h > LAYER_MOST || vis[0] >= vis[2] || vis[1] >= vis[3] {
+        if spec.frame.shadow > 0.0 {
+            painter.shadow(r, spec.radius, spec.frame.shadow, canvas);
+        }
+        return;
+    }
+    let (blur_units, shadow, radius, frame_gen) = (spec.blur, spec.frame.shadow, spec.radius, painter.blur_gen);
+    let r_px = ((blur_units as f32 * scale).round() as usize).clamp(1, 64);
+    CACHE.with(|cell| {
+        let cache = &mut *cell.borrow_mut();
+        if cache.frame_gen != frame_gen {
+            (cache.frame_gen, cache.used) = (frame_gen, 0);
+        }
+        if let Some(hit) = cache.entries[..cache.used].iter().find(|e| e.at == at && e.area == area && e.r_px == r_px) {
+            if shadow > 0.0 {
+                painter.shadow(r, radius, shadow, canvas);
+            }
+            canvas.blit_blurred(&hit.pixels, area, r, radius);
+            return;
+        }
+        let slot = if cache.used < 16 {
+            if cache.used == cache.entries.len() {
+                cache.entries.push(BlurEntry { at: 0, area: [0; 4], r_px: 0, pixels: Vec::new() });
+            }
+            let idx = cache.used;
+            cache.used += 1;
+            idx
+        } else {
+            0
+        };
+        let buf = &mut cache.entries[slot].pixels;
+        if canvas.covers_rect(area) {
+            canvas.copy_rect(area, buf);
+        } else {
+            buf.clear();
+            buf.resize(w * h, 0);
+            let mut sub = Canvas::new(buf, w, h, (area[0], area[1]), scale);
+            painter.draw_backdrop(&seen[..at], &mut sub);
+        }
+        if shadow > 0.0 {
+            painter.shadow(r, radius, shadow, canvas);
+        }
+        crate::canvas::blur_pixels(buf, &mut cache.tmp, w, h, r_px);
+        canvas.blit_blurred(buf, area, r, radius);
+        let entry = &mut cache.entries[slot];
+        (entry.at, entry.area, entry.r_px) = (at, area, r_px);
+    });
+}
 
 /// What see-through boxes keep (see [`El::opacity`](crate::El::opacity)): what is under the
 /// ones being drawn, and each one's layer. Made by the first such box.
@@ -387,6 +475,8 @@ pub(crate) struct Painter<'a> {
     pub spelling: &'a crate::spell::Spelling,
     /// What see-through boxes keep: what is under the ones being drawn, and their layers.
     pub fading: &'a mut Option<Box<dyn Any>>,
+    /// Per-frame token for caching blurred backdrops across horizontal strips.
+    pub blur_gen: u64,
 }
 
 impl Painter<'_> {
@@ -398,7 +488,7 @@ impl Painter<'_> {
         let (mut vis, wavy, mut at) = (visible_bounds(canvas), self.spelling.hooks().map(|hooks| hooks.wavy), 0);
         while let Some(step) = seen.get(at) {
             at = match (step.leaving, step.fade) {
-                (false, _) => (self.enter(step, &mut vis, wavy, canvas), at + 1).1,
+                (false, _) => (self.enter(seen, at, &mut vis, wavy, canvas), at + 1).1,
                 (true, Fade::No) => (self.leave(step, &mut vis, canvas), at + 1).1,
                 (true, _) => self.shows.fade.map_or(at + 1, |fades| (fades.draw)(self, seen, at, canvas)),
             };
@@ -406,14 +496,17 @@ impl Painter<'_> {
     }
 
     /// The box itself, under its content.
-    fn enter(&mut self, step: &VisibleBox, vis: &mut [f32; 4], wavy: Option<Wavy>, canvas: &mut Canvas) {
+    fn enter(&mut self, seen: &[VisibleBox], at: usize, vis: &mut [f32; 4], wavy: Option<Wavy>, canvas: &mut Canvas) {
+        let step = &seen[at];
         let (spec, r) = (&self.tree.specs[step.at as usize], step.rect);
         if spec.frame.pinned & FROZEN != 0 {
             self.widen(step.at, canvas);
             *vis = visible_bounds(canvas);
         }
         if intersects(step.area, *vis) {
-            if spec.frame.shadow > 0.0 {
+            if spec.blur > 0 {
+                self.apply_backdrop_blur(seen, at, canvas);
+            } else if spec.frame.shadow > 0.0 {
                 self.shadow(r, spec.radius, spec.frame.shadow, canvas);
             }
             match spec.content {
@@ -432,6 +525,37 @@ impl Painter<'_> {
             self.clips.push(canvas.clip(self.tree.scrolled_view(step.at, r)));
             *vis = visible_bounds(canvas);
         }
+    }
+
+    /// Cold bridge for `El::backdrop_blur`: keeps `enter` compact for programs without blurs.
+    #[cold]
+    #[inline(never)]
+    fn apply_backdrop_blur(&mut self, seen: &[VisibleBox], at: usize, canvas: &mut Canvas) {
+        if let Some(blur) = self.shows.backdrop_blur {
+            blur(self, seen, at, canvas);
+        }
+    }
+
+    /// Non-recursive backdrop pass over `seen[..end]` used when a backdrop-blur box crosses a
+    /// strip boundary or partial clip.
+    #[cold]
+    #[inline(never)]
+    fn draw_backdrop(&mut self, seen: &[VisibleBox], canvas: &mut Canvas) {
+        let mut saved_clips = Vec::new();
+        std::mem::swap(self.clips, &mut saved_clips);
+        let saved_blur = self.shows.backdrop_blur.take();
+        let (mut vis, wavy, mut i) = (visible_bounds(canvas), self.spelling.hooks().map(|hooks| hooks.wavy), 0);
+        while let Some(step) = seen.get(i) {
+            let skip_open_fade = step.leaving && step.fade == Fade::Starts && Fading::ends_of(seen, i).is_none();
+            i = match (step.leaving, step.fade, skip_open_fade) {
+                (false, _, _) => (self.enter(seen, i, &mut vis, wavy, canvas), i + 1).1,
+                (true, Fade::No, _) => (self.leave(step, &mut vis, canvas), i + 1).1,
+                (true, _, true) => i + 1,
+                (true, _, false) => self.shows.fade.map_or(i + 1, |fades| (fades.draw)(self, seen, i, canvas)),
+            };
+        }
+        self.shows.backdrop_blur = saved_blur;
+        std::mem::swap(self.clips, &mut saved_clips);
     }
 
     /// The shadow under a box at `r` with corner `radius`, reaching so far: where the app
@@ -1010,6 +1134,135 @@ mod tests {
             assert_eq!(screen.pixels, Surface::draw(&mut ui, 64).pixels);
         }
     }
+
+    #[test]
+    fn scoped_ids_keep_widget_ids_stable_when_dynamic_siblings_change() {
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 240.0, h: 120.0 }, 1.0);
+        let run = |ui: &mut Ui, count: usize| {
+            let mut btn_id = 0;
+            let mut clicked = false;
+            ui.run(&mut |ui| {
+                ui.el().flow(crate::Flow::Stack).grow().open();
+                ui.scope("dynamic", |ui| {
+                    for _ in 0..count {
+                        ui.el().size(4.0, 4.0).show();
+                    }
+                });
+                let resp = ui.button("Act");
+                btn_id = resp.id;
+                clicked |= resp.clicked;
+                ui.close();
+            });
+            (btn_id, clicked)
+        };
+        let (id_a, _) = run(&mut ui, 2);
+        let (id_b, _) = run(&mut ui, 9);
+        assert_eq!(id_a, id_b);
+        assert_ne!(id_a, 0);
+        // Press while 2 dynamic siblings exist, change to 7 siblings mid-click, release -> still clicks!
+        let r = ui.visible_boxes.rects[&id_a];
+        let mid = crate::geom::pt(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        ui.event(crate::Event::Move(mid));
+        run(&mut ui, 2);
+        ui.event(crate::Event::Press(crate::Button::Left, crate::Mods::NONE));
+        run(&mut ui, 2);
+        run(&mut ui, 7);
+        ui.event(crate::Event::Release(crate::Button::Left));
+        let (_, clicked) = run(&mut ui, 7);
+        assert!(clicked, "button inside stable scope must click even when dynamic siblings change mid-click");
+    }
+
+    #[test]
+    fn spring_preserves_velocity_and_settles_to_target() {
+        use std::time::Duration;
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 200.0, h: 80.0 }, 1.0);
+        let mut t = Duration::ZERO;
+        let mut step = |ui: &mut Ui, dt_ms: u64, target: f32, spring: crate::Spring| {
+            t += Duration::from_millis(dt_ms);
+            ui.set_time(t);
+            let mut out = 0.0;
+            ui.run(&mut |ui| {
+                let id = ui.id("s");
+                out = ui.spring(id, target, spring);
+            });
+            out
+        };
+        assert_eq!(step(&mut ui, 0, 0.0, crate::Spring::SNAPPY), 0.0);
+        let v1 = step(&mut ui, 16, 100.0, crate::Spring::SNAPPY);
+        let v2 = step(&mut ui, 16, 100.0, crate::Spring::SNAPPY);
+        assert!(v1 > 0.0 && v2 > v1 && v2 < 100.0, "spring should advance smoothly: v1={v1}, v2={v2}");
+        assert!(ui.wake_in().is_some());
+        // Flip target mid-flight: velocity keeps moving slightly upward before reversing cleanly.
+        let v3 = step(&mut ui, 16, 0.0, crate::Spring::SNAPPY);
+        assert!(v3.is_finite());
+        let mut settled = v3;
+        for _ in 0..120 {
+            settled = step(&mut ui, 16, 0.0, crate::Spring::SNAPPY);
+        }
+        assert_eq!(settled, 0.0);
+        assert!(ui.wake_in().is_none(), "settled spring must not keep waking");
+        // Reduced motion snaps immediately.
+        ui.set_preferences(crate::Preferences { reduced_motion: true, ..Default::default() });
+        assert_eq!(step(&mut ui, 16, 42.0, crate::Spring::BOUNCY), 42.0);
+    }
+
+    #[test]
+    fn backdrop_blur_matches_across_strips_and_partial_redraws() {
+        // Solid colour blur must be bit-exact identity.
+        let mut solid = vec![0xff33_6699u32; 40 * 30];
+        let mut tmp = Vec::new();
+        crate::canvas::blur_pixels(&mut solid, &mut tmp, 40, 30, 12);
+        assert!(solid.iter().all(|&p| p == 0xff33_6699));
+
+        let describe = |ui: &mut Ui, flip: bool| {
+            ui.el().flow(crate::Flow::Stack).w(crate::Length::Px(220.0)).h(crate::Length::Px(140.0)).open();
+            // High-contrast vertical stripes behind the glass card.
+            ui.row().grow().open();
+            for i in 0..8 {
+                let col = if (i % 2 == 0) ^ flip { Color::rgb(0x102040) } else { Color::rgb(0xe040a0) };
+                ui.el().grow().fill(col).show();
+            }
+            ui.close();
+            // Frosted-glass rounded card crossing the y=64 strip boundary, with drop shadow.
+            ui.column()
+                .place(crate::Align::Center)
+                .w(crate::Length::Px(140.0))
+                .h(crate::Length::Px(80.0))
+                .radius(12.0)
+                .shadow(8.0)
+                .backdrop_blur(14.0)
+                .fill(Color::rgba(255, 255, 255, 48))
+                .border(Color::rgba(255, 255, 255, 96), 1.0)
+                .pad(10.0)
+                .open();
+            ui.label("Glass");
+            ui.close();
+            ui.close();
+        };
+
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 220.0, h: 140.0 }, 1.0);
+        ui.run(&mut |ui| describe(ui, false));
+
+        // 64-row strip draw MUST match full-height single-buffer draw pixel for pixel.
+        let full = Surface::draw(&mut ui, 140);
+        let striped = Surface::draw(&mut ui, 64);
+        assert_eq!(striped.pixels, full.pixels, "backdrop_blur must be seamless across strip boundaries");
+
+        // Verify pixels inside the glass card are actually blurred (not crisp stripe colors).
+        let center_px = full.pixels[70 * 220 + 110];
+        assert_ne!(center_px, 0xff10_2040);
+        assert_ne!(center_px, 0xffe0_40a0);
+
+        // Partial redraw after background behind the card flips must match full draw pixel for pixel.
+        let mut screen = full;
+        let changed = ui.run(&mut |ui| describe(ui, true));
+        assert!(!changed.is_empty());
+        screen.redraw(&mut ui, changed);
+        assert_eq!(screen.pixels, Surface::draw(&mut ui, 64).pixels, "partial redraw behind backdrop_blur must match full redraw");
+    }
 }
 
 #[cfg(all(test, feature = "gpu-draw"))]
@@ -1060,5 +1313,18 @@ mod gpu_tests {
         canvas.clip(crate::geom::rect(220.0, 10.0, 60.0, 60.0));
         ui.paint(&mut canvas);
         assert!(!list.failed);
+    }
+
+    #[test]
+    fn backdrop_blur_falls_back_cleanly_on_gpu() {
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 160.0, h: 100.0 }, 1.0);
+        ui.run(&mut |ui| {
+            ui.el().w(Length::Px(120.0)).h(Length::Px(60.0)).backdrop_blur(10.0).fill(Color::rgba(255, 255, 255, 40)).show();
+        });
+        let mut list = DrawList::default();
+        list.begin([160, 100]);
+        ui.paint(&mut Canvas::recording(&mut list, 160, 100, (0, 0), 1.0));
+        assert!(list.failed, "backdrop_blur must request CPU fallback when recording for GPU");
     }
 }

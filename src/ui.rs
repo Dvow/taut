@@ -405,6 +405,25 @@ fn touching(places: &[Rect]) -> Option<(usize, usize)> {
     None
 }
 
+/// Widens dirty regions to cover any visible backdrop-blur box whose rect overlaps a change.
+#[cold]
+#[inline(never)]
+fn expand_backdrop_blurs(tree: &Tree, boxes: &[crate::visible_boxes::VisibleBox], window: Rect, places: &mut Vec<Rect>, dirty: &mut Rect) {
+    let mut extra = Vec::new();
+    for _ in 0..2 {
+        extra.clear();
+        let blurs = boxes.iter().filter(|seen| !seen.leaving && tree.specs[seen.at as usize].blur > 0);
+        extra.extend(blurs.filter(|seen| places.iter().any(|place| !place.intersect(seen.rect).is_empty())).map(|seen| seen.rect));
+        if extra.is_empty() {
+            break;
+        }
+        for rect in &extra {
+            *dirty = dirty.union(*rect);
+            take_in(places, rect.intersect(window));
+        }
+    }
+}
+
 /// What changed when nothing moved: each box whose look differs from what was on screen.
 fn find_changed(marks: &[(u64, Rect)], shown: &[(u64, Rect)], note: &mut impl FnMut(Rect)) {
     for (&(look, area), &(before, was)) in marks.iter().zip(shown.iter()) {
@@ -472,6 +491,65 @@ fn away(here: Rect, there: Rect, axis: usize, forward: bool) -> Option<f32> {
     let ([from, to], [near, far]) = (turned(along(here, axis)), turned(along(there, axis)));
     let ([low, high], [left, right]) = (along(here, 1 - axis), along(there, 1 - axis));
     (near >= (from + to) / 2.0 && far > to).then(|| (near - to).max(0.0) + 2.0 * (left - high).max(low - right).max(0.0))
+}
+
+/// Spring stiffness and damping for [`Ui::spring`]: higher `stiffness` pulls faster toward the
+/// target; higher `damping` settles with less overshoot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spring {
+    /// Pull toward the target (per second squared).
+    pub stiffness: f32,
+    /// Resistance to velocity (per second).
+    pub damping: f32,
+}
+
+impl Spring {
+    /// Crisp, responsive motion with almost no overshoot.
+    pub const SNAPPY: Self = Self { stiffness: 320.0, damping: 28.0 };
+    /// Gentle, critically damped motion with no overshoot.
+    pub const SMOOTH: Self = Self { stiffness: 180.0, damping: 27.0 };
+    /// Playful motion with a noticeable bounce.
+    pub const BOUNCY: Self = Self { stiffness: 260.0, damping: 14.0 };
+    /// Custom stiffness and damping.
+    pub const fn new(stiffness: f32, damping: f32) -> Self {
+        Self { stiffness, damping }
+    }
+}
+
+impl Default for Spring {
+    fn default() -> Self {
+        Self::SNAPPY
+    }
+}
+
+/// A number moving toward a target on a damped spring (`Ui::spring`).
+struct SpringState {
+    value: f32,
+    velocity: f32,
+    at: Duration,
+    asked: bool,
+}
+
+impl SpringState {
+    /// Advances the spring to `now` toward `target` in stable fixed substeps; returns whether it
+    /// is still moving.
+    fn step(&mut self, now: Duration, target: f32, spring: Spring) -> bool {
+        let mut dt = now.saturating_sub(self.at).as_secs_f32().min(0.1);
+        self.at = now;
+        let (k, c) = (spring.stiffness.max(1.0), spring.damping.max(0.1));
+        while dt > 0.0 {
+            let h = dt.min(1.0 / 240.0);
+            let acc = (target - self.value) * k - self.velocity * c;
+            self.velocity += acc * h;
+            self.value += self.velocity * h;
+            dt -= h;
+        }
+        if (self.value - target).abs() < 1e-3 && self.velocity.abs() < 1e-2 {
+            (self.value, self.velocity) = (target, 0.0);
+            return false;
+        }
+        true
+    }
 }
 
 /// A number animating from one value to another (`Ui::animate`).
@@ -723,6 +801,11 @@ pub struct Ui {
     /// animations carries no code to build or drop them.
     tweens: Option<Box<dyn std::any::Any>>,
     tweens_retain: Option<fn(&mut dyn std::any::Any)>,
+    /// Active `Ui::spring` states, lazily initialized the same way as `tweens`.
+    springs: Option<Box<dyn std::any::Any>>,
+    springs_retain: Option<fn(&mut dyn std::any::Any)>,
+    /// Active [`Ui::push_id`] scopes: `(open_depth, saved_id_seed, saved_children)`.
+    pub(crate) id_scopes: Vec<(usize, u64, u32)>,
     /// The text being edited.
     pub(crate) edit: Edit,
     /// For the one non-text box being typed into: which box, and the typed text. And a scratch
@@ -805,6 +888,8 @@ pub struct Ui {
     /// What see-through boxes keep: a `paint::Fading` behind a type-erased pointer, so a program
     /// with none has no code to drop one. (Made by the first.)
     pub(crate) fading: Option<Box<dyn std::any::Any>>,
+    /// Per-frame token for caching `El::backdrop_blur` across paint strips.
+    blur_gen: u64,
     /// A box was hidden this run ([`El::hidden`](crate::El::hidden)): what keeps focus out of
     /// it, set by that box and reached no other way.
     pub(crate) hiding: Option<fn(&mut Ui)>,
@@ -939,6 +1024,9 @@ impl Ui {
             gutters: ById::default(),
             tweens: None,
             tweens_retain: None,
+            springs: None,
+            springs_retain: None,
+            id_scopes: Vec::new(),
             edit: Edit::default(),
             entry: (0, String::new()),
             scratch: String::new(),
@@ -996,6 +1084,7 @@ impl Ui {
             counts: ById::default(),
             clips: Vec::new(),
             fading: None,
+            blur_gen: 0,
             hiding: None,
             stops: Vec::new(),
         };
@@ -1307,6 +1396,9 @@ impl Ui {
         if let (Some(tweens), Some(retain)) = (&mut self.tweens, self.tweens_retain) {
             retain(tweens.as_mut());
         }
+        if let (Some(springs), Some(retain)) = (&mut self.springs, self.springs_retain) {
+            retain(springs.as_mut());
+        }
         // Requests for a box never described in the run are dropped.
         self.asks.settled();
         self.find_changes();
@@ -1353,6 +1445,7 @@ impl Ui {
         #[cfg(any(target_os = "ios", target_family = "wasm"))]
         self.crossing.offers.clear();
         self.bar.clear();
+        self.id_scopes.clear();
         self.asks.begin();
         (self.shapes_used, self.enabled, self.join_next, self.cells_next, self.pointer_shown, self.moves_wanted, self.hiding) = (0, true, false, false, false, false, None);
         self.input.held_asked = false;
@@ -1434,6 +1527,7 @@ impl Ui {
         if self.open.len() != 1 {
             self.never_closed();
         }
+        debug_assert!(self.id_scopes.is_empty(), "ui.push_id() was called without a matching ui.pop_id() before the run ended");
         // A pan-and-zoom area's content is seen at its zoom: see `pan_zoom`.
         if let Some(settle) = self.pan_zoom_views.settle {
             settle(self);
@@ -1471,6 +1565,10 @@ impl Ui {
         // With every mark made: what see-through boxes' layers depend on (see `paint::Fading`).
         if let Some(fades) = self.shows.fade {
             (fades.key)(self);
+        }
+        if self.shows.backdrop_blur.is_some() {
+            static NEXT_BLUR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            self.blur_gen = NEXT_BLUR_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.scroll();
         // An Escape nothing in the innermost dialog took closes it, in the next pass.
@@ -1883,7 +1981,7 @@ impl Ui {
             // (A box that draws nothing keeps its place in the list, so that while nothing
             // moves this run's list matches the last one by index. A box with only a shadow
             // draws it.)
-            if spec.fill.is_none() && spec.border.is_none() && spec.content == Content::None && spec.frame.shadow <= 0.0 && !scrolls && !ringed && spec.fade == 0 {
+            if spec.fill.is_none() && spec.border.is_none() && spec.content == Content::None && spec.frame.shadow <= 0.0 && !scrolls && !ringed && spec.fade == 0 && spec.blur == 0 {
                 marks.push((0, Rect::EMPTY));
                 continue;
             }
@@ -1902,7 +2000,7 @@ impl Ui {
                 Content::Stripes { color, first_row } => [0x7374_7269_7065 ^ first_row.map_or(u64::MAX, |row| row as u64 & 1), color.0 as u64],
             };
             let marked = spec.select.map_or(u64::MAX, |[from, to]| pair(from, to));
-            let flags = ringed as u32 | ((lit == bar_id(spec.id, 1)) as u32) << 1 | ((lit == bar_id(spec.id, 0)) as u32) << 2;
+            let flags = ringed as u32 | ((lit == bar_id(spec.id, 1)) as u32) << 1 | ((lit == bar_id(spec.id, 0)) as u32) << 2 | (spec.blur as u32) << 8;
             let words = [
                 what,
                 how,
@@ -2144,6 +2242,12 @@ impl Ui {
         } else {
             find_moved(counts, marks, shown, &mut note);
         }
+        drop(note);
+        // Anything that changed behind a backdrop-blur box invalidates the whole blurred box so
+        // partial redraws match full redraws pixel for pixel.
+        if self.shows.backdrop_blur.is_some() && !places.is_empty() {
+            expand_backdrop_blurs(&self.tree, &self.visible_boxes.boxes, window, places, dirty);
+        }
         // Regions that came to touch merge. Where they cover most of their bounding rectangle,
         // that is drawn in one go.
         let around = if places.len() <= 1 {
@@ -2193,6 +2297,7 @@ impl Ui {
             after: self.edit.after,
             spelling: &self.asks.spelling,
             fading: &mut self.fading,
+            blur_gen: self.blur_gen,
         };
         painter.draw(&self.visible_boxes.boxes, canvas);
     }
@@ -2316,6 +2421,36 @@ impl Ui {
         tween.asked = true;
         let value = tween.at(now, over);
         if value != target {
+            self.wake_after(FRAME);
+        }
+        value
+    }
+
+    /// A number pulled toward `target` by a damped [`Spring`], keeping its velocity when `target`
+    /// changes mid-motion. `id` names the number. While it moves the interface keeps running; one
+    /// not asked for in a run is forgotten. (With reduced motion, it snaps to `target` at once.)
+    #[doc(alias("animation"))]
+    pub fn spring(&mut self, id: Id, target: f32, spring: Spring) -> f32 {
+        fn retain_springs(any: &mut dyn std::any::Any) {
+            if let Some(springs) = any.downcast_mut::<ById<SpringState>>() {
+                springs.retain(|_, state| std::mem::take(&mut state.asked));
+            }
+        }
+        if !target.is_finite() || self.preferences.current.reduced_motion {
+            if let Some(springs) = self.springs.as_deref_mut().and_then(|any| any.downcast_mut::<ById<SpringState>>()) {
+                springs.remove(&id);
+            }
+            return target;
+        }
+        let now = self.now;
+        self.springs_retain = Some(retain_springs);
+        let any = self.springs.get_or_insert_with(|| Box::new(ById::<SpringState>::default()));
+        let Some(springs) = any.downcast_mut::<ById<SpringState>>() else { return target };
+        let state = springs.entry(id).or_insert(SpringState { value: target, velocity: 0.0, at: now, asked: true });
+        state.asked = true;
+        let moving = state.step(now, target, spring);
+        let value = state.value;
+        if moving {
             self.wake_after(FRAME);
         }
         value

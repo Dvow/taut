@@ -485,7 +485,7 @@ pub use text_edit::{TextCommand, TextEditState};
 pub use theme::{ContrastColors, Theme};
 pub use touch::{Stylus, Touch, TouchPhase, Zoom};
 pub use tree_view::{TreeItem, TreeView};
-pub use ui::{Icon, Picture, Response, Ui};
+pub use ui::{Icon, Picture, Response, Spring, Ui};
 pub use variable_fonts::FontAxis;
 #[cfg(feature = "video")]
 pub use video::{CaptionsError, Track, Video, VideoError, VideoSource};
