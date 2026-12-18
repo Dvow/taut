@@ -210,9 +210,8 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
 - Refused as implausible: single-colour arithmetic JPEGs with more blocks than file bits;
   single-colour lossless WebPs over 2,048 pixels per file byte.
 - Icons pick their image by size, then depth; Windows prefers a deeper image of another size.
-- Lossy WebP decodes about 4× slower than an equivalent JPEG (a 1920×1080 photo: 60 ms against
-  14 ms), most of it the loop filter and the boolean decoder, done one pixel and one bit at a
-  time.
+- Lossy WebP decodes a 1920×1080 photo in about 14–17 ms in safe Rust (roughly matching an
+  equivalent JPEG).
 - SVG: images in other files only through the app's loader; drawings an image brings, four
   deep at most. SMIL as frames (`svg::encode_animation`): a minute at most, timed parts only. In
   a window (`AnimatedDrawing`): the pointer is over a shape's fill or stroke (masks aside, as in
