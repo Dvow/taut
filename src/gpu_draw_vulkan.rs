@@ -88,6 +88,8 @@ const STAGE_SHADERS: u32 = 0x4 | 0x8 | STAGE_FRAGMENT_SHADER;
 /// The descriptors of the set every pipeline reads: the cache and patches; on Windows with
 /// `video`, four videos' frames too (`video_vulkan`).
 const NAMED: usize = if cfg!(all(windows, feature = "video")) { 6 } else { 2 };
+/// How many draws may be in flight at once without stalling the CPU.
+const FRAMES: usize = 2;
 
 /// Where an image is before drawing and what used it: its layout, access and stage.
 #[derive(Clone, Copy, Debug)]
@@ -139,13 +141,15 @@ pub(crate) struct Pipeline {
     layout: Handle,
     pipeline: Handle,
     descriptors: Handle,
-    set: Handle,
+    sets: [Handle; FRAMES],
     sampler: Handle,
     textures: [Texture; 2],
     /// The textures have been readied for shaders.
     readied: bool,
-    staging: Written,
-    quads: Written,
+    staging: [Written; FRAMES],
+    quads: [Written; FRAMES],
+    /// Active ring slot for `staging`, `quads` and `sets`.
+    slot: usize,
     /// The image drawn into last, its size, its view and framebuffer.
     target: (Handle, [i32; 2], Handle, Handle),
     /// The copies into each texture, kept for their room.
@@ -162,7 +166,7 @@ unsafe impl Send for Pipeline {}
 impl std::fmt::Debug for Pipeline {
     #[inline]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Pipeline").field("dual", &self.dual).field("staging", &self.staging.room).field("quads", &self.quads.room).finish_non_exhaustive()
+        f.debug_struct("Pipeline").field("dual", &self.dual).field("staging", &self.staging[self.slot].room).field("quads", &self.quads[self.slot].room).finish_non_exhaustive()
     }
 }
 
@@ -190,12 +194,13 @@ impl Pipeline {
             layout: 0,
             pipeline: 0,
             descriptors: 0,
-            set: 0,
+            sets: [0; FRAMES],
             sampler: 0,
             textures: [Texture::default(); 2],
             readied: false,
-            staging: Written::default(),
-            quads: Written::default(),
+            staging: [Written::default(); FRAMES],
+            quads: [Written::default(); FRAMES],
+            slot: 0,
             target: (0, [0; 2], 0, 0),
             copies: [Vec::new(), Vec::new()],
             #[cfg(all(feature = "video", any(unix, windows)))]
@@ -204,9 +209,16 @@ impl Pipeline {
         let textures = [made.texture()?, made.texture()?];
         made.textures = textures;
         (made.pass, made.sampler) = (made.render_pass()?, made.sampler()?);
-        made.set = made.descriptor_set()?;
+        made.sets = made.descriptor_sets()?;
         made.pipeline = made.pipeline(made.pixels(), made.layout)?;
         Some(made)
+    }
+
+    /// Selects which ring slot (`0..FRAMES`) subsequent `record` / `name_frames` calls write into.
+    #[cfg(windows)]
+    #[inline]
+    pub(crate) fn use_slot(&mut self, slot: usize) {
+        self.slot = slot % FRAMES;
     }
 
     /// The fragment shader: blending GDI's runs per channel with `dual` (reading videos' frames
@@ -310,40 +322,40 @@ impl Pipeline {
         (unsafe { (self.calls.vkCreateSampler)(self.device, &asked, null(), &mut sampler) } == 0).then_some(sampler)
     }
 
-    /// The descriptor set naming the cache and patch images (and on Windows with `video`, four
-    /// videos' frames: the cache until they are named), its layout, pool and the pipeline's
-    /// layout made with it.
-    fn descriptor_set(&mut self) -> Option<Handle> {
+    /// The descriptor sets (one per in-flight slot) naming the cache and patch images (and on
+    /// Windows with `video`, four videos' frames: the cache until they are named), their layout,
+    /// pool and the pipeline's layout made with it.
+    fn descriptor_sets(&mut self) -> Option<[Handle; FRAMES]> {
         let (calls, device) = (&self.calls, self.device);
         let binding = |at: usize| VkDescriptorSetLayoutBinding { binding: at as u32, descriptor_type: SAMPLED, count: 1, stages: 0x10, ..Default::default() };
         let bindings: [VkDescriptorSetLayoutBinding; NAMED] = std::array::from_fn(binding);
-        let sizes = VkDescriptorPoolSize { descriptor_type: SAMPLED, count: NAMED as u32 };
-        let (mut set, mut layout, mut pool, mut pipeline_layout) = (0, 0, 0, 0);
+        let sizes = VkDescriptorPoolSize { descriptor_type: SAMPLED, count: (FRAMES * NAMED) as u32 };
+        let (mut sets, mut layout, mut pool, mut pipeline_layout) = ([0; FRAMES], 0, 0, 0);
         // SAFETY: the device is alive; each description is whole and what it points to lives
         // through the call. What is made is held by the pipeline.
         unsafe {
             let described = VkDescriptorSetLayoutCreateInfo { kind: 32, binding_count: NAMED as u32, bindings: bindings.as_ptr(), ..Default::default() };
             (calls.vkCreateDescriptorSetLayout)(device, &described, null(), &mut layout);
-            let pooled = VkDescriptorPoolCreateInfo { kind: 33, max_sets: 1, size_count: 1, sizes: &sizes, ..Default::default() };
+            let pooled = VkDescriptorPoolCreateInfo { kind: 33, max_sets: FRAMES as u32, size_count: 1, sizes: &sizes, ..Default::default() };
             (calls.vkCreateDescriptorPool)(device, &pooled, null(), &mut pool);
             (self.set_layout, self.descriptors) = (layout, pool);
             if layout == 0 || pool == 0 {
                 return None;
             }
-            let asked = VkDescriptorSetAllocateInfo { kind: 34, pool, count: 1, layouts: &layout, ..Default::default() };
+            let layouts = [layout; FRAMES];
+            let asked = VkDescriptorSetAllocateInfo { kind: 34, pool, count: FRAMES as u32, layouts: layouts.as_ptr(), ..Default::default() };
             let laid = VkPipelineLayoutCreateInfo { kind: 30, set_layout_count: 1, set_layouts: &layout, ..Default::default() };
-            if (calls.vkAllocateDescriptorSets)(device, &asked, &mut set) != 0 || (calls.vkCreatePipelineLayout)(device, &laid, null(), &mut pipeline_layout) != 0 {
+            if (calls.vkAllocateDescriptorSets)(device, &asked, sets.as_mut_ptr()) != 0 || (calls.vkCreatePipelineLayout)(device, &laid, null(), &mut pipeline_layout) != 0 {
                 return None;
             }
         }
         self.layout = pipeline_layout;
         let views: [Handle; NAMED] = std::array::from_fn(|at| self.textures[usize::from(at == 1)].view);
-        self.name(set, 0, &views);
-        Some(set)
+        sets.iter().for_each(|set| self.name(*set, 0, &views));
+        Some(sets)
     }
 
-    /// Names `views` in descriptor set `set`, from binding `first` on. (Nothing the device runs
-    /// uses the set now: each submit is waited for.)
+    /// Names `views` in descriptor set `set`, from binding `first` on.
     fn name(&self, set: Handle, first: usize, views: &[Handle]) {
         for (at, view) in views.iter().enumerate() {
             let image = VkDescriptorImageInfo { sampler: self.sampler, view: *view, layout: LAYOUT_SHADER_READ_ONLY };
@@ -354,12 +366,12 @@ impl Pipeline {
         }
     }
 
-    /// Names videos' frames `views` (this part's, in order) at bindings 2 to 5 of the descriptor
-    /// set; the cache where there are fewer.
+    /// Names videos' frames `views` (this part's, in order) at bindings 2 to 5 of the active
+    /// descriptor set; the cache where there are fewer.
     #[cfg(all(windows, feature = "video"))]
     pub(crate) fn name_frames(&self, views: &[Handle]) {
         let named: [Handle; 4] = std::array::from_fn(|nth| views.get(nth).copied().unwrap_or(self.textures[0].view));
-        self.name(self.set, 2, &named);
+        self.name(self.sets[self.slot], 2, &named);
     }
 
     /// A pipeline of fragment shader `pixels` and `layout`: instanced quads as triangle strips,
@@ -551,15 +563,16 @@ impl Pipeline {
     /// `ready_frames` readied.
     #[allow(clippy::too_many_arguments)] // (What drawing into another's image takes.)
     pub(crate) fn record(&mut self, commands: Object, image: Handle, size: [i32; 2], list: &DrawList, area: [i32; 4], was: Was, after: u32) -> bool {
-        let mut staging = std::mem::take(&mut self.staging);
-        let mut quads = std::mem::take(&mut self.quads);
+        let slot = self.slot;
+        let mut staging = std::mem::take(&mut self.staging[slot]);
+        let mut quads = std::mem::take(&mut self.quads[slot]);
         let held = self.hold(&mut staging, list.staging.len() * 4, USAGE_COPIED_FROM) && self.hold(&mut quads, list.quads.len().max(1) * size_of::<Quad>(), USAGE_VERTICES);
-        (self.staging, self.quads) = (staging, quads);
+        (self.staging[slot], self.quads[slot]) = (staging, quads);
         let Some(frame) = self.framebuffer(image, size).filter(|_| held) else { return false };
         // SAFETY: both buffers hold that much, mapped; nothing on the device reads them now.
         unsafe {
-            std::ptr::copy_nonoverlapping(list.staging.as_ptr(), self.staging.at.cast::<u32>(), list.staging.len());
-            std::ptr::copy_nonoverlapping(list.quads.as_ptr(), self.quads.at.cast::<Quad>(), list.quads.len());
+            std::ptr::copy_nonoverlapping(list.staging.as_ptr(), self.staging[slot].at.cast::<u32>(), list.staging.len());
+            std::ptr::copy_nonoverlapping(list.quads.as_ptr(), self.quads[slot].at.cast::<Quad>(), list.quads.len());
         }
         self.put_up(commands, list);
         #[cfg(all(feature = "video", any(unix, windows)))]
@@ -631,7 +644,7 @@ impl Pipeline {
         unsafe {
             (self.calls.vkCmdPipelineBarrier)(commands, STAGE_SHADERS, STAGE_TRANSFER, 0, 0, null(), 0, null(), 1, &to_copy);
             if !copies.is_empty() {
-                (self.calls.vkCmdCopyBufferToImage)(commands, self.staging.buffer, image, LAYOUT_TRANSFER_DESTINATION, copies.len() as u32, copies.as_ptr());
+                (self.calls.vkCmdCopyBufferToImage)(commands, self.staging[self.slot].buffer, image, LAYOUT_TRANSFER_DESTINATION, copies.len() as u32, copies.as_ptr());
             }
             (self.calls.vkCmdPipelineBarrier)(commands, STAGE_TRANSFER, STAGE_SHADERS, 0, 0, null(), 0, null(), 1, &to_read);
         }
@@ -641,10 +654,11 @@ impl Pipeline {
     /// shows frames of pipelines of their own (Android, Linux), in runs each bound to its kind's
     /// (`video_vulkan::Frames::runs`).
     fn draw_quads(&self, commands: Object, list: &DrawList) {
+        let set = self.sets[self.slot];
         #[cfg(all(feature = "video", unix))]
         if let Some(frames) = self.frames.as_ref().filter(|frames| frames.drawing()) {
             for (run, kind) in frames.runs(&list.quads) {
-                frames.bind(commands, self.set, kind);
+                frames.bind(commands, set, kind);
                 // SAFETY: the commands are being recorded; the run's quads lie in the buffer.
                 unsafe { (self.calls.vkCmdDraw)(commands, 4, run.len() as u32, 0, run.start as u32) };
             }
@@ -653,7 +667,7 @@ impl Pipeline {
         // SAFETY: the commands are being recorded; everything bound is the pipeline's.
         unsafe {
             (self.calls.vkCmdBindPipeline)(commands, 0, self.pipeline);
-            (self.calls.vkCmdBindDescriptorSets)(commands, 0, self.layout, 0, 1, &self.set, 0, null());
+            (self.calls.vkCmdBindDescriptorSets)(commands, 0, self.layout, 0, 1, &set, 0, null());
             (self.calls.vkCmdDraw)(commands, 4, list.quads.len() as u32, 0, 0);
         }
     }
@@ -669,7 +683,7 @@ impl Pipeline {
         unsafe {
             (calls.vkCmdBeginRenderPass)(commands, &begun, 0);
             if !list.quads.is_empty() {
-                (calls.vkCmdBindVertexBuffers)(commands, 0, 1, &self.quads.buffer, &offset);
+                (calls.vkCmdBindVertexBuffers)(commands, 0, 1, &self.quads[self.slot].buffer, &offset);
                 (calls.vkCmdSetViewport)(commands, 0, 1, &viewport);
                 (calls.vkCmdSetScissor)(commands, 0, 1, &scissor);
                 self.draw_quads(commands, list);
@@ -685,7 +699,7 @@ impl Drop for Pipeline {
         #[cfg(all(feature = "video", any(unix, windows)))]
         drop(self.frames.take());
         self.forget_target();
-        [self.staging, self.quads].into_iter().for_each(|written| self.unwritten(written));
+        self.staging.into_iter().chain(self.quads).for_each(|written| self.unwritten(written));
         self.textures.into_iter().for_each(|texture| self.let_go_of(texture));
         let (calls, device) = (&self.calls, self.device);
         // SAFETY: each is held once, by this pipeline; null handles are let be.

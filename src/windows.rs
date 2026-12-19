@@ -2238,6 +2238,8 @@ impl State {
                 // A window blocked by a dialog now closing gets keyboard and pointer back
                 // first, so Windows returns focus to it.
                 self.keep_blocked();
+                #[cfg(feature = "gpu")]
+                self.device.as_mut().map(crate::gpu_windows::Device::idle);
                 self.windows.remove(at).destroy();
             }
         }
@@ -2640,7 +2642,7 @@ impl State {
     /// until its first paint if `cloak`. Its interface hears what shows it.
     fn give_shown(&mut self, at: usize, cloak: bool) {
         let (hwnd, size) = (self.windows[at].hwnd, [self.windows[at].wide, self.windows[at].high]);
-        let shown = self.device.as_ref().and_then(|device| crate::gpu_windows::Shown::new(device, hwnd, size));
+        let shown = self.device.as_mut().and_then(|device| crate::gpu_windows::Shown::new(device, hwnd, size));
         let renderer = match (&shown, &self.device) {
             (Some(_), Some(device)) => device.renderer(),
             _ => crate::platform::Renderer::Cpu,
@@ -2707,7 +2709,7 @@ impl State {
     /// Gives window `at`'s swap chain and texture its new size, and has all of it drawn again. A
     /// failure is a lost device.
     fn fit_shown(&mut self, at: usize) {
-        let (Some(device), window) = (&self.device, &mut self.windows[at]) else { return };
+        let (Some(device), window) = (&mut self.device, &mut self.windows[at]) else { return };
         let Some(shown) = &mut window.shown else { return };
         match shown.fit(device, [window.wide, window.high]) {
             // SAFETY: the window is alive.
@@ -2764,7 +2766,8 @@ impl State {
     /// first, if the old one was and one works, else WARP) and drawn again, whole; with no
     /// device, GDI is left. Each one's interface hears what shows it now.
     fn lost(&mut self) {
-        let Some(old) = self.device.take() else { return };
+        let Some(mut old) = self.device.take() else { return };
+        old.idle();
         let had: Vec<usize> = (0..self.windows.len()).filter(|at| self.windows[*at].shown.take().is_some()).collect();
         self.device = crate::gpu_windows::Device::again(old);
         for at in had {
@@ -3291,6 +3294,10 @@ unsafe fn answer(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> Option<isize> {
         // (Windows is destroying it already: asking again does nothing.)
         WM_DESTROY if at > 0 => {
             state.request_close(at);
+            #[cfg(feature = "gpu")]
+            if let Some(device) = &mut state.device {
+                device.idle();
+            }
             state.windows.remove(at).destroy();
             state.run();
         }
@@ -3331,6 +3338,10 @@ unsafe fn first_destroyed(hwnd: HANDLE, state: &mut State) {
     let dragging = OUTWARD.get().is_some_and(|out| (out.dragging)());
     let ole_uninit = if state.ole == Some(true) && !dragging { DROPS.get().map(|d| d.ole_uninit).or_else(|| OUTWARD.get().map(|o| o.ole_uninit)) } else { None };
     let revoke = DROPS.get().filter(|_| state.windows[0].files).map(|d| d.revoke);
+    #[cfg(feature = "gpu")]
+    if let Some(device) = &mut state.device {
+        device.idle();
+    }
     state.windows.drain(1..).for_each(Open::destroy);
     uia::gone(hwnd);
     // A `Waker` wakes no window from now on: the handle may soon be another's.

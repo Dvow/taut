@@ -18,7 +18,7 @@ use crate::{gpu_d3d11, gpu_d3d12, gpu_opengl_windows, gpu_vulkan_windows};
 /// A device of one of the paths.
 enum Made {
     D3d11(gpu_d3d11::Device),
-    D3d12(gpu_d3d12::Device),
+    D3d12(Box<gpu_d3d12::Device>),
     Vulkan(Box<gpu_vulkan_windows::Device>),
     Gl(gpu_opengl_windows::Device),
 }
@@ -109,6 +109,15 @@ impl Device {
         path && self.drawing.takes(area)
     }
 
+    /// Waits for all in-flight GPU work to finish before destroying or resizing window resources.
+    pub(crate) fn idle(&mut self) {
+        match &mut self.made {
+            Made::D3d12(device) => _ = device.wait(),
+            Made::Vulkan(device) => device.idle(),
+            _ => {}
+        }
+    }
+
     /// A device on the first of `asked`'s GPU paths that has one (see `Renderer::tried`). If
     /// `fussy` (`Renderer::Auto`), none over a remote desktop. Never a software device.
     pub(crate) fn gpu(asked: Renderer, fussy: bool) -> Option<Device> {
@@ -127,7 +136,7 @@ impl Device {
         }
         match path {
             Renderer::Direct3D11 => gpu_d3d11::Device::gpu().map(Made::D3d11),
-            Renderer::Direct3D12 => gpu_d3d12::Device::gpu().map(Made::D3d12),
+            Renderer::Direct3D12 => gpu_d3d12::Device::gpu().map(|device| Made::D3d12(Box::new(device))),
             Renderer::Vulkan => gpu_vulkan_windows::Device::gpu().map(|device| Made::Vulkan(Box::new(device))),
             _ => gpu_opengl_windows::Device::gpu().map(Made::Gl),
         }
@@ -187,7 +196,7 @@ pub(crate) enum Shown {
 
 impl Shown {
     /// Window `hwnd` shown by `device`, `size` pixels (made to fit); nothing where it can't be.
-    pub(crate) fn new(device: &Device, hwnd: HANDLE, size: [i32; 2]) -> Option<Shown> {
+    pub(crate) fn new(device: &mut Device, hwnd: HANDLE, size: [i32; 2]) -> Option<Shown> {
         let mut shown = match &device.made {
             Made::D3d11(device) => Shown::D3d11(gpu_d3d11::Shown::new(device, hwnd, size)?),
             Made::D3d12(device) => Shown::D3d12(gpu_d3d12::Shown::new(device, hwnd, size)?),
@@ -199,11 +208,11 @@ impl Shown {
 
     /// Makes what shows the window `size` pixels where it is not. Says whether it was remade
     /// (the window is then to be drawn whole); nothing if that failed.
-    pub(crate) fn fit(&mut self, device: &Device, size: [i32; 2]) -> Option<bool> {
+    pub(crate) fn fit(&mut self, device: &mut Device, size: [i32; 2]) -> Option<bool> {
         if size[0] <= 0 || size[1] <= 0 {
             return Some(false);
         }
-        match (self, &device.made) {
+        match (self, &mut device.made) {
             (Shown::D3d11(shown), Made::D3d11(device)) => shown.fit(device, size),
             (Shown::D3d12(shown), Made::D3d12(device)) => shown.fit(device, size),
             (Shown::Vulkan(shown), Made::Vulkan(device)) => shown.fit(device, size),
@@ -223,7 +232,7 @@ impl Shown {
             match (self, &device.made) {
                 (Shown::D3d11(shown), Made::D3d11(device)) => shown.upload(device, at, size, first, pitch),
                 (Shown::D3d12(shown), Made::D3d12(device)) => shown.upload(device, at, size, first, pitch),
-                (Shown::Vulkan(shown), Made::Vulkan(_)) => shown.upload(at, size, first, pitch),
+                (Shown::Vulkan(shown), Made::Vulkan(device)) => shown.upload(device, at, size, first, pitch),
                 (Shown::Gl(shown), Made::Gl(device)) => shown.upload(device, at, size, first, pitch),
                 _ => {}
             }

@@ -37,7 +37,6 @@ pub(crate) const MASK: f32 = 3.0;
 pub(crate) const RUN: f32 = 4.0;
 pub(crate) const PICTURE: f32 = 5.0;
 pub(crate) const PATCH: f32 = 6.0;
-#[cfg(windows)]
 pub(crate) const KEPT: f32 = 7.0;
 pub(crate) const GRADIENT: f32 = 8.0;
 pub(crate) const PATH: f32 = 9.0;
@@ -64,6 +63,9 @@ const LOOKED_BACK: usize = 512;
 /// The side of the two textures quads read: kept glyphs and runs; this part's patches and
 /// pictures.
 pub(crate) const SIDE: i32 = 2048;
+/// The most pixels one cached image or patch may take in the persistent cache texture so a
+/// single full-screen image never crowds out glyphs.
+const MAX_CACHED_PIXELS: usize = 512 * 512;
 
 /// The most a reduced picture's pixel averages along each axis on the GPU; more is drawn by the
 /// CPU.
@@ -150,6 +152,8 @@ pub(crate) struct DrawList {
     /// Where kept runs drawn on a colour change it: left, top, right, bottom in the run.
     extents: HashMap<u64, [i32; 4]>,
     patch_room: Shelves,
+    /// Per-part deduplication of pictures uploaded into the transient patch texture (`texture 1`).
+    patch_cache: HashMap<u64, [i32; 2]>,
     /// The window's size in pixels.
     size: [f32; 2],
     /// Something can't be drawn this way: the CPU draws the part.
@@ -230,6 +234,7 @@ impl DrawList {
         self.quads.clear();
         self.uploads.clear();
         self.staging.clear();
+        self.patch_cache.clear();
         #[cfg(all(feature = "video", not(target_family = "wasm")))]
         self.frames.clear();
     }
@@ -342,6 +347,34 @@ impl DrawList {
         Some((at, Some(from)))
     }
 
+    /// Like `kept`, for optional persistent caching of images and patches: returns `None` when
+    /// too large or when the cache texture has no room, without failing the part or evicting
+    /// glyphs so callers fall back seamlessly to the transient patch texture.
+    fn kept_optional(&mut self, key: u64, size: [i32; 2]) -> Option<([i32; 4], Option<usize>)> {
+        if let Some(at) = self.cache.get(&key) {
+            return Some((*at, None));
+        }
+        let pixels = (size[0].max(0) as usize).saturating_mul(size[1].max(0) as usize);
+        if pixels == 0 || pixels > MAX_CACHED_PIXELS {
+            return None;
+        }
+        let [left, top] = self.cache_room.place(size[0], size[1])?;
+        let (at, from) = ([left, top, size[0], size[1]], self.staging.len());
+        self.staging.resize(from + pixels, 0);
+        self.uploads.push(Upload { at, from, texture: 0 });
+        self.cache.insert(key, at);
+        Some((at, Some(from)))
+    }
+
+    /// Emits a `KEPT` quad reading premultiplied texels from the persistent cache texture (`0`)
+    /// over `at` (full image bounds in window pixels), clipped to `clip`.
+    #[inline]
+    fn kept_quad(&mut self, at: [i32; 4], texels: [i32; 4], clip: [i32; 4]) {
+        let place = at.map(|side| side as f32);
+        let source = texels.map(|side| side as f32);
+        self.quad(place, clip, [[place[0], place[1], 0.0, 0.0], [0.0; 4], source, [255.0; 4]], KEPT, 0.0);
+    }
+
     /// A run of text drawn once and kept by `key`, `size` big, its top left at `at` in window
     /// pixels: three coverages (red, green, blue) a pixel, which `draw` fills in a row after
     /// another, blended in `color`.
@@ -437,6 +470,22 @@ impl DrawList {
         rows.for_each(|row| self.staging.extend_from_slice(&pixels[row * width + (left - x) as usize..row * width + (right - x) as usize]));
         debug_assert_eq!(self.staging.len() - from, ((right - left) * (bottom - top)) as usize);
         self.laid([left, top, right, bottom], texels);
+    }
+
+    /// Like `pixels`, running `fill` directly into `staging` only on a cache miss (zero work and
+    /// zero allocation on hit). Returns `true` if drawn via persistent cache (`KEPT`).
+    pub(crate) fn pixels_cached_with(&mut self, key: u64, [w, h]: [i32; 2], [x, y]: [i32; 2], clip: [i32; 4], fill: impl FnOnce(&mut [u32])) -> bool {
+        let full = [x, y, x.saturating_add(w), y.saturating_add(h)];
+        let shown = cut(full, clip);
+        if shown[0] >= shown[2] || shown[1] >= shown[3] {
+            return true;
+        }
+        let Some((texels, fresh)) = self.kept_optional(key, [w, h]) else { return false };
+        if let Some(from) = fresh {
+            fill(&mut self.staging[from..from + (w as usize) * (h as usize)]);
+        }
+        self.kept_quad(full, texels, clip);
+        true
     }
 
     /// A patch quad over `area` (window pixels), its texels at `texels` in the patch texture.
@@ -584,11 +633,25 @@ impl DrawList {
     /// go up as they are and the GPU lays them as the CPU would; one reduced more than
     /// `MOST_REDUCED` times, or too big to go up, is drawn by the CPU into a patch.
     pub(crate) fn picture(&mut self, pixels: &[u32], width: usize, r: Rect, radius: f32, scale: f32, clip: [i32; 4]) {
+        self.picture_cached(None, pixels, width, r, radius, scale, clip);
+    }
+
+    /// Like `picture`, using `cache_key` (when supplied by `Ui`'s stored picture table) to keep
+    /// 1:1 pictures in the persistent cache texture across frames and deduplicate scaled pictures
+    /// within the same frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn picture_cached(&mut self, cache_key: Option<u64>, pixels: &[u32], width: usize, r: Rect, radius: f32, scale: f32, clip: [i32; 4]) {
         let height = pixels.len() / width.max(1);
         let shape = [r.x, r.y, r.right(), r.bottom()].map(|side| whole(side * scale));
         let [left, top, right, bottom] = shape.map(|side| side as i32);
         let shown = cut([left, top, right, bottom], clip);
-        if shown[0] >= shown[2] || bottom <= top || height == 0 {
+        if shown[0] >= shown[2] || shown[1] >= shown[3] || bottom <= top || height == 0 {
+            return;
+        }
+        let rad = (radius * scale).min((right - left) as f32 / 2.0).min((bottom - top) as f32 / 2.0).max(0.0);
+        if let Some(base) = cache_key.filter(|_| right - left == width as i32 && bottom - top == height as i32)
+            && self.kept_picture(base, &pixels[..width * height], [left, top, right, bottom], rad, clip)
+        {
             return;
         }
         let steps = [width as f32 / (right - left) as f32, height as f32 / (bottom - top) as f32];
@@ -596,8 +659,10 @@ impl DrawList {
         if !fits {
             return self.patch([left, top, right, bottom], clip, scale, |canvas| canvas.rounded_picture(pixels, width, r, radius));
         }
-        let Some((texels, _)) = self.patch_room([width as i32, height as i32]) else { return };
-        self.staging.extend_from_slice(&pixels[..width * height]);
+        let texels = match self.patch_picture(cache_key, &pixels[..width * height], [width as i32, height as i32]) {
+            Some(at) => at,
+            None => return,
+        };
         let source = [texels[0] as f32, texels[1] as f32, width as f32, height as f32];
         let more = [radius * scale, steps[0], steps[1], 0.0];
         self.quad(shape, clip, [shape, more, source, [255.0; 4]], PICTURE, 1.0);
@@ -626,6 +691,70 @@ impl DrawList {
         let more = [radius * scale, steps[0], steps[1], nth as f32];
         self.quad(shape, clip, [shape, more, [left, top, width, height], [255.0; 4]], FRAME, 1.0);
         true
+    }
+    /// Tries to draw a 1:1 picture from the persistent cache texture (`texture 0`), premultiplying
+    /// and applying rounded corners once on miss.
+    fn kept_picture(&mut self, base: u64, pixels: &[u32], area: [i32; 4], rad: f32, clip: [i32; 4]) -> bool {
+        let (width, height) = ((area[2] - area[0]) as usize, (area[3] - area[1]) as usize);
+        let key = mix_key(base, [0x5049_4354_u64, width as u64, height as u64, rad.to_bits() as u64]);
+        let Some((texels, fresh)) = self.kept_optional(key, [width as i32, height as i32]) else { return false };
+        if let Some(from) = fresh {
+            premultiply_rounded(pixels, width, height, rad, &mut self.staging[from..from + width * height]);
+        }
+        self.kept_quad(area, texels, clip);
+        true
+    }
+
+    /// Allocates or reuses a picture slot in this part's transient patch texture (`texture 1`).
+    fn patch_picture(&mut self, cache_key: Option<u64>, pixels: &[u32], size: [i32; 2]) -> Option<[i32; 2]> {
+        let pkey = cache_key.map(|base| mix_key(base, [0x5041_5443_u64, size[0] as u64, size[1] as u64, 0]));
+        if let Some(at) = pkey.and_then(|key| self.patch_cache.get(&key).copied()) {
+            return Some(at);
+        }
+        let (at, _) = self.patch_room(size)?;
+        self.staging.extend_from_slice(pixels);
+        if let Some(key) = pkey {
+            self.patch_cache.insert(key, at);
+        }
+        Some(at)
+    }
+}
+
+/// Mixes `base` with extra words into a 64-bit cache key using `Fast`.
+#[inline]
+pub(crate) fn mix_key(base: u64, extra: [u64; 4]) -> u64 {
+    let mut hash = Fast(base);
+    extra.into_iter().for_each(|word| std::hash::Hasher::write_u64(&mut hash, word));
+    hash.0
+}
+
+/// Premultiplies one straight-alpha `0xAARRGGBB` pixel with coverage `cover` (`0..=255`).
+#[inline]
+fn premultiply_pixel(c: u32, cover: u32) -> u32 {
+    let a = ((c >> 24) * cover) / 255;
+    if a == 255 {
+        return c;
+    }
+    if a == 0 {
+        return 0;
+    }
+    let rb = ((c & 0x00ff_00ff) * a + 0x007f_007f) / 255;
+    let g = (((c >> 8) & 0xff) * a + 127) / 255;
+    (a << 24) | (rb & 0x00ff_00ff) | (g << 8)
+}
+
+/// Premultiplies straight-alpha `0xAARRGGBB` `src` pixels into `dst`, applying rounded-corner
+/// coverage when `radius > 0.0` (matching `SHADING`'s `inside_of` / `laid`).
+fn premultiply_rounded(src: &[u32], width: usize, height: usize, radius: f32, dst: &mut [u32]) {
+    let (w, h) = (width as f32, height as f32);
+    for y in 0..height {
+        let (py, row) = (y as f32 + 0.5, y * width);
+        let dy = (radius - py).max(py - (h - radius));
+        for x in 0..width {
+            let dx = (radius - (x as f32 + 0.5)).max((x as f32 + 0.5) - (w - radius));
+            let cover = if radius > 0.0 && dx > 0.0 && dy > 0.0 { ((radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0) * 255.0) as u32 } else { 255 };
+            dst[row + x] = premultiply_pixel(src[row + x], cover);
+        }
     }
 }
 
@@ -1185,6 +1314,33 @@ pub(crate) mod tests {
         list.begin([200, 200]);
         list.fill_one(&mut |each| zigzag.flatten(1.0, Point::default(), 1.0, each), Color::BLACK, 1.0, [0, 0, 200, 200]);
         assert_eq!(list.quads.iter().map(|quad| quad.rows[5][0]).collect::<Vec<_>>(), [PATCH]);
+    }
+
+    #[test]
+    fn persistent_picture_cache_uploads_once_and_deduplicates_scaled_pictures() {
+        let mut list = DrawList::default();
+        let pixels = vec![0xffff_0000u32; 32 * 32];
+        let r = crate::geom::rect(10.0, 10.0, 32.0, 32.0);
+        // 1:1 picture with cache key goes to persistent cache (`texture 0`, `KEPT`) once.
+        list.begin([200, 200]);
+        list.picture_cached(Some(42), &pixels, 32, r, 6.0, 1.0, [0, 0, 200, 200]);
+        assert!(!list.failed && list.uploads.len() == 1 && list.uploads[0].texture == 0);
+        assert_eq!(list.quads.len(), 1);
+        assert_eq!(list.quads[0].rows[5][0], KEPT);
+        // Second frame: 0 uploads, still emits `KEPT`.
+        list.begin([200, 200]);
+        list.picture_cached(Some(42), &pixels, 32, r, 6.0, 1.0, [0, 0, 200, 200]);
+        assert!(!list.failed && list.uploads.is_empty(), "cached 1:1 picture must upload nothing on frame 2");
+        assert_eq!(list.quads[0].rows[5][0], KEPT);
+        // Scaled picture drawn 10 times in one frame uploads once into `patches` (`texture 1`).
+        list.begin([400, 400]);
+        for i in 0..10 {
+            let dst = crate::geom::rect(i as f32 * 24.0, 10.0, 20.0, 20.0);
+            list.picture_cached(Some(99), &pixels, 32, dst, 0.0, 1.0, [0, 0, 400, 400]);
+        }
+        assert!(!list.failed && list.uploads.len() == 1 && list.uploads[0].texture == 1);
+        assert_eq!(list.quads.len(), 10);
+        assert!(list.quads.iter().all(|q| q.rows[5][0] == PICTURE));
     }
 
     #[test]

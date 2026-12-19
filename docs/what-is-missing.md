@@ -118,11 +118,13 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
   HDR output, and the macOS runner's screen has no EDR headroom. What reaches the swap chain,
   layer or buffer is checked by number.
 - `gpu-draw`: scenes, SVG drawings (their blur too: drawn once, then kept), colour emoji, fills
-  of other inks and shapes of over 256 edges in 16 rows are drawn by the CPU (into patches). A
-  see-through box (`El::opacity`) has the CPU draw its part, from the box's kept layer where
-  that holds: the GPU has no layers of its own. GDI's
-  text off one solid colour loses GDI's contrast (up to 13 levels in the walk). Direct3D 12 and
-  Vulkan wait for each part drawn. Tested on WARP, SwiftShader, llvmpipe, lavapipe and an RTX
+  of other inks and shapes of over 256 edges in 16 rows are drawn by the CPU (into patches).
+  Steady 1:1 pictures, `El::opacity` layers and `El::backdrop_blur` patches up to 512×512 are
+  kept in the persistent GPU cache texture across frames (larger or uncached ones stream through
+  the patch texture without triggering full-window CPU fallback). GDI's text off one solid colour
+  loses GDI's contrast (up to 13 levels in the walk). Direct3D 12 and Windows Vulkan pipeline two
+  in-flight frames with double-buffered command allocators, upload buffers and descriptor tables;
+  Linux/Android Vulkan waits per part. Tested on WARP, SwiftShader, llvmpipe, lavapipe and an RTX
   2080 Ti; Wayland's drawing not run (no device here exports a dmabuf). On Windows, OpenGL's
   walk can't be pictured on a private desktop.
 - `gpu` on Windows: the first frames are the CPU's until the device is made (0.3–0.9 s here). A

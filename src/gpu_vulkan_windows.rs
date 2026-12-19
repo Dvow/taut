@@ -110,16 +110,28 @@ struct Owner {
 /// The Vulkan device a program's windows are shown with, on the first GPU that presents to
 /// windows: its queue, the one command buffer every frame is recorded in, its fence, and the
 /// two semaphores between taking a swap chain image, copying into it and presenting it.
+/// How many submits may be in flight at once without stalling the CPU.
+const FRAMES: usize = 2;
+
+/// One ring slot of command buffer, fence and present semaphores.
+struct FrameSlot {
+    commands: Object,
+    fence: Handle,
+    taken: Handle,
+    copied: Handle,
+    busy: Cell<bool>,
+}
+
+/// The Vulkan device a program's windows are shown with: its instance, device, queue and a ring
+/// of command buffers, fences and semaphores for non-blocking frame pipelining.
 pub(crate) struct Device {
     owner: Owner,
     physical: Object,
     family: u32,
     queue: Object,
     pool: Handle,
-    commands: Object,
-    fence: Handle,
-    taken: Handle,
-    copied: Handle,
+    slots: [FrameSlot; FRAMES],
+    slot: Cell<usize>,
     memory: VkPhysicalDeviceMemoryProperties,
     /// The device has `VK_KHR_incremental_present`.
     regions: bool,
@@ -227,10 +239,8 @@ impl Device {
             family,
             queue: null_mut(),
             pool: 0,
-            commands: null_mut(),
-            fence: 0,
-            taken: 0,
-            copied: 0,
+            slots: std::array::from_fn(|_| FrameSlot { commands: null_mut(), fence: 0, taken: 0, copied: 0, busy: Cell::new(false) }),
+            slot: Cell::new(FRAMES - 1),
             memory: Default::default(),
             regions,
             lost,
@@ -296,7 +306,7 @@ impl Device {
         Some((family, [has(b"VK_KHR_incremental_present"), has(b"VK_EXT_hdr_metadata"), imports]))
     }
 
-    /// Makes the queue's command pool, its command buffer, the fence and the semaphores. Says
+    /// Makes the queue's command pool and ring of command buffers, fences and semaphores. Says
     /// whether all were made.
     fn with_commands(&mut self) -> bool {
         let (calls, device) = (&self.owner.calls, self.owner.device);
@@ -309,12 +319,20 @@ impl Device {
                 return false;
             }
             let asked = VkCommandBufferAllocateInfo { kind: 40, pool: self.pool, count: 1, ..Default::default() };
-            (calls.vkAllocateCommandBuffers)(device, &asked, &mut self.commands);
-            (calls.vkCreateFence)(device, &VkFenceCreateInfo { kind: 8, ..Default::default() }, null(), &mut self.fence);
-            (calls.vkCreateSemaphore)(device, &VkSemaphoreCreateInfo { kind: 9, ..Default::default() }, null(), &mut self.taken);
-            (calls.vkCreateSemaphore)(device, &VkSemaphoreCreateInfo { kind: 9, ..Default::default() }, null(), &mut self.copied);
+            for slot in &mut self.slots {
+                (calls.vkAllocateCommandBuffers)(device, &asked, &mut slot.commands);
+                (calls.vkCreateFence)(device, &VkFenceCreateInfo { kind: 8, ..Default::default() }, null(), &mut slot.fence);
+                (calls.vkCreateSemaphore)(device, &VkSemaphoreCreateInfo { kind: 9, ..Default::default() }, null(), &mut slot.taken);
+                (calls.vkCreateSemaphore)(device, &VkSemaphoreCreateInfo { kind: 9, ..Default::default() }, null(), &mut slot.copied);
+            }
         }
-        !self.commands.is_null() && self.fence != 0 && self.taken != 0 && self.copied != 0
+        self.slots.iter().all(|s| !s.commands.is_null() && s.fence != 0 && s.taken != 0 && s.copied != 0)
+    }
+
+    /// The active ring slot's command buffer.
+    #[inline]
+    fn commands(&self) -> Object {
+        self.slots[self.slot.get()].commands
     }
 
     /// Whether Vulkan said the device was lost.
@@ -407,6 +425,7 @@ impl Device {
     /// `submit`, with `next` chained to the submit's description: what Vulkan gave (`VK_SUCCESS`,
     /// 0, where it was taken).
     fn submit_with(&self, wait: Handle, signal: Handle, next: *const c_void) -> i32 {
+        let slot = &self.slots[self.slot.get()];
         let stage = STAGE_TRANSFER | STAGE_COLOUR;
         let submit = VkSubmitInfo {
             kind: 4,
@@ -415,18 +434,21 @@ impl Device {
             waits: &wait,
             wait_stages: &stage,
             buffer_count: 1,
-            buffers: &self.commands,
+            buffers: &slot.commands,
             signal_count: (signal != 0) as u32,
             signals: &signal,
         };
         // SAFETY: the buffer was recorded; the fence is this device's and not in use; what `next`
         // points to lives through the call.
-        let ended = unsafe { (self.owner.calls.vkEndCommandBuffer)(self.commands) };
+        let ended = unsafe { (self.owner.calls.vkEndCommandBuffer)(slot.commands) };
         if !self.succeeded(ended) {
             return ended;
         }
         // SAFETY: as above.
-        let submitted = unsafe { (self.owner.calls.vkQueueSubmit)(self.queue, 1, &submit, self.fence) };
+        let submitted = unsafe { (self.owner.calls.vkQueueSubmit)(self.queue, 1, &submit, slot.fence) };
+        if submitted >= 0 {
+            slot.busy.set(true);
+        }
         self.succeeded(submitted);
         submitted
     }
@@ -456,27 +478,57 @@ impl Device {
         self.submit_with(0, 0, (&raw const mutexes).cast()) == 0
     }
 
-    /// Waits for the last submit (two seconds at most), and readies the fence for the next. Says
-    /// whether it could: if not, the device is lost.
-    fn wait(&self) -> bool {
+    /// Waits for ring slot `idx` (two seconds at most) if busy, and readies its fence.
+    fn wait_slot(&self, idx: usize) -> bool {
+        let slot = &self.slots[idx];
+        if !slot.busy.get() {
+            return true;
+        }
         let (calls, device) = (&self.owner.calls, self.owner.device);
         // SAFETY: the fence is this device's.
-        let waited = unsafe { (calls.vkWaitForFences)(device, 1, &self.fence, 1, 2_000_000_000) };
-        // (Not done in time, `VK_TIMEOUT`, the submit still runs: its fence and commands can't be
-        // used again, and the device is taken as lost, as X11's and Wayland's are.)
+        let waited = unsafe { (calls.vkWaitForFences)(device, 1, &slot.fence, 1, 2_000_000_000) };
         if waited != 0 {
             self.lost.set(true);
             return false;
         }
+        slot.busy.set(false);
         // SAFETY: as above; the fence is signalled.
-        unsafe { self.succeeded((calls.vkResetFences)(device, 1, &self.fence)) }
+        unsafe { self.succeeded((calls.vkResetFences)(device, 1, &slot.fence)) }
     }
 
-    /// Starts recording the command buffer. (The device is done with it: each submit is waited
-    /// for.)
+    /// Waits for all in-flight slots.
+    pub(crate) fn wait_all(&self) -> bool {
+        (0..FRAMES).all(|idx| self.wait_slot(idx))
+    }
+
+    /// Waits for all in-flight submits and releases any cached drawing framebuffer.
+    pub(crate) fn idle(&mut self) {
+        self.wait_all();
+        #[cfg(feature = "gpu-draw")]
+        if let Some(drawing) = &mut self.drawing {
+            drawing.forget_target();
+        }
+    }
+
+    /// Advances to the next ring slot, waits for it if still busy, and returns its index.
+    fn advance(&self) -> Option<usize> {
+        let next = (self.slot.get() + 1) % FRAMES;
+        self.wait_slot(next).then(|| {
+            self.slot.set(next);
+            next
+        })
+    }
+
+    /// Starts recording the active slot's command buffer (already waited on by `advance`).
+    fn begin_current(&self) -> bool {
+        // SAFETY: the active slot is idle; recorded once, then submitted.
+        self.succeeded(unsafe { (self.owner.calls.vkBeginCommandBuffer)(self.commands(), &VkCommandBufferBeginInfo { kind: 42, flags: 0x1, ..Default::default() }) })
+    }
+
+    /// Advances to the next idle ring slot and starts recording its command buffer.
+    #[cfg(feature = "gpu-draw")]
     fn begin(&self) -> bool {
-        // SAFETY: as above; recorded once, then submitted.
-        self.succeeded(unsafe { (self.owner.calls.vkBeginCommandBuffer)(self.commands, &VkCommandBufferBeginInfo { kind: 42, flags: 0x1, ..Default::default() }) })
+        self.advance().is_some() && self.begin_current()
     }
 }
 
@@ -497,9 +549,11 @@ impl Drop for Device {
         // of where nothing was made (a handle of 0).
         unsafe {
             (calls.vkDeviceWaitIdle)(device);
-            (calls.vkDestroySemaphore)(device, self.copied, null());
-            (calls.vkDestroySemaphore)(device, self.taken, null());
-            (calls.vkDestroyFence)(device, self.fence, null());
+            for slot in &self.slots {
+                (calls.vkDestroySemaphore)(device, slot.copied, null());
+                (calls.vkDestroySemaphore)(device, slot.taken, null());
+                (calls.vkDestroyFence)(device, slot.fence, null());
+            }
             (calls.vkDestroyCommandPool)(device, self.pool, null());
             (calls.vkDestroyDevice)(device, null());
             (calls.vkDestroyInstance)(self.owner.instance, null());
@@ -523,6 +577,8 @@ pub(crate) struct Shown {
     buffer_memory: Handle,
     written: *mut u8,
     waiting: Vec<VkBufferImageCopy>,
+    /// Slot that last submitted copies from `self.buffer` (waited before overwriting it).
+    upload_slot: Option<usize>,
     /// The picture holds nothing yet.
     fresh: bool,
     size: [i32; 2],
@@ -562,6 +618,7 @@ impl Shown {
             buffer_memory: 0,
             written: null_mut(),
             waiting: Vec::new(),
+            upload_slot: None,
             fresh: true,
             size: [0; 2],
             #[cfg(feature = "hdr")]
@@ -595,10 +652,12 @@ impl Shown {
 
     /// Makes the swap chain, the picture and the buffer `size` pixels where they are not. Says
     /// whether they were remade (the window is then to be drawn whole); nothing if that failed.
-    pub(crate) fn fit(&mut self, device: &Device, size: [i32; 2]) -> Option<bool> {
+    pub(crate) fn fit(&mut self, device: &mut Device, size: [i32; 2]) -> Option<bool> {
         if size == self.size {
             return Some(false);
         }
+        device.idle();
+        self.upload_slot = None;
         self.let_go_of_picture();
         self.size = [0; 2];
         if !self.chained(device, size) {
@@ -746,10 +805,15 @@ impl Shown {
     ///
     /// # Safety
     /// The pixels read lie at `first`: as many rows as given, each as wide.
-    pub(crate) unsafe fn upload(&mut self, at: [i32; 2], size: [i32; 2], first: *const u32, pitch: usize) {
+    pub(crate) unsafe fn upload(&mut self, device: &Device, at: [i32; 2], size: [i32; 2], first: *const u32, pitch: usize) {
         let [right, bottom] = [(at[0] + size[0]).min(self.size[0]), (at[1] + size[1]).min(self.size[1])];
         if self.written.is_null() || at[0] < 0 || at[1] < 0 || right <= at[0] || bottom <= at[1] {
             return;
+        }
+        if self.waiting.is_empty()
+            && let Some(slot) = self.upload_slot.take()
+        {
+            device.wait_slot(slot);
         }
         let (wide, [x, y], [width, height]) = (self.size[0] as usize, at.map(|side| side as usize), [right - at[0], bottom - at[1]].map(|side| side as usize));
         for line in 0..height {
@@ -761,8 +825,8 @@ impl Shown {
     }
 
     /// Draws a recorded paint into the picture, inside `area` (left, top, right, bottom), after
-    /// what is waiting is copied in; then waits for the GPU. Says whether it could: if not, the
-    /// CPU is to.
+    /// what is waiting is copied in, without stalling the CPU (waits only on the next ring slot's
+    /// fence before reuse). Says whether it could: if not, the CPU is to.
     #[cfg(feature = "gpu-draw")]
     pub(crate) fn draw(&mut self, device: &mut Device, list: &crate::gpu_draw::DrawList, area: [i32; 4]) -> bool {
         let Some(mut drawing) = device.drawing.take() else { return false };
@@ -770,8 +834,17 @@ impl Shown {
         let submitted = |device: &Device, _: &crate::gpu_draw_vulkan::Pipeline| device.submit(0, 0);
         #[cfg(feature = "video")]
         let submitted = |device: &Device, drawing: &crate::gpu_draw_vulkan::Pipeline| device.submit_frames(&drawing.frames.as_ref().map_or(Vec::new(), |frames| frames.memories()));
-        let drawn = self.picture != 0 && drawing.ready_frames(list) && device.begin() && self.draw_with(device, &mut drawing, list, area) && submitted(device, &drawing) && device.wait();
-        drawing.forget_target();
+        let begun = self.picture != 0 && device.begin();
+        if begun {
+            drawing.use_slot(device.slot.get());
+        }
+        let had_uploads = !self.waiting.is_empty();
+        let drawn = begun && drawing.ready_frames(list) && self.draw_with(device, &mut drawing, list, area) && submitted(device, &drawing);
+        if had_uploads && drawn {
+            self.upload_slot = Some(device.slot.get());
+        }
+        #[cfg(feature = "video")]
+        let drawn = drawn && (list.frames.is_empty() || device.wait_slot(device.slot.get()));
         device.drawing = Some(drawing);
         drawn
     }
@@ -780,7 +853,7 @@ impl Shown {
     /// left ready to be copied from. Says whether it could be.
     #[cfg(feature = "gpu-draw")]
     fn draw_with(&mut self, device: &Device, drawing: &mut crate::gpu_draw_vulkan::Pipeline, list: &crate::gpu_draw::DrawList, area: [i32; 4]) -> bool {
-        let (calls, commands) = (&self.owner.calls, device.commands);
+        let (calls, commands) = (&self.owner.calls, device.commands());
         let before = if self.fresh { (LAYOUT_UNDEFINED, 0) } else { (LAYOUT_TRANSFER_SOURCE, ACCESS_TRANSFER_READ) };
         let to_copy = barrier(self.picture, before.0, LAYOUT_TRANSFER_DESTINATION, before.1, ACCESS_TRANSFER_WRITE);
         // SAFETY: the command buffer is being recorded; the places lie in the buffer and the
@@ -819,31 +892,41 @@ impl Shown {
     fn present_once(&mut self, device: &Device, dirty: &[RECT]) -> Option<bool> {
         #[cfg(feature = "hdr")]
         self.describe(device);
+        let slot = device.advance()?;
+        let (taken_sem, copied_sem) = (device.slots[slot].taken, device.slots[slot].copied);
         let (calls, mut at) = (self.owner.calls.clone(), 0);
-        // SAFETY: the swap chain is this window's; the semaphore is free (every frame is waited for).
-        let taken = unsafe { (calls.vkAcquireNextImageKHR)(self.owner.device, self.chain, 1_000_000_000, device.taken, 0, &mut at) };
+        // SAFETY: the swap chain is this window's; the slot's semaphore is free (slot waited above).
+        let taken = unsafe { (calls.vkAcquireNextImageKHR)(self.owner.device, self.chain, 1_000_000_000, taken_sem, 0, &mut at) };
         if taken == OUT_OF_DATE {
             return Some(false);
         }
-        if !device.succeeded(taken) || taken == 1 || taken == 2 || !device.begin() {
+        if !device.succeeded(taken) || taken == 1 || taken == 2 || !device.begin_current() {
             return None;
         }
         let image = *self.images.get(at as usize)?;
         #[cfg(test)]
         tests::ready(device, self);
+        let had_uploads = !self.waiting.is_empty();
         self.record(device, image, at as usize);
-        if !device.submit(device.taken, device.copied) {
+        if !device.submit(taken_sem, copied_sem) {
             return None;
+        }
+        if had_uploads {
+            self.upload_slot = Some(slot);
         }
         let rects: Vec<VkRectLayerKHR> =
             dirty.iter().map(|part| VkRectLayerKHR { offset: [part.left, part.top], extent: [(part.right - part.left) as u32, (part.bottom - part.top) as u32], layer: 0 }).collect();
         let region = VkPresentRegionKHR { count: rects.len() as u32, rects: rects.as_ptr() };
         let regions = VkPresentRegionsKHR { kind: 1_000_084_000, count: 1, regions: &region, ..Default::default() };
         let next = if device.regions && !rects.is_empty() { (&regions as *const VkPresentRegionsKHR).cast() } else { null() };
-        let shown = VkPresentInfoKHR { kind: 1_000_001_001, next, wait_count: 1, waits: &device.copied, count: 1, swapchains: &self.chain, indices: &at, ..Default::default() };
+        let shown = VkPresentInfoKHR { kind: 1_000_001_001, next, wait_count: 1, waits: &copied_sem, count: 1, swapchains: &self.chain, indices: &at, ..Default::default() };
         // SAFETY: the image was taken from this swap chain, and is copied into before this.
         let presented = unsafe { (calls.vkQueuePresentKHR)(device.queue, &shown) };
-        let done = device.wait();
+        #[cfg(feature = "hdr")]
+        let wait_hdr = self.hdr.on;
+        #[cfg(not(feature = "hdr"))]
+        let wait_hdr = false;
+        let done = if cfg!(test) || wait_hdr { device.wait_slot(slot) } else { true };
         #[cfg(test)]
         tests::read(self, dirty);
         match presented {
@@ -856,7 +939,7 @@ impl Shown {
     /// picture into the swap chain image `image` (number `at`), made ready to present: copied,
     /// or drawn lit while presented in HDR.
     fn record(&mut self, device: &Device, image: Handle, at: usize) {
-        let (calls, commands) = (self.owner.calls.clone(), device.commands);
+        let (calls, commands) = (self.owner.calls.clone(), device.commands());
         let [width, height] = [self.extent[0].min(self.size[0] as u32), self.extent[1].min(self.size[1] as u32)];
         let whole = VkImageCopy { source_layers: LAYER, destination_layers: LAYER, extent: [width, height, 1], ..Default::default() };
         let before = if self.fresh { (LAYOUT_UNDEFINED, 0) } else { (LAYOUT_TRANSFER_SOURCE, ACCESS_TRANSFER_READ) };

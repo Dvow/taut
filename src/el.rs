@@ -1175,7 +1175,7 @@ impl El<'_> {
     }
     /// Holds an image, at its pixel size unless a size is set after this.
     pub fn picture(self, picture: Picture) -> Self {
-        self.ui.shows.picture = Some(|canvas, pixels, width, r, radius| canvas.rounded_picture(pixels, width, r, radius));
+        self.ui.shows.picture = Some(|canvas, key, pixels, width, r, radius| canvas.rounded_picture_cached(key, pixels, width, r, radius));
         let size = |stored: &crate::ui::Stored| (stored.width as f32, (stored.pixels.len() / stored.width.max(1)) as f32);
         // A released image takes no room and shows nothing.
         let (wide, high) = self.ui.pictures.get(picture.0).map_or((0.0, 0.0), size);
@@ -1194,7 +1194,7 @@ impl El<'_> {
     /// box is redrawn then. (Paused while the window is minimized.)
     pub fn animation(self, animation: crate::animation::Animation) -> Self {
         let ui = &mut *self.ui;
-        ui.shows.picture = Some(|canvas, pixels, width, r, radius| canvas.rounded_picture(pixels, width, r, radius));
+        ui.shows.picture = Some(|canvas, key, pixels, width, r, radius| canvas.rounded_picture_cached(key, pixels, width, r, radius));
         // A released animation takes no room and shows nothing.
         let Some(anim) = ui.animations.get(animation.0) else { return self.holds(Content::Animation { animation: animation.0, frame: 0, keep: false }).size(0.0, 0.0) };
         let ([wide, high], (frame, wait)) = (anim.size(), anim.due(ui.now.saturating_sub(anim.since)));

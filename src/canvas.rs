@@ -89,6 +89,12 @@ impl<'a> Canvas<'a> {
         canvas.restore_clip([origin.0, origin.1, origin.0 + width as i32, origin.1 + height as i32]);
         canvas
     }
+    /// Whether this canvas is recording quads for the GPU (`gpu-draw`).
+    #[cfg(feature = "gpu-draw")]
+    #[inline]
+    pub(crate) fn is_recording(&self) -> bool {
+        self.list.is_some()
+    }
     /// What drawing is recorded into for the GPU, if it is.
     #[cfg(all(windows, feature = "gpu-draw"))]
     #[inline]
@@ -172,8 +178,9 @@ impl<'a> Canvas<'a> {
         }
     }
     /// Blits blurred pixels `src` (covering window pixels `area`) onto this canvas, clipped to
-    /// `self.clip` and masked by rounded rectangle `r` with corner `radius`.
-    pub(crate) fn blit_blurred(&mut self, src: &[u32], area: [i32; 4], r: Rect, radius: f32) {
+    /// `self.clip` and masked by rounded rectangle `r` with corner `radius`. When `cache_key` is
+    /// given under `gpu-draw`, caches the full masked blur in the persistent GPU cache texture.
+    pub(crate) fn blit_blurred(&mut self, cache_key: Option<u64>, src: &[u32], area: [i32; 4], r: Rect, radius: f32) {
         let ([ax0, ay0, ax1, ay1], [cx0, cy0, cx1, cy1]) = (area, self.clip);
         let (aw, rad) = ((ax1 - ax0).max(0) as usize, radius * self.scale);
         let (x0, y0, x1, y1) = (ax0.max(cx0), ay0.max(cy0), ax1.min(cx1), ay1.min(cy1));
@@ -185,9 +192,16 @@ impl<'a> Canvas<'a> {
         let (covered, span) = (corners(rect_px, rad), (x1 - x0) as usize);
         #[cfg(feature = "gpu-draw")]
         if let Some(list) = self.list.as_deref_mut() {
-            let masked = mask_blurred_patch(src, area, [x0, y0, x1, y1], rect_px, cr, covered);
+            if let Some(key) = cache_key
+                && list.pixels_cached_with(key, [ax1 - ax0, ay1 - ay0], [ax0, ay0], self.clip, |dst| fill_blurred_patch(dst, src, area, area, rect_px, cr, &covered))
+            {
+                return;
+            }
+            let mut masked = vec![0u32; span * (y1 - y0) as usize];
+            fill_blurred_patch(&mut masked, src, area, [x0, y0, x1, y1], rect_px, cr, &covered);
             return list.pixels(&masked, span, [x0, y0], self.clip);
         }
+        let _ = cache_key;
         for y in y0..y1 {
             let from = (y - ay0) as usize * aw + (x0 - ax0) as usize;
             let srow = &src[from..from + span];
@@ -269,17 +283,27 @@ impl<'a> Canvas<'a> {
     }
     /// Blends `layer` (holding the pixels of `area`, a row of `area` at a time) over the pixels
     /// of `part` by `fade`, as `let_through` does: what is drawn there now shows through it.
-    pub(crate) fn blend_layer(&mut self, [left, top, right, bottom]: [i32; 4], layer: &[u32], area: [i32; 4], fade: u8) {
+    pub(crate) fn blend_layer(&mut self, cache_key: Option<u64>, [left, top, right, bottom]: [i32; 4], layer: &[u32], area: [i32; 4], fade: u8) {
         let (wide, solid) = ((area[2] - area[0]) as usize, 255 - fade as u32);
         // For the GPU, the layer as see-through as the box, premultiplied: laid over what the
         // GPU drew under it, that is the blend.
         #[cfg(feature = "gpu-draw")]
         if let Some(list) = self.list.as_deref_mut() {
-            let rows = (top..bottom.max(top)).map(|y| (y - area[1]) as usize * wide + (left - area[0]) as usize);
-            let rows = rows.map(|from| &layer[from..from + (right - left).max(0) as usize]);
-            let faded: Vec<u32> = rows.flat_map(|row| row.iter().map(|drawn| between(0, *drawn, solid))).collect();
-            return list.pixels(&faded, (right - left).max(0) as usize, [left, top], self.clip);
+            let (pw, ph) = ((right - left).max(0) as usize, (bottom - top).max(0) as usize);
+            if pw == 0 || ph == 0 || fade == 255 {
+                return;
+            }
+            let part = [left, top, right, bottom];
+            if let Some(key) = cache_key
+                && list.pixels_cached_with(key, [pw as i32, ph as i32], [left, top], self.clip, |dst| fill_faded_layer(dst, layer, area, part, solid))
+            {
+                return;
+            }
+            let mut faded = vec![0u32; pw * ph];
+            fill_faded_layer(&mut faded, layer, area, part, solid);
+            return list.pixels(&faded, pw, [left, top], self.clip);
         }
+        let _ = cache_key;
         if left >= right || top >= bottom || fade == 255 {
             return;
         }
@@ -958,6 +982,15 @@ impl<'a> Canvas<'a> {
     /// Enlarged, bilinear; reduced, each pixel the mean of the ones it covers.
     pub fn picture(&mut self, pixels: &[u32], width: usize, r: Rect) {
         self.rounded_picture(pixels, width, r, 0.0);
+    }
+    /// Internal `rounded_picture` carrying an optional stable cache key for `gpu-draw`.
+    pub(crate) fn rounded_picture_cached(&mut self, cache_key: Option<u64>, pixels: &[u32], width: usize, r: Rect, radius: f32) {
+        #[cfg(feature = "gpu-draw")]
+        if let Some(list) = self.list.as_deref_mut() {
+            return list.picture_cached(cache_key, pixels, width, r, radius, self.scale, self.clip);
+        }
+        let _ = cache_key;
+        self.rounded_picture(pixels, width, r, radius);
     }
     /// The same, clipped to rounded corners of this radius (an avatar, an image in a card).
     pub fn rounded_picture(&mut self, pixels: &[u32], width: usize, r: Rect, radius: f32) {
@@ -1677,9 +1710,18 @@ fn gradient_radial_row(
 
 /// Packs rounded-corner masked blurred pixels into a tight premultiplied patch for `gpu-draw`.
 #[cfg(feature = "gpu-draw")]
-fn mask_blurred_patch(src: &[u32], [ax0, ay0, ax1, _]: [i32; 4], [x0, y0, x1, y1]: [i32; 4], rect_px: [i32; 4], cr: i32, covered: impl Fn(i32, i32) -> u32) -> Vec<u32> {
+#[cfg(feature = "gpu-draw")]
+fn fill_faded_layer(dst: &mut [u32], layer: &[u32], area: [i32; 4], [left, top, right, bottom]: [i32; 4], solid: u32) {
+    let (wide, pw) = ((area[2] - area[0]) as usize, (right - left) as usize);
+    for (ry, y) in (top..bottom).enumerate() {
+        let from = (y - area[1]) as usize * wide + (left - area[0]) as usize;
+        dst[ry * pw..(ry + 1) * pw].iter_mut().zip(&layer[from..from + pw]).for_each(|(d, s)| *d = between(0, *s, solid));
+    }
+}
+
+#[cfg(feature = "gpu-draw")]
+fn fill_blurred_patch(masked: &mut [u32], src: &[u32], [ax0, ay0, ax1, _]: [i32; 4], [x0, y0, x1, y1]: [i32; 4], rect_px: [i32; 4], cr: i32, covered: &impl Fn(i32, i32) -> u32) {
     let (aw, span) = ((ax1 - ax0) as usize, (x1 - x0) as usize);
-    let mut masked = vec![0u32; span * (y1 - y0) as usize];
     for (ry, y) in (y0..y1).enumerate() {
         let from = (y - ay0) as usize * aw + (x0 - ax0) as usize;
         let (srow, drow) = (&src[from..from + span], &mut masked[ry * span..(ry + 1) * span]);
@@ -1689,7 +1731,6 @@ fn mask_blurred_patch(src: &[u32], [ax0, ay0, ax1, _]: [i32; 4], [x0, y0, x1, y1
         }
         drow.iter_mut().zip(srow).enumerate().for_each(|(i, (d, &px))| *d = between(0, px, covered(x0 + i as i32, y)));
     }
-    masked
 }
 
 fn blit_transformed_row(row: &mut [u32], src: &[u32], sw: i32, sh: i32, [mut ux, mut uy]: [f32; 2], [dux, duy]: [f32; 2]) {

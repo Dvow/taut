@@ -183,12 +183,17 @@ struct Marks {
 /// anything Direct3D 12 made, so nothing is released from then on.
 static ADRIFT: AtomicBool = AtomicBool::new(false);
 
-/// The Direct3D 12 device a program's windows are shown with: its queue, the one command list
-/// every frame is recorded in, a fence for waiting on it, and the DXGI factory.
+/// How many command lists may be in flight at once without stalling the CPU.
+const FRAMES: usize = 2;
+
+/// The Direct3D 12 device a program's windows are shown with: its queue, the command list and
+/// ring of allocators every frame is recorded in, a fence for waiting on it, and the DXGI factory.
 pub(crate) struct Device {
     device: Com,
     queue: Com,
-    allocator: Com,
+    allocators: [Com; FRAMES],
+    slot_fences: [Cell<u64>; FRAMES],
+    slot: Cell<usize>,
     list: Com,
     fence: Com,
     event: HANDLE,
@@ -213,7 +218,9 @@ impl Device {
         let mut made = Device {
             device: null_mut(),
             queue: null_mut(),
-            allocator: null_mut(),
+            allocators: [null_mut(); FRAMES],
+            slot_fences: std::array::from_fn(|_| Cell::new(0)),
+            slot: Cell::new(FRAMES - 1),
             list: null_mut(),
             fence: null_mut(),
             event: 0,
@@ -274,9 +281,11 @@ impl Device {
         // CreateCommandList (12) and CreateFence (36); the list's Close (9).
         unsafe {
             function::<unsafe extern "system" fn(Com, *const [u32; 4], *const [u32; 4], *mut Com) -> i32>(device, 8)(device, &queue, &QUEUE, &mut self.queue);
-            function::<MakeAllocator>(device, 9)(device, 0, &ALLOCATOR, &mut self.allocator);
-            if !self.allocator.is_null() {
-                function::<MakeList>(device, 12)(device, 0, 0, self.allocator, null_mut(), &LIST, &mut self.list);
+            for allocator in &mut self.allocators {
+                function::<MakeAllocator>(device, 9)(device, 0, &ALLOCATOR, allocator);
+            }
+            if !self.allocators[0].is_null() {
+                function::<MakeList>(device, 12)(device, 0, 0, self.allocators[0], null_mut(), &LIST, &mut self.list);
             }
             if !self.list.is_null() {
                 function::<unsafe extern "system" fn(Com) -> i32>(self.list, 9)(self.list);
@@ -284,7 +293,8 @@ impl Device {
             function::<MakeFence>(device, 36)(device, 0, 0, &FENCE, &mut self.fence);
             self.event = CreateEventW(null(), 0, 0, null());
         }
-        ![self.queue, self.allocator, self.list, self.fence].iter().any(|made| made.is_null()) && self.event != 0
+        let allocs_ok = self.allocators.iter().all(|allocator| !allocator.is_null());
+        allocs_ok && ![self.queue, self.list, self.fence].iter().any(|made| made.is_null()) && self.event != 0
     }
 
     /// Makes `marks`. Says whether it could.
@@ -306,13 +316,24 @@ impl Device {
         unsafe { function::<unsafe extern "system" fn(Com) -> i32>(self.device, 37)(self.device) != 0 }
     }
 
-    /// Opens the command list for recording.
+    /// The next ring slot that `open` will use, waited on before reuse.
+    #[cfg(feature = "gpu-draw")]
+    fn next_slot(&self) -> usize {
+        (self.slot.get() + 1) % FRAMES
+    }
+
+    /// Opens the command list for recording on the next ring slot, waiting only on that slot's
+    /// previous fence (returns immediately when already done).
     fn open(&self) {
-        // SAFETY: the GPU is done with the allocator (every frame is waited for): its Reset (8),
-        // and the list's (10).
+        let next = (self.slot.get() + 1) % FRAMES;
+        self.wait_for(self.slot_fences[next].get());
+        self.slot.set(next);
+        let allocator = self.allocators[next];
+        // SAFETY: the GPU is done with `allocator` (waited on above): its Reset (8), and the
+        // list's (10).
         unsafe {
-            function::<unsafe extern "system" fn(Com) -> i32>(self.allocator, 8)(self.allocator);
-            function::<unsafe extern "system" fn(Com, Com, Com) -> i32>(self.list, 10)(self.list, self.allocator, null_mut());
+            function::<unsafe extern "system" fn(Com) -> i32>(allocator, 8)(allocator);
+            function::<unsafe extern "system" fn(Com, Com, Com) -> i32>(self.list, 10)(self.list, allocator, null_mut());
         }
     }
 
@@ -330,7 +351,9 @@ impl Device {
         if let (Some(marks), Some(next)) = (&self.marks, next) {
             marks.last.set(next);
         }
-        self.run_nothing()
+        let ok = self.run_nothing();
+        self.slot_fences[self.slot.get()].set(self.signalled.get());
+        ok
     }
 
     /// Ends the open command list by writing its number to `marks`. Gives the number.
@@ -357,10 +380,12 @@ impl Device {
         unsafe { function::<unsafe extern "system" fn(Com, Com, u64) -> i32>(self.queue, 14)(self.queue, self.fence, self.signalled.get()) >= 0 }
     }
 
-    /// Waits until the GPU has done all it was given (two seconds at most, ten once removed). Says
-    /// whether it has.
-    fn wait(&self) -> bool {
-        let wanted = self.signalled.get();
+    /// Waits until the GPU reaches fence value `wanted` (two seconds at most, ten once removed).
+    /// Returns immediately when `wanted == 0` or already completed.
+    fn wait_for(&self, wanted: u64) -> bool {
+        if wanted == 0 {
+            return true;
+        }
         // SAFETY: the fence's GetCompletedValue (8) and SetEventOnCompletion (9), with this
         // device's event.
         let done = || unsafe { function::<unsafe extern "system" fn(Com) -> u64>(self.fence, 8)(self.fence) };
@@ -376,6 +401,12 @@ impl Device {
             u64::MAX => self.settled(),
             done => done >= wanted,
         }
+    }
+
+    /// Waits until the GPU has done all it was given (two seconds at most, ten once removed). Says
+    /// whether it has.
+    pub(crate) fn wait(&self) -> bool {
+        self.wait_for(self.signalled.get())
     }
 
     /// After a removal, waits until the device has run every list it was given, as `marks` says
@@ -416,7 +447,8 @@ impl Drop for Device {
         let marks = self.marks.take().map_or([null_mut(); 2], |marks| [marks.list, marks.buffer]);
         // SAFETY: each is held once, by this device; the event is its own.
         unsafe {
-            [marks[0], marks[1], self.list, self.allocator, self.fence, self.queue, self.device, self.factory].into_iter().for_each(|object| release(object));
+            [marks[0], marks[1], self.list, self.fence, self.queue, self.device, self.factory].into_iter().for_each(|object| release(object));
+            self.allocators.into_iter().for_each(|allocator| release(allocator));
             if self.event != 0 {
                 CloseHandle(self.event as usize);
             }
@@ -444,6 +476,8 @@ pub(crate) struct Shown {
     room: usize,
     /// Where the next upload goes in it.
     next: usize,
+    /// Fence value of the last copy submitted from `self.upload` (waited before overwriting it).
+    upload_fence: u64,
     waiting: Vec<Waiting>,
     /// Width and height in pixels of the swap chain and the texture.
     size: [i32; 2],
@@ -467,6 +501,7 @@ impl Shown {
             written: null_mut(),
             room: 0,
             next: 0,
+            upload_fence: 0,
             waiting: Vec::new(),
             size: [0; 2],
             #[cfg(feature = "hdr")]
@@ -500,8 +535,10 @@ impl Shown {
         if ADRIFT.load(Ordering::Relaxed) {
             return None;
         }
+        device.wait();
         self.size = [0; 2];
         self.waiting.clear();
+        self.upload_fence = 0;
         // The GPU is done with the old ones: each frame is waited for.
         // SAFETY: held here alone; the swap chain's ResizeBuffers (13) while nothing holds its
         // buffers.
@@ -529,6 +566,10 @@ impl Shown {
         if self.upload.is_null() || at[0] < 0 || at[1] < 0 || right <= at[0] || bottom <= at[1] {
             return;
         }
+        if self.waiting.is_empty() && self.upload_fence != 0 {
+            device.wait_for(self.upload_fence);
+            self.upload_fence = 0;
+        }
         let ([width, height], row) = ([right - at[0], bottom - at[1]].map(|side| side as usize), ((right - at[0]) as usize * 4).next_multiple_of(ROW_ALIGNMENT));
         let mut offset = self.next.next_multiple_of(2 * ROW_ALIGNMENT);
         if offset + row * height > self.room {
@@ -548,6 +589,7 @@ impl Shown {
     /// Records the waiting uploads' copies into the texture, then `then`, and has the queue carry
     /// them out. Says whether that was taken.
     fn copy_waiting(&mut self, device: &Device, then: Option<&dyn Fn(Com)>) -> bool {
+        let had_uploads = !self.waiting.is_empty();
         device.open();
         let list = device.list;
         type CopyRegion = unsafe extern "system" fn(Com, *const Place, u32, u32, u32, *const Place, *const Box3);
@@ -562,20 +604,28 @@ impl Shown {
         if let Some(then) = then {
             then(list);
         }
-        device.run()
+        let ran = device.run();
+        if had_uploads && ran {
+            self.upload_fence = device.signalled.get();
+        }
+        ran
     }
 
     /// Draws a recorded paint into the texture, inside `area` (left, top, right, bottom), after
-    /// the uploads waiting; then waits for the GPU. Says whether it could: if not, the CPU is to.
+    /// the uploads waiting, without stalling the CPU (the next ring slot's previous fence is
+    /// waited on before reuse). Says whether it could: if not, the CPU is to.
     #[cfg(feature = "gpu-draw")]
     pub(crate) fn draw(&mut self, device: &mut Device, list: &crate::gpu_draw::DrawList, area: [i32; 4]) -> bool {
         let Some(mut drawing) = device.drawing.take() else { return false };
-        let (picture, size) = (self.picture, self.size);
-        let ready = !picture.is_null() && drawing.prepare(device.device, list);
+        let (picture, size, slot) = (self.picture, self.size, device.next_slot());
+        let idle = device.wait_for(device.slot_fences[slot].get());
+        let ready = idle && !picture.is_null() && drawing.prepare(device.device, slot, list);
         #[cfg(feature = "video")]
         let ready = ready && drawing.frames().iter().all(|frame| device.wait_on(frame.fence, frame.value));
-        let record = |commands: Com| drawing.record(device.device, commands, picture, size, list, area);
-        let drawn = ready && self.copy_waiting(device, Some(&record)) && device.wait();
+        let record = |commands: Com| drawing.record(device.device, commands, slot, picture, size, list, area);
+        let drawn = ready && self.copy_waiting(device, Some(&record));
+        #[cfg(feature = "video")]
+        let drawn = drawn && (list.frames.is_empty() || device.wait());
         if drawn {
             drawing.ran();
         }
@@ -636,7 +686,11 @@ impl Shown {
             release(back);
             presented
         };
-        let done = device.run_nothing() && device.wait();
+        #[cfg(feature = "hdr")]
+        let wait_hdr = pass.is_some();
+        #[cfg(not(feature = "hdr"))]
+        let wait_hdr = false;
+        let done = if cfg!(test) || wait_hdr { device.run_nothing() && device.wait() } else { true };
         #[cfg(test)]
         kept.read();
         #[cfg(feature = "hdr")]
@@ -650,6 +704,9 @@ impl Shown {
     fn go_hdr(&mut self, device: &Device) -> bool {
         if self.hdr.wanted() && self.pass.is_none() {
             self.pass = Some(crate::hdr_windows::Pass12::new(device.device));
+        }
+        if self.hdr.wanted() != self.hdr.on {
+            device.wait();
         }
         self.hdr.switch(self.chain, self.size, self.pass.as_ref().is_some_and(Option::is_some))
     }

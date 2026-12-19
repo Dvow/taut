@@ -213,8 +213,9 @@ type ShowsBorderSides = fn(&mut Canvas, Rect, Corners, Insets, Color);
 type ShowsTransform = fn(&mut Painter<'_>, &[VisibleBox], usize, &mut Canvas<'_>) -> usize;
 /// Captures and blurs a box's backdrop before its fill, border and content are drawn.
 type ShowsBlur = fn(&mut Painter<'_>, &[VisibleBox], usize, &mut Canvas<'_>);
-/// Lays a picture into a box: its pixels, row length, the box, its corner radius.
-type ShowsPicture = fn(&mut Canvas, &[u32], usize, Rect, f32);
+/// Lays a picture into a box: an optional GPU cache key, its pixels, row length, the box, its
+/// corner radius.
+type ShowsPicture = fn(&mut Canvas, Option<u64>, &[u32], usize, Rect, f32);
 
 /// What draws see-through boxes, each as one layer kept between paints: where one starts or
 /// ends among the boxes in view (`Painter::fade`, which returns the next box to draw), and what
@@ -237,6 +238,10 @@ struct BlurEntry {
     area: [i32; 4],
     r_px: usize,
     pixels: Vec<u32>,
+    #[cfg(feature = "gpu-draw")]
+    gpu_key: u64,
+    #[cfg(feature = "gpu-draw")]
+    steady: bool,
 }
 
 /// Per-frame thread-local cache + scratch buffers for [`backdrop_blur`].
@@ -379,11 +384,18 @@ pub(crate) fn backdrop_blur(painter: &mut Painter<'_>, seen: &[VisibleBox], at: 
         }
         if let Some(hit) = cache.entries[..cache.used].iter().find(|e| e.at == at && e.area == area && e.r_px == r_px) {
             painter.draw_outer_shadow(seen[at].at, r, canvas);
-            canvas.blit_blurred(&hit.pixels, area, r, radius);
+            #[cfg(feature = "gpu-draw")]
+            let key = hit.steady.then_some(hit.gpu_key);
+            #[cfg(not(feature = "gpu-draw"))]
+            let key = None;
+            canvas.blit_blurred(key, &hit.pixels, area, r, radius);
             return;
         }
         let slot = if cache.used < 16 {
             if cache.used == cache.entries.len() {
+                #[cfg(feature = "gpu-draw")]
+                cache.entries.push(BlurEntry { at: 0, area: [0; 4], r_px: 0, pixels: Vec::new(), gpu_key: 0, steady: false });
+                #[cfg(not(feature = "gpu-draw"))]
                 cache.entries.push(BlurEntry { at: 0, area: [0; 4], r_px: 0, pixels: Vec::new() });
             }
             let idx = cache.used;
@@ -392,6 +404,8 @@ pub(crate) fn backdrop_blur(painter: &mut Painter<'_>, seen: &[VisibleBox], at: 
         } else {
             0
         };
+        #[cfg(feature = "gpu-draw")]
+        let prev_key = cache.entries[slot].gpu_key;
         let buf = &mut cache.entries[slot].pixels;
         if canvas.covers_rect(area) {
             canvas.copy_rect(area, buf);
@@ -403,10 +417,33 @@ pub(crate) fn backdrop_blur(painter: &mut Painter<'_>, seen: &[VisibleBox], at: 
         }
         painter.draw_outer_shadow(seen[at].at, r, canvas);
         crate::canvas::blur_pixels(buf, &mut cache.tmp, w, h, r_px);
-        canvas.blit_blurred(buf, area, r, radius);
+        #[cfg(feature = "gpu-draw")]
+        let (gpu_key, steady) = {
+            let key = blur_gpu_key(area, r_px, radius, buf);
+            (key, prev_key == key && key != 0)
+        };
+        #[cfg(feature = "gpu-draw")]
+        let key = steady.then_some(gpu_key);
+        #[cfg(not(feature = "gpu-draw"))]
+        let key = None;
+        canvas.blit_blurred(key, buf, area, r, radius);
         let entry = &mut cache.entries[slot];
         (entry.at, entry.area, entry.r_px) = (at, area, r_px);
+        #[cfg(feature = "gpu-draw")]
+        {
+            (entry.gpu_key, entry.steady) = (gpu_key, steady);
+        }
     });
+}
+
+/// Hashes a blurred backdrop's geometry and pixels into a GPU cache key.
+#[cfg(feature = "gpu-draw")]
+fn blur_gpu_key(area: [i32; 4], r_px: usize, radius: f32, pixels: &[u32]) -> u64 {
+    let mut hash = crate::gpu_draw::Fast(0x424c_5552_u64);
+    let head = [((area[2] - area[0]) as u64) << 32 | (area[3] - area[1]) as u64, r_px as u64, radius.to_bits() as u64, pixels.len() as u64];
+    head.into_iter().for_each(|word| std::hash::Hasher::write_u64(&mut hash, word));
+    pixels.chunks(2).for_each(|pair| std::hash::Hasher::write_u64(&mut hash, pair[0] as u64 | (*pair.get(1).unwrap_or(&0) as u64) << 32));
+    hash.0
 }
 
 /// What see-through boxes keep (see [`El::opacity`](crate::El::opacity)): what is under the
@@ -442,6 +479,13 @@ pub(crate) struct Layer {
 }
 
 impl Layer {
+    /// Stable GPU cache key for populated window rect `part` of this layer at `fade`.
+    #[cfg(feature = "gpu-draw")]
+    fn gpu_key(&self, part: [i32; 4], fade: u8) -> u64 {
+        let p0 = (part[0] as u32 as u64) << 32 | (part[1] as u32 as u64);
+        let p1 = (part[2] as u32 as u64) << 32 | (part[3] as u32 as u64);
+        crate::gpu_draw::mix_key(self.key, [0x4641_4445_u64 ^ (fade as u64), self.id, p0, p1])
+    }
     /// Whether it holds all of window pixels `part`.
     fn holds(&self, [left, top, right, bottom]: [i32; 4]) -> bool {
         if left >= right || top >= bottom || top < self.area[1] || bottom > self.area[3] {
@@ -845,11 +889,49 @@ impl Painter<'_> {
             return at + 1;
         }
         if let Some((layer, ends)) = fading.layer_for(seen, at, area, part) {
-            canvas.blend_layer(part, &fading.layers[layer].pixels, area, fade);
+            #[cfg(feature = "gpu-draw")]
+            let key = Some(fading.layers[layer].gpu_key(part, fade));
+            #[cfg(not(feature = "gpu-draw"))]
+            let key = None;
+            canvas.blend_layer(key, part, &fading.layers[layer].pixels, area, fade);
             return ends + 1;
         }
-        fading.parts.push((canvas.keep_under(step.area, &mut fading.under), area));
+        let step_area = step.area;
+        #[cfg(feature = "gpu-draw")]
+        if canvas.is_recording()
+            && let Some(ends) = self.fade_for_gpu(seen, at, area, part, fade, canvas)
+        {
+            return ends + 1;
+        }
+        if let Some(fading) = fading_of(self.fading) {
+            fading.parts.push((canvas.keep_under(step_area, &mut fading.under), area));
+        }
         at + 1
+    }
+
+    /// Renders an uncached `El::opacity` subtree into its offscreen layer directly when recording
+    /// for `gpu-draw`, avoiding full-window CPU fallback on frame 1 or when content changes.
+    #[cfg(feature = "gpu-draw")]
+    #[cold]
+    #[inline(never)]
+    fn fade_for_gpu(&mut self, seen: &[VisibleBox], at: usize, area: [i32; 4], part: [i32; 4], fade: u8, canvas: &mut Canvas) -> Option<usize> {
+        let ends = Fading::ends_of(seen, at)?;
+        let (aw, ah) = ((area[2] - area[0]).max(0) as usize, (area[3] - area[1]).max(0) as usize);
+        let (pw, ph) = ((part[2] - part[0]).max(0) as usize, (part[3] - part[1]).max(0) as usize);
+        if aw == 0 || ah == 0 || aw * ah > LAYER_MOST || pw == 0 || ph == 0 {
+            return None;
+        }
+        let (box_at, scale) = (seen[at].at, canvas.scale());
+        let mut buf = vec![0u32; pw * ph];
+        let mut sub = Canvas::new(&mut buf, pw, ph, (part[0], part[1]), scale);
+        self.draw_backdrop(&seen[..at], &mut sub);
+        self.draw_subtree(&seen[at + 1..ends], &mut sub);
+        let fading = fading_of(self.fading)?;
+        fading.keep(box_at, part, area, &mut sub);
+        let (layer, _) = fading.layer_for(seen, at, area, part)?;
+        let key = Some(fading.layers[layer].gpu_key(part, fade));
+        canvas.blend_layer(key, part, &fading.layers[layer].pixels, area, fade);
+        Some(ends)
     }
 
     /// Where a see-through box ends: what was drawn of it is kept as its layer, and what was
@@ -916,8 +998,9 @@ impl Painter<'_> {
             return;
         }
         let Some(lay) = self.shows.picture else { return };
+        let key = (stored.version < 4).then_some(((picture as u64) << 32) ^ (stored.version as u64) ^ (stored.pixels.as_ptr() as u64));
         let (pixels, width) = stored.shown(to.w * scale, to.h * scale);
-        lay(canvas, pixels, width, to, radius);
+        lay(canvas, key, pixels, width, to, radius);
     }
 
     fn draw_drawing(&mut self, drawing: u32, color: Color, keep: bool, inside: Rect, canvas: &mut Canvas) {
@@ -929,7 +1012,7 @@ impl Painter<'_> {
         let (Some(shown), Some(lay), Some(anim)) = (self.shows.animation, self.shows.picture, self.animations.get_mut(animation)) else { return };
         let to = fit_aspect(inside, anim.size().map(|side| side as f32), keep);
         let (pixels, width) = shown(anim, frame as usize);
-        lay(canvas, pixels, width, to, radius);
+        lay(canvas, None, pixels, width, to, radius);
     }
 
     fn draw_shape(&self, shape: u32, inside: Rect, r: Rect, canvas: &mut Canvas) {
@@ -1492,7 +1575,7 @@ mod tests {
 mod gpu_tests {
     use crate::canvas::Canvas;
     use crate::geom::Size;
-    use crate::gpu_draw::{DrawList, PATCH};
+    use crate::gpu_draw::{DrawList, KEPT, PATCH};
     use crate::text::BuiltInFont;
     use crate::{Color, Length, LocalClipboard, Surface, Ui};
 
@@ -1510,14 +1593,15 @@ mod gpu_tests {
         let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
         ui.resize(Size { w: 300.0, h: 200.0 }, 1.0);
         ui.run(&mut |ui| faded(ui, 0.5));
-        // No layer yet: the GPU can't draw the part, the CPU does (and keeps the layer).
+        // Even on frame 1 (no layer yet), gpu-draw renders the opacity box offscreen and keeps
+        // its layer without triggering a full-window CPU fallback.
         let mut list = DrawList::default();
         let record = |ui: &mut Ui, list: &mut DrawList| {
             list.begin([300, 200]);
             ui.paint(&mut Canvas::recording(list, 300, 200, (0, 0), 1.0));
         };
         record(&mut ui, &mut list);
-        assert!(list.failed);
+        assert!(!list.failed && list.quads.iter().any(|quad| matches!(quad.rows[5][0], PATCH | KEPT)));
         let cpu = Surface::draw(&mut ui, 64);
         let mut kept = Surface { width: 300, height: 200, pixels: vec![0; 300 * 200] };
         kept.redraw(&mut ui, crate::geom::rect(0.0, 0.0, 300.0, 200.0));
@@ -1525,10 +1609,13 @@ mod gpu_tests {
         // More faded: the GPU lays the layer, as see-through as the box, over what it drew.
         ui.run(&mut |ui| faded(ui, 0.25));
         record(&mut ui, &mut list);
-        assert!(!list.failed && list.quads.iter().any(|quad| quad.rows[5][0] == PATCH));
+        assert!(!list.failed && list.quads.iter().any(|quad| matches!(quad.rows[5][0], PATCH | KEPT)));
         // Its texels are the layer's at a quarter: the box's white over blue, a quarter of it.
         let white = list.staging.iter().filter(|texel| **texel == 0x4040_4040).count();
         assert!(white > 1000, "{white} quarter-white texels");
+        // Repainting the same steady opacity frame hits the persistent GPU cache with 0 uploads.
+        record(&mut ui, &mut list);
+        assert!(!list.failed && list.uploads.is_empty(), "steady opacity layer uploads nothing on repeat frame");
         // Clipping to a dirty box strictly to the right of the cached opacity box on the same Y
         // band must skip blending rather than indexing out of bounds.
         list.begin([300, 200]);
@@ -1548,7 +1635,20 @@ mod gpu_tests {
         let mut list = DrawList::default();
         list.begin([160, 100]);
         ui.paint(&mut Canvas::recording(&mut list, 160, 100, (0, 0), 1.0));
-        assert!(!list.failed && list.quads.iter().any(|q| q.rows[5][0] == PATCH));
+        assert!(!list.failed && list.quads.iter().any(|q| matches!(q.rows[5][0], PATCH | KEPT)));
+        // Two steady frames with identical blurred backdrop promote it into the persistent cache.
+        ui.run(&mut |ui| {
+            ui.el().w(Length::Px(120.0)).h(Length::Px(60.0)).backdrop_blur(10.0).fill(Color::rgba(255, 255, 255, 40)).show();
+        });
+        list.begin([160, 100]);
+        ui.paint(&mut Canvas::recording(&mut list, 160, 100, (0, 0), 1.0));
+        assert!(!list.failed && list.quads.iter().any(|q| q.rows[5][0] == KEPT));
+        ui.run(&mut |ui| {
+            ui.el().w(Length::Px(120.0)).h(Length::Px(60.0)).backdrop_blur(10.0).fill(Color::rgba(255, 255, 255, 40)).show();
+        });
+        list.begin([160, 100]);
+        ui.paint(&mut Canvas::recording(&mut list, 160, 100, (0, 0), 1.0));
+        assert!(!list.failed && list.uploads.is_empty(), "steady backdrop_blur uploads nothing once cached");
     }
 
     #[test]

@@ -572,7 +572,7 @@ pub(crate) mod tests {
         for scale in [1.0, 1.5] {
             let (mut scene, mut list) = (Scene::faded(scale), DrawList::default());
             scene.record(&mut list);
-            assert!(!list.failed && list.quads.iter().any(|quad| quad.rows[5][0] == crate::gpu_draw::PATCH), "the layer laid by the GPU");
+            assert!(!list.failed && list.quads.iter().any(|quad| matches!(quad.rows[5][0], crate::gpu_draw::PATCH | crate::gpu_draw::KEPT)), "the layer laid by the GPU");
             let gpu = drawn(device, context, &mut pipeline, &list, scene.size, &scene.under);
             compare(&scene, &gpu, &format!("Direct3D 11 (WARP), a kept layer, at {scale}"));
         }

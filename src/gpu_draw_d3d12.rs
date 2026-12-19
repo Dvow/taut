@@ -47,6 +47,8 @@ const SIGNATURE: &str = "#define ROOT \"DescriptorTable(SRV(t0, numDescriptors =
 const SIGNATURE: &str = "#define ROOT \"DescriptorTable(SRV(t0, numDescriptors = 7))\"\n";
 /// How many views the table has.
 const VIEWS: usize = if cfg!(feature = "video") { 7 } else { 3 };
+/// How many draws may be in flight at once without waiting on the CPU.
+const FRAMES: usize = 2;
 /// `ID3D12Fence`.
 #[cfg(feature = "video")]
 const FENCE: [u32; 4] = named(0x0A75_3DCF, 0xC4D8, 0x4B91, [0xAD, 0xF6, 0xBE, 0x5A, 0x60, 0xD9, 0x5A, 0x76]);
@@ -217,13 +219,14 @@ pub(crate) struct Pipeline {
     pipeline: Com,
     views: Com,
     targets: Com,
-    /// The views' step in their heap.
+    /// The views' and render target views' steps in their heaps.
     step: usize,
+    target_step: usize,
     textures: [Com; 2],
     /// The textures are ready for shaders (else, never copied into yet).
     readied: bool,
-    staging: Option<Written>,
-    quads: Option<Written>,
+    staging: [Option<Written>; FRAMES],
+    quads: [Option<Written>; FRAMES],
     /// Videos' frames opened on this device; those the prepared list draws.
     #[cfg(feature = "video")]
     opened: ImportedFrames<OpenedFrame>,
@@ -321,10 +324,11 @@ impl Pipeline {
             views: null_mut(),
             targets: null_mut(),
             step: 0,
+            target_step: 0,
             textures: [null_mut(); 2],
             readied: false,
-            staging: None,
-            quads: None,
+            staging: [None; FRAMES],
+            quads: [None; FRAMES],
             #[cfg(feature = "video")]
             opened: ImportedFrames::default(),
             #[cfg(feature = "video")]
@@ -332,20 +336,23 @@ impl Pipeline {
         };
         type MakeRoot = unsafe extern "system" fn(Com, u32, *const u32, usize, *const [u32; 4], *mut Com) -> i32;
         // SAFETY: the device's CreateRootSignature (16) from compiled words; its
-        // GetDescriptorHandleIncrementSize (15) of views (0).
+        // GetDescriptorHandleIncrementSize (15) of views (0) and render targets (2).
         unsafe {
             if function::<MakeRoot>(device, 16)(device, 0, signature.as_ptr(), signature.len() * 4, &ROOT, &mut made.root) < 0 {
                 return None;
             }
             made.step = function::<unsafe extern "system" fn(Com, u32) -> u32>(device, 15)(device, 0) as usize;
+            made.target_step = function::<unsafe extern "system" fn(Com, u32) -> u32>(device, 15)(device, 2) as usize;
         }
         made.pipeline = pipeline(device, made.root, &corner, &pixel)?;
-        (made.views, made.targets) = (heap(device, 0, VIEWS as u32, true)?, heap(device, 2, 1, false)?);
+        (made.views, made.targets) = (heap(device, 0, (FRAMES * VIEWS) as u32, true)?, heap(device, 2, FRAMES as u32, false)?);
         made.textures = [texture(device)?, texture(device)?];
-        // The cache and patches in the second and third places; the cache in the frames' too,
-        // until frames are drawn.
-        for at in 1..VIEWS {
-            made.view(device, made.textures[(at == 2) as usize], at);
+        // The cache and patches in the second and third places of each slot; the cache in the
+        // frames' too, until frames are drawn.
+        for slot in 0..FRAMES {
+            for at in 1..VIEWS {
+                made.view(device, made.textures[(at == 2) as usize], slot * VIEWS + at);
+            }
         }
         Some(made)
     }
@@ -357,20 +364,21 @@ impl Pipeline {
         unsafe { function::<unsafe extern "system" fn(Com, Com, *const c_void, usize)>(device, 18)(device, texture, null(), start_of(self.views) + at * self.step) };
     }
 
-    /// Readies `list` to be recorded: its texels and quads written to the upload buffers, made
-    /// larger where they must be. (The device is done with them: each frame is waited for.)
+    /// Readies `list` to be recorded in ring `slot`: its texels and quads written to that slot's
+    /// upload buffers, made larger where they must be. (The caller waited on `slot`'s fence.)
     /// Says whether they hold it.
-    pub(crate) fn prepare(&mut self, device: Com, list: &DrawList) -> bool {
+    pub(crate) fn prepare(&mut self, device: Com, slot: usize, list: &DrawList) -> bool {
+        let slot = slot % FRAMES;
         #[cfg(feature = "video")]
-        if !self.take_frames(device, &list.frames) {
+        if !self.take_frames(device, slot, &list.frames) {
             return false;
         }
         let staged = list.uploads.iter().map(|upload| (upload.at[2] as usize * 4).next_multiple_of(PITCH) * upload.at[3] as usize + 2 * PITCH).sum::<usize>();
         let quads = list.quads.len().max(1) * size_of::<Quad>();
-        let grown = self.quads.is_none_or(|written| written.room < quads);
-        let (Some(staging), Some(quads)) = (Pipeline::hold(&mut self.staging, device, staged), Pipeline::hold(&mut self.quads, device, quads)) else { return false };
+        let grown = self.quads[slot].is_none_or(|written| written.room < quads);
+        let (Some(staging), Some(quads)) = (Pipeline::hold(&mut self.staging[slot], device, staged), Pipeline::hold(&mut self.quads[slot], device, quads)) else { return false };
         if grown {
-            self.view_quads(device, quads);
+            self.view_quads(device, slot, quads);
         }
         // SAFETY: the buffer holds the quads (checked above), mapped, read by nothing now.
         unsafe { std::ptr::copy_nonoverlapping(list.quads.as_ptr(), quads.at.cast::<Quad>(), list.quads.len()) };
@@ -387,21 +395,22 @@ impl Pipeline {
         true
     }
 
-    /// Readies `frames` to be drawn: each opened (as `gpu_frames` says), viewed in its place
-    /// (four to seven, the places left the cache's), its fence's value now noted. Says whether
-    /// all could be.
+    /// Readies `frames` to be drawn in `slot`: each opened (as `gpu_frames` says), viewed in its
+    /// place (four to seven of `slot`'s table, the places left the cache's), its fence's value
+    /// now noted. Says whether all could be.
     #[cfg(feature = "video")]
-    fn take_frames(&mut self, device: Com, frames: &[std::sync::Arc<FrameTexture>]) -> bool {
+    fn take_frames(&mut self, device: Com, slot: usize, frames: &[std::sync::Arc<FrameTexture>]) -> bool {
         self.frames.clear();
         if !self.opened.ready(frames, |frame| OpenedFrame::new(device, frame), drop) {
             return false;
         }
+        let base = slot * VIEWS;
         let opened: Vec<[Com; 2]> = self.opened.drawn().map(|opened| [opened.texture, opened.fence]).collect();
         for (at, ([texture, fence], frame)) in opened.into_iter().zip(frames).enumerate() {
-            self.view(device, texture, 3 + at);
+            self.view(device, texture, base + 3 + at);
             self.frames.push(Taken { texture, fence, value: frame.fence_value.load(std::sync::atomic::Ordering::Acquire) });
         }
-        (3 + frames.len()..VIEWS).for_each(|at| self.view(device, self.textures[0], at));
+        (3 + frames.len()..VIEWS).for_each(|at| self.view(device, self.textures[0], base + at));
         true
     }
 
@@ -430,21 +439,24 @@ impl Pipeline {
         *written
     }
 
-    /// The quads' view in the heap's first place: `quads` as rows of four floats.
-    fn view_quads(&self, device: Com, quads: Written) {
+    /// The quads' view in `slot`'s first place: `quads` as rows of four floats.
+    fn view_quads(&self, device: Com, slot: usize, quads: Written) {
         // Four floats an element (`DXGI_FORMAT_R32G32B32A32_FLOAT`, 2), a buffer (1), every
         // component as it is (0x1688).
         let view = BufferView { format: 2, dimension: 1, mapping: 0x1688, first: 0, count: (quads.room / 16) as u32, stride: 0, flags: 0 };
+        let at = start_of(self.views) + slot * VIEWS * self.step;
         // SAFETY: the device's CreateShaderResourceView (18) from a whole description.
-        unsafe { function::<unsafe extern "system" fn(Com, Com, *const BufferView, usize)>(device, 18)(device, quads.buffer, &view, start_of(self.views)) };
+        unsafe { function::<unsafe extern "system" fn(Com, Com, *const BufferView, usize)>(device, 18)(device, quads.buffer, &view, at) };
     }
 
-    /// Records into `commands` (`ID3D12GraphicsCommandList`, open) the prepared list drawn into
-    /// `picture` (a window's texture, `size` pixels, made to be drawn into, copied into before
-    /// and after) inside `area` (left, top, right, bottom): its texels copied up first.
-    pub(crate) fn record(&self, device: Com, commands: Com, picture: Com, size: [i32; 2], list: &DrawList, area: [i32; 4]) {
-        self.put_up(commands, list);
-        let target = start_of(self.targets);
+    /// Records into `commands` (`ID3D12GraphicsCommandList`, open) the list prepared in `slot`,
+    /// drawn into `picture` (a window's texture, `size` pixels, made to be drawn into, copied into
+    /// before and after) inside `area` (left, top, right, bottom): its texels copied up first.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(&self, device: Com, commands: Com, slot: usize, picture: Com, size: [i32; 2], list: &DrawList, area: [i32; 4]) {
+        let slot = slot % FRAMES;
+        self.put_up(commands, slot, list);
+        let target = start_of(self.targets) + slot * self.target_step;
         let mut views = 0u64;
         let (viewport, before, after) = ([0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0], barrier(picture, COPY_DESTINATION, RENDER_TARGET), barrier(picture, RENDER_TARGET, COPY_DESTINATION));
         type Barriers = unsafe extern "system" fn(Com, u32, *const Barrier);
@@ -457,11 +469,12 @@ impl Pipeline {
         unsafe {
             function::<unsafe extern "system" fn(Com, Com, *const c_void, usize)>(device, 20)(device, picture, null(), target);
             function::<unsafe extern "system" fn(Com, *mut u64) -> *mut u64>(self.views, 10)(self.views, &mut views);
+            let slot_views = views + (slot * VIEWS * self.step) as u64;
             function::<Barriers>(commands, 26)(commands, 1, &before);
             function::<unsafe extern "system" fn(Com, Com)>(commands, 30)(commands, self.root);
             function::<unsafe extern "system" fn(Com, Com)>(commands, 25)(commands, self.pipeline);
             function::<unsafe extern "system" fn(Com, u32, *const Com)>(commands, 28)(commands, 1, &self.views);
-            function::<unsafe extern "system" fn(Com, u32, u64)>(commands, 32)(commands, 0, views);
+            function::<unsafe extern "system" fn(Com, u32, u64)>(commands, 32)(commands, 0, slot_views);
             function::<unsafe extern "system" fn(Com, u32)>(commands, 20)(commands, 5);
             function::<unsafe extern "system" fn(Com, u32, *const [f32; 6])>(commands, 21)(commands, 1, &viewport);
             function::<unsafe extern "system" fn(Com, u32, *const [i32; 4])>(commands, 22)(commands, 1, &area);
@@ -489,10 +502,10 @@ impl Pipeline {
         unsafe { function::<unsafe extern "system" fn(Com, u32, *const Barrier)>(commands, 26)(commands, barriers.len() as u32, barriers.as_ptr()) };
     }
 
-    /// Records the list's texels copied from the upload buffer into the textures, which are
+    /// Records the list's texels copied from `slot`'s upload buffer into the textures, which are
     /// then ready for shaders.
-    fn put_up(&self, commands: Com, list: &DrawList) {
-        let Some(staging) = self.staging else { return };
+    fn put_up(&self, commands: Com, slot: usize, list: &DrawList) {
+        let Some(staging) = self.staging[slot] else { return };
         type Barriers = unsafe extern "system" fn(Com, u32, *const Barrier);
         type CopyRegion = unsafe extern "system" fn(Com, *const Place, u32, u32, u32, *const Place, *const Box3);
         let (copied, mut offset) = ([0, 1].map(|texture| list.uploads.iter().any(|upload| upload.texture == texture)), 0);
@@ -526,10 +539,12 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        let written = [self.staging, self.quads].map(|written| written.map_or(null_mut(), |written| written.buffer));
-        let all = [self.pipeline, self.root, self.views, self.targets, self.textures[0], self.textures[1], written[0], written[1]];
+        let all = [self.pipeline, self.root, self.views, self.targets, self.textures[0], self.textures[1]];
         // SAFETY: each is held once, by this pipeline; the device is done with them.
-        unsafe { all.into_iter().for_each(|object| release(object)) };
+        unsafe {
+            all.into_iter().for_each(|object| release(object));
+            self.staging.into_iter().chain(self.quads).flatten().for_each(|written| release(written.buffer));
+        }
     }
 }
 
@@ -588,8 +603,8 @@ pub(crate) mod tests {
     /// reads it back.
     fn drawn(device: &crate::gpu_d3d12::Device, pipeline: &mut Pipeline, scene: &Scene, list: &DrawList) -> Vec<u32> {
         crate::gpu_d3d12::tests::drawn_on_warp(device, scene.size, &scene.under, |device, commands, picture| {
-            assert!(pipeline.prepare(device, list));
-            pipeline.record(device, commands, picture, scene.size, list, [0, 0, scene.size[0], scene.size[1]]);
+            assert!(pipeline.prepare(device, 0, list));
+            pipeline.record(device, commands, 0, picture, scene.size, list, [0, 0, scene.size[0], scene.size[1]]);
         })
     }
 
