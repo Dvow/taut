@@ -179,8 +179,8 @@ impl Gpu {
     #[cfg(feature = "gpu-draw")]
     fn list_mut(&mut self) -> &mut crate::gpu_draw::DrawList {
         match self {
-            Gpu::OpenGL(gpu) => &mut *gpu.list,
-            Gpu::Vulkan(gpu) => &mut *gpu.list,
+            Gpu::OpenGL(gpu) => &mut gpu.list,
+            Gpu::Vulkan(gpu) => &mut gpu.list,
         }
     }
 

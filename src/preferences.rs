@@ -264,7 +264,7 @@ pub(crate) mod tests {
         };
         // By default: on its way, and the interface runs again a frame from now.
         assert_eq!(glided(&mut ui, 0.0), (0.0, None));
-        assert_eq!(glided(&mut ui, 1.0), (0.0, Some(crate::ui::FRAME)));
+        assert_eq!(glided(&mut ui, 1.0), (0.0, Some(ui.frame_period())));
         ui.set_preferences(Preferences { reduced_motion: true, ..Preferences::default() });
         // Reduced: there at once, with nothing more to run for; on the way back too.
         assert_eq!(glided(&mut ui, 1.0), (1.0, None));
