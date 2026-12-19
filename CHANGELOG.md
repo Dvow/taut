@@ -3,6 +3,53 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.8.0 (2026-12-19)
+
+- **Closure-scoped containers everywhere:** added zero-cost `#[inline]` `*_with` closure wrappers
+  alongside every existing open/close container (`window_with`, `frameless_window_with`,
+  `panel_with`, `dock_with`, `docked_with`, `docked_closable_with`, `dialog_with`,
+  `dialog_max_width_with`, `popup_with`, `pin_with`, `notices_with`, `menu_bar_with`,
+  `menu_button_with`, `menu_with`, `submenu_with`, `context_menu_with`, `popover_with`,
+  `tool_bar_with`, `tool_column_with`, `card_with`, `banner_with`, `table_with`,
+  `selectable_row_with`, `rows_with`, `list_with`, `variable_rows_with`, `variable_list_with`,
+  `tree_with`, `selectable_tree_with`, `tree_view_with`, `tree_row_with`, `pan_zoom_with`,
+  `pan_zoom_editor_with`, `drag_source_with`, `graph_with`, and `with_enabled`) so nested views
+  with early returns can never leak an unclosed box. All existing `open`/`close` methods stay
+  intact.
+- **Multi-column `TreeTable`:** added `TreeTable` (`Ui::tree_table`, `Ui::tree_table_with`,
+  `Ui::tree_table_row`, `Ui::tree_table_row_with`), composing `Table` (resizable/sortable/pinnable
+  columns, horizontal scroll, striped rows, virtualization) with `TreeView` (lazy `under`
+  expansion, disclosure chevrons, Left/Right/Up/Down/Home/End/type-ahead keyboard navigation,
+  selection, and native `Role::TableRow` `level` + `expanded` accessibility including Windows UIA
+  `ExpandCollapsePattern`).
+- **Keybinding capture (`Ui::keystroke_box`):** added `Ui::keystroke_box(&mut Option<Keystroke>, hint)`
+  and `FromStr` for `Keystroke`: two-phase focus vs. capture (no WCAG Tab trap), live held-modifier
+  preview, `Esc` cancel without dismissing an enclosing dialog, `Backspace`/`Delete` clear, and
+  screen-reader announcements.
+- **Tri-state / mixed checkbox & 7-platform accessibility:** added `Ui::checkbox_mixed(&mut Option<bool>, label)`,
+  `CheckState` (`Off`, `On`, `Mixed`), `AccessNode::mixed`, `AccessNode::check_state()`, and
+  `Ui::tell_mixed()`, wired natively across Windows UIA (`ToggleState_Indeterminate`), Linux AT-SPI
+  (`INDETERMINATE = 32` + `Object:StateChanged:indeterminate`), macOS NSAccessibility (`AXValue = 2`),
+  iOS UIAccessibility (`"mixed"`), Android (`setStateDescription("partially checked")` on API 30+),
+  Web ARIA (`aria-checked="mixed"` / `aria-pressed="mixed"`), PDF alt-text, and `Trial::dump`.
+  Updated `Inspector` multi-selection bool rows to use `checkbox_mixed`.
+- **Ergonomic multi-window `Trial` testing:** added `Trial::window(&str) -> WindowTrial`,
+  `Trial::windows()`, `Trial::has_window(&str)`, `Trial::is_blocked()`, and `Trial::request_close()`
+  with automatic partial-vs-full redraw parity checks on every secondary window and modal dialog
+  input blocking.
+- **Lossless 64-bit hex `Number` inputs:** added `HexNumber`, `HexFormat`, `Ui::hex`, `Ui::hex_in`,
+  and `Ui::hex_with` backed by `i128` arithmetic (exact for full 64-bit addresses like
+  `0xDEAD_BEEF_CAFE_BABE`), `Shift+Up/Down` step × 16, underscore-tolerant paste, and unmangled
+  hex refusal bounds.
+- **Crisper Windows bold text:** `Fonts::make_font` on Windows now resolves named weight families
+  (such as `Segoe UI Semibold` for `Face::Bold`, plus `Light`/`Semilight`/`Medium`/`ExtraBold`/`Black`)
+  just like `system_fonts::file_for`, eliminating wide GDI-synthesized bold in live windows.
+- **Pre-`1.0` future-proofing & API discoverability:** added `Syntax::case_insensitive` +
+  `const fn` builders and `Default` on `Syntax` and `StringSyntax`; added `#[non_exhaustive]` on
+  `Syntax`, `StringSyntax`, `Column`, `Field`, `Pen`, and `Shadow` (with `Shadow::offset`/`spread`);
+  added `Theme::default()`; added categorized rustdoc method indexes on `Ui` and crate root plus
+  explicit `Ui::rerun` notes across mutating widgets.
+
 ## 0.7.0 (2026-12-19)
 
 - **Native GPU offscreen layers & Dual-Kawase `backdrop_blur`:** `El::opacity` groups (up to 4

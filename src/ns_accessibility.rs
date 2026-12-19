@@ -223,10 +223,11 @@ fn number(value: f64) -> Obj {
     unsafe { send(class(c"NSNumber"), c"numberWithDouble:", (value,)) }
 }
 
-/// A node's value: on or off for what can be, a slider's amount, a text box's text, a heading's
-/// level.
+/// A node's value: on, off or mixed for what can be, a slider's amount, a text box's text, a
+/// heading's level.
 extern "C" fn value(element: Obj, _: Sel) -> Obj {
     let of = |node: &AccessNode| match (node.role, node.value_range, node.on) {
+        (Role::CheckBox | Role::Switch | Role::RadioButton | Role::Tab, _, _) if node.mixed => number(2.0),
         (Role::CheckBox | Role::Switch | Role::RadioButton | Role::Tab, _, Some(on)) => number(f64::from(u8::from(on))),
         (_, Some([amount, ..]), _) => number(f64::from(amount)),
         (Role::Heading, ..) => number(f64::from(node.level)),

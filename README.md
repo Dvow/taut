@@ -14,7 +14,7 @@ only what changed, and nothing while nothing happens.
 
 ```toml
 [dependencies]
-taut = "0.7"
+taut = "0.8"
 ```
 
 ```rust,no_run
@@ -69,7 +69,7 @@ takes `&mut` to what it changes and returns what the user did.
   `backdrop_blur`—within a few levels. With `hdr`, colours and pictures brighter
   than SDR white on HDR screens (every GPU path on Windows, Wayland, Metal's EDR), Ultra HDR
   JPEGs among them.
-- **State:** 0.7. Names may change before 1.0 ([changes](CHANGELOG.md),
+- **State:** 0.8. Names may change before 1.0 ([changes](CHANGELOG.md),
   [what is missing](docs/what-is-missing.md)).
 
 ## Examples

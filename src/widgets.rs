@@ -15,6 +15,7 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 pub(crate) const CHECK: Icon = Icon::line("M3 8.5 6.5 12 13 4.5");
+const DASH: Icon = Icon::line("M3.5 8h9");
 pub(crate) const DOWN: Icon = Icon::line("M4 6.5 8 10.5 12 6.5");
 pub(crate) const RIGHT: Icon = Icon::line("M6.5 4 10.5 8 6.5 12");
 pub(crate) const CROSS: Icon = Icon::line("M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5");
@@ -137,11 +138,13 @@ impl Ui {
     }
 
     /// A button that stays pressed while its state is on: bold, in a tool bar. Flips `on` when
-    /// clicked; `changed` says it did.
+    /// clicked; `changed` says it did. Call [`rerun`](Self::rerun) when `changed` is true if an
+    /// earlier box depends on the new value.
     pub fn toggle(&mut self, on: &mut bool, label: &str) -> Response {
         self.toggle_like(on, None, label)
     }
-    /// The same, icon only. `hint` says what it stands for, shown when hovered.
+    /// The same, icon only. `hint` says what it stands for, shown when hovered. Call
+    /// [`rerun`](Self::rerun) when `changed` is true if an earlier box depends on the new value.
     pub fn icon_toggle(&mut self, on: &mut bool, icon: Icon, hint: &str) -> Response {
         let state = self.toggle_like(on, Some(icon), hint);
         self.tooltip(&state, hint);
@@ -271,24 +274,52 @@ impl Ui {
         self.el().text(label, font, color).wrap().shrink(1).show();
     }
 
-    /// A check box with a label. Flips `on` when clicked; `changed` says it did.
+    /// A check box with a label. Flips `on` when clicked; `changed` says it did. Call
+    /// [`rerun`](Self::rerun) when `changed` is true if an earlier box depends on the new value.
     pub fn checkbox(&mut self, on: &mut bool, label: &str) -> Response {
+        let mut state = Some(*on);
+        let resp = self.checkbox_of(&mut state, label);
+        *on = state == Some(true);
+        resp
+    }
+
+    /// A tri-state check box with a label: `Some(false)` is unchecked, `Some(true)` is checked,
+    /// and `None` is mixed (shown as a dash and reported as indeterminate to screen readers).
+    /// Clicking or pressing Space/Enter sets `state` to `Some(true)` from mixed or unchecked and
+    /// `Some(false)` from checked, setting `changed`. Call [`rerun`](Self::rerun) when `changed`
+    /// is true if an earlier box depends on the new value.
+    pub fn checkbox_mixed(&mut self, state: &mut Option<bool>, label: &str) -> Response {
+        self.checkbox_of(state, label)
+    }
+
+    /// Shared body of [`checkbox`](Self::checkbox) and [`checkbox_mixed`](Self::checkbox_mixed).
+    fn checkbox_of(&mut self, state: &mut Option<bool>, label: &str) -> Response {
         let t = self.theme;
-        let mut state = self.choice();
-        (*on, state.changed) = (*on != state.clicked, state.clicked);
-        self.tell(&state, Role::CheckBox, Some(*on), "");
-        let (fill, edge) = if *on { (t.accent, t.accent) } else { (t.panel, if state.hovered { t.text_faint } else { t.line_strong }) };
+        let mut resp = self.choice();
+        if resp.clicked {
+            *state = Some(!state.unwrap_or(false));
+            resp.changed = true;
+        }
+        self.tell(&resp, Role::CheckBox, *state, "");
+        if state.is_none() {
+            self.tell_mixed();
+        }
+        let lit = *state != Some(false);
+        let (fill, edge) = if lit { (t.accent, t.accent) } else { (t.panel, if resp.hovered { t.text_faint } else { t.line_strong }) };
         self.row().size(16.0, 16.0).fill(fill).border(edge, 1.0).radius(4.0).align(Align::Center, Align::Center).open();
-        if *on {
-            self.el().icon(CHECK, 12.0, t.on_accent).show();
+        match *state {
+            Some(true) => _ = self.el().icon(CHECK, 12.0, t.on_accent).show(),
+            None => _ = self.el().icon(DASH, 12.0, t.on_accent).show(),
+            Some(false) => {}
         }
         self.close();
         self.choice_label(label);
         self.close();
-        state
+        resp
     }
 
-    /// A switch with a label: on or off, sliding when flipped.
+    /// A switch with a label: on or off, sliding when flipped. Call [`rerun`](Self::rerun) when
+    /// `changed` is true if an earlier box depends on the new value.
     pub fn switch(&mut self, on: &mut bool, label: &str) -> Response {
         let t = self.theme;
         let mut state = self.choice();
@@ -306,7 +337,8 @@ impl Ui {
 
     /// One of several mutually exclusive choices: selecting it sets `choice` to `value`. One
     /// `choice`'s radio buttons are a single Tab stop, at the selected one; arrow keys cycle
-    /// them and select the one reached.
+    /// them and select the one reached. Call [`rerun`](Self::rerun) when `changed` is true if an
+    /// earlier box depends on state updated alongside `choice`.
     pub fn radio<T: PartialEq>(&mut self, choice: &mut T, value: T, label: &str) -> Response {
         let t = self.theme;
         let mut state = self.choice();
@@ -343,7 +375,8 @@ impl Ui {
 
     /// A knob on a track, dragged to set `value` anywhere in `range`. While focused, the usual
     /// slider keys move it: Right and Up a twentieth further, Left and Down back, Page Up and
-    /// Page Down four times as far, Home and End to its ends.
+    /// Page Down four times as far, Home and End to its ends. Call [`rerun`](Self::rerun) when
+    /// `changed` is true if an earlier box depends on state updated alongside `value`.
     pub fn slider(&mut self, value: &mut f32, range: RangeInclusive<f32>) -> Response {
         let (t, knob, was) = (self.theme, 14.0, *value);
         let (low, span) = (*range.start(), range.end() - range.start());
@@ -375,7 +408,8 @@ impl Ui {
 
     /// Two knobs on one track, dragged to set both ends of a span within `range`: `low` and
     /// `high`, neither passing the other. A press grabs the nearer knob; Tab visits each, and
-    /// arrows move the focused one a twentieth.
+    /// arrows move the focused one a twentieth. Call [`rerun`](Self::rerun) when `changed` is
+    /// true if an earlier box depends on state updated alongside `low` and `high`.
     pub fn range(&mut self, low: &mut f32, high: &mut f32, range: RangeInclusive<f32>) -> Response {
         let (t, knob, was) = (self.theme, 14.0, (*low, *high));
         let (least, span) = (*range.start(), (range.end() - range.start()).max(f32::MIN_POSITIVE));
@@ -484,7 +518,8 @@ impl Ui {
     }
 
     /// A few choices side by side in one frame, one selected: day, week, month. Clicking one
-    /// sets `choice` to its index; `changed` says when.
+    /// sets `choice` to its index; `changed` says when. Call [`rerun`](Self::rerun) when
+    /// `changed` is true if an earlier box depends on the new value.
     pub fn segmented(&mut self, choice: &mut usize, names: &[&str]) -> Response {
         let (t, was) = (self.theme, *choice);
         // (Sized to its choices wherever placed: at the start of a stretching column,
@@ -512,7 +547,8 @@ impl Ui {
     /// A tab row. Clicking a tab sets `choice` to its index; the app then describes that tab's
     /// page. The row is one Tab stop, at the active tab; Left and Right move along it, Home and
     /// End to its ends, and Enter or Space activate the focused tab. A row too narrow for all
-    /// wraps onto more lines.
+    /// wraps onto more lines. Call [`rerun`](Self::rerun) when `changed` is true if an earlier
+    /// box depends on the new value.
     pub fn tabs(&mut self, choice: &mut usize, names: &[&str]) -> Response {
         let (t, was) = (self.theme, *choice);
         let mut all = self.wrapping_row().gap(2.0).open();
@@ -540,7 +576,8 @@ impl Ui {
     /// (names identify tabs, so keep them unique). A tab's close button removes its item; a tab
     /// dragged past the middle of its neighbour swaps with it; and `choice` follows its item.
     /// `changed` says when any of that happened. By keyboard (as `tabs`), Delete closes the
-    /// focused tab, and Control+Shift with Left or Right moves it.
+    /// focused tab, and Control+Shift with Left or Right moves it. Call [`rerun`](Self::rerun)
+    /// when `changed` is true if an earlier box depends on state updated alongside `choice`.
     pub fn tabs_of<T>(&mut self, choice: &mut usize, items: &mut Vec<T>, name: impl Fn(&T) -> &str) -> Response {
         let was = (*choice, items.len());
         let mut all = self.wrapping_row().gap(2.0).open();
@@ -697,6 +734,30 @@ impl Ui {
     pub fn selectable_tree(&mut self, open: &mut bool, title: &str, picked: bool) -> Response {
         self.tree_heading(open, title, Some(picked))
     }
+    /// Like [`tree`](Self::tree), running `body` for its children while open and closing it
+    /// afterwards.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn tree_with(&mut self, open: &mut bool, title: &str, body: impl FnOnce(&mut Self)) -> Response {
+        let resp = self.tree(open, title);
+        if *open {
+            body(self);
+            self.close();
+        }
+        resp
+    }
+    /// Like [`selectable_tree`](Self::selectable_tree), running `body` for its children while
+    /// open and closing it afterwards.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn selectable_tree_with(&mut self, open: &mut bool, title: &str, picked: bool, body: impl FnOnce(&mut Self)) -> Response {
+        let resp = self.selectable_tree(open, title, picked);
+        if *open {
+            body(self);
+            self.close();
+        }
+        resp
+    }
     /// A tree heading, selected or not, or (`None`) in a tree without selection.
     #[cfg_attr(debug_assertions, track_caller)]
     fn tree_heading(&mut self, open: &mut bool, title: &str, selected: Option<bool>) -> Response {
@@ -745,12 +806,15 @@ impl Ui {
     /// A number of any type changed by dragging horizontally: by `per_unit` per unit of pointer
     /// movement. It shows as many decimals as that step needs. It is focusable, and slider keys
     /// move it ten steps (Page Up and Page Down four times that); screen readers hear a slider.
+    /// Call [`rerun`](Self::rerun) when `changed` is true if an earlier box depends on state
+    /// updated alongside `value`.
     pub fn drag_value<T: Number>(&mut self, value: &mut T, per_unit: f64) -> Response {
         self.dragged(value, None, per_unit)
     }
     /// The same, clamped to `range`: dragged or stepped past an end, it stops there, and screen
     /// readers hear both ends. (An app value outside it shows as is, until the user changes
-    /// it.)
+    /// it.) Call [`rerun`](Self::rerun) when `changed` is true if an earlier box depends on
+    /// state updated alongside `value`.
     pub fn drag_value_in<T: Number>(&mut self, value: &mut T, range: RangeInclusive<T>, per_unit: f64) -> Response {
         let (low, high) = (range.start().to_f64(), range.end().to_f64());
         self.dragged(value, Some([low.min(high), high.max(low)]), per_unit)
@@ -828,7 +892,8 @@ impl Ui {
     /// A splitter between two panes, dragged horizontally to change `width`: the width of the
     /// pane before it, which the app keeps. Keyboard too: Left and Right move it a step, Home
     /// and End to `least` and `most`; screen readers hear a slider named by the first text of
-    /// the pane before it.
+    /// the pane before it. Call [`rerun`](Self::rerun) when `changed` is true if an earlier box
+    /// depends on state updated alongside `width`.
     pub fn splitter(&mut self, width: &mut f32, least: f32, most: f32) -> Response {
         let (t, was, step) = (self.theme, *width, 10.0);
         let mut state = self.interact(self.next_id());
@@ -1120,5 +1185,56 @@ mod tests {
         trial.ui.theme = trial.ui.theme.text_scaled(2.5);
         trial.run();
         assert_eq!(trial.find(Role::Row, "Row 1").rect.h, 40.0);
+    }
+
+    #[test]
+    fn mixed_checkbox_cycles_and_tells_check_state() {
+        use crate::accessibility::CheckState;
+        let mut trial = Trial::new(None::<bool>, |state, ui| {
+            ui.checkbox_mixed(state, "All items");
+        });
+        let node = trial.find(Role::CheckBox, "All items");
+        assert_eq!((node.on, node.mixed, node.check_state()), (None, true, Some(CheckState::Mixed)));
+        trial.press(Role::CheckBox, "All items");
+        assert_eq!(trial.app, Some(true));
+        let node = trial.find(Role::CheckBox, "All items");
+        assert_eq!((node.on, node.mixed, node.check_state()), (Some(true), false, Some(CheckState::On)));
+        trial.press(Role::CheckBox, "All items");
+        assert_eq!(trial.app, Some(false));
+        let node = trial.find(Role::CheckBox, "All items");
+        assert_eq!((node.on, node.mixed, node.check_state()), (Some(false), false, Some(CheckState::Off)));
+        trial.press(Role::CheckBox, "All items");
+        assert_eq!(trial.app, Some(true));
+        let node = trial.find(Role::CheckBox, "All items");
+        assert_eq!((node.on, node.mixed, node.check_state()), (Some(true), false, Some(CheckState::On)));
+    }
+
+    #[test]
+    fn tree_with_and_selectable_tree_with_open_and_close_their_children() {
+        struct Grove {
+            open: [bool; 2],
+            picked: usize,
+        }
+        let mut trial = Trial::new(Grove { open: [true, false], picked: 1 }, |app, ui| {
+            ui.column().open();
+            ui.tree_with(&mut app.open[0], "Music", |ui| {
+                ui.label("song.ogg");
+            });
+            if ui
+                .selectable_tree_with(&mut app.open[1], "Video", app.picked == 1, |ui| {
+                    ui.label("clip.mp4");
+                })
+                .clicked
+            {
+                app.picked = 1;
+            }
+            ui.close();
+        });
+        assert!(trial.has(Role::Text, "song.ogg") && !trial.has(Role::Text, "clip.mp4"));
+        assert_eq!(trial.find(Role::TreeItem, "Video").on, Some(true));
+        trial.press(Role::TreeItem, "Video");
+        assert!(trial.app.open[1] && trial.has(Role::Text, "clip.mp4"));
+        trial.press(Role::TreeItem, "Music");
+        assert!(!trial.app.open[0] && !trial.has(Role::Text, "song.ogg"));
     }
 }

@@ -37,9 +37,9 @@ use std::ops::Range;
 
 /// Tells a tree's scroll box, and a row's arrow, from the rest.
 const BODY: &str = "tree";
-const ARROW: &str = "arrow";
+pub(crate) const ARROW: &str = "arrow";
 /// Indent per level.
-const STEP: f32 = 16.0;
+pub(crate) const STEP: f32 = 16.0;
 
 /// A tree item as the app supplies it.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +134,46 @@ impl TreeView {
     pub fn item(&self, row: usize) -> usize {
         self.shown[row].item
     }
+    /// The nesting depth of `row` (0 at the top level), or 0 if out of range.
+    pub fn depth(&self, row: usize) -> u32 {
+        self.shown.get(row).map_or(0, |shown| shown.depth)
+    }
+    /// Whether the item in `row` is currently expanded.
+    pub fn is_expanded(&self, row: usize) -> bool {
+        self.shown.get(row).is_some_and(|shown| shown.open)
+    }
+    /// Whether the item in `row` has children and can be expanded.
+    pub fn has_children(&self, row: usize) -> bool {
+        self.shown.get(row).is_some_and(|shown| shown.opens)
+    }
+    /// Visible row metadata for `row`: `(item, depth, opens, open, name)`.
+    pub(crate) fn row_info(&self, row: usize) -> Option<(usize, u32, bool, bool, &str)> {
+        let shown = self.shown.get(row)?;
+        Some((shown.item, shown.depth, shown.opens, shown.open, &shown.name))
+    }
+    /// Populates visible rows on the first run and applies any pending expand/collapse.
+    pub(crate) fn ensure_rows(&mut self, mut under: impl FnMut(Option<usize>) -> Vec<TreeItem>) {
+        if !self.asked {
+            self.ask_all(&mut under);
+        }
+        if let Some((at, open)) = self.turn.take() {
+            self.turn_row(at, open, &mut under);
+        }
+    }
+    /// Takes the pending focus-target row, if any.
+    pub(crate) fn take_going(&mut self) -> Option<usize> {
+        self.going.take()
+    }
+    /// Re-queues `row` as the pending focus target for the next run.
+    pub(crate) fn set_going(&mut self, row: usize) {
+        self.going = Some(row);
+    }
+    /// Queues expanding or collapsing `row` on the next run; returns whether `row` can toggle.
+    pub(crate) fn toggle_row(&mut self, row: usize) -> bool {
+        let Some(shown) = self.shown.get(row).filter(|shown| shown.opens) else { return false };
+        self.turn = Some((row, !shown.open));
+        true
+    }
     /// Asks again for all items on the next run: the app's items changed. Expanded items stay
     /// expanded.
     pub fn refresh(&mut self) {
@@ -210,7 +250,7 @@ impl TreeView {
     }
     /// A click on a row with `mods`: selects it alone; with Ctrl, toggles it; with Shift,
     /// selects the range from the anchor.
-    fn click(&mut self, row: usize, mods: Mods) {
+    pub(crate) fn click(&mut self, row: usize, mods: Mods) {
         match (mods.ctrl, mods.shift) {
             (_, true) => self.stretch(row, mods.ctrl),
             (true, false) => self.flip(row),
@@ -256,13 +296,8 @@ impl Ui {
     /// and when an item is expanded. `tree` keeps what is visible, the selection
     /// (`tree.selection`) and focus.
     #[cfg_attr(debug_assertions, track_caller)]
-    pub fn tree_view(&mut self, tree: &mut TreeView, row: f32, mut under: impl FnMut(Option<usize>) -> Vec<TreeItem>) -> Range<usize> {
-        if !tree.asked {
-            tree.ask_all(&mut under);
-        }
-        if let Some((at, open)) = tree.turn.take() {
-            tree.turn_row(at, open, &mut under);
-        }
+    pub fn tree_view(&mut self, tree: &mut TreeView, row: f32, under: impl FnMut(Option<usize>) -> Vec<TreeItem>) -> Range<usize> {
+        tree.ensure_rows(under);
         let all = self.column().key(BODY).grow().scroll().open();
         self.tell(&all, Role::Tree, Some(true), "");
         self.join_next = true;
@@ -271,16 +306,27 @@ impl Ui {
         let rows = self.rows(tree.shown.len(), row);
         // Focus moves to its target row if in view; else the tree scrolls to it, and focus
         // moves next run.
-        match tree.going.take().filter(|to| *to < tree.shown.len()) {
+        match tree.take_going().filter(|to| *to < tree.shown.len()) {
             Some(to) if rows.contains(&to) => self.set_focus(self.id(tree.shown[to].item)),
             Some(to) => {
                 let (was, top) = (self.scrolls.get(&all.id).copied().unwrap_or_default(), to as f32 * row);
                 self.scrolls.insert(all.id, [was[0], was[1].min(top).max(top + row - room)]);
-                (tree.going, self.again) = (Some(to), true);
+                tree.set_going(to);
+                self.again = true;
             }
             None => {}
         }
         rows
+    }
+    /// Like [`tree_view`](Self::tree_view), but calls `draw` for each visible row and closes the tree automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn tree_view_with(&mut self, tree: &mut TreeView, row: f32, under: impl FnMut(Option<usize>) -> Vec<TreeItem>, mut draw: impl FnMut(&mut Self, &mut TreeView, usize)) {
+        let shown = self.tree_view(tree, row, under);
+        for r in shown {
+            draw(self, tree, r);
+        }
+        self.close();
     }
 
     /// A tree row: indented by level, an arrow if it has children (pressing toggles), and the
@@ -301,8 +347,8 @@ impl Ui {
             state.changed = true;
         }
         let (opens, open) = (tree.shown[row].opens, tree.shown[row].open);
-        if state.double_clicked && opens {
-            (tree.turn, self.again) = (Some((row, !open)), true);
+        if state.double_clicked && tree.toggle_row(row) {
+            self.again = true;
         }
         let picked = tree.selection.contains(item);
         let fill = if picked {
@@ -317,22 +363,33 @@ impl Ui {
         self.tell_position(place[0] as usize, place[1] as usize);
         self.tell_tree_item(depth as usize + 1, opens.then_some(open));
         let arrow = self.interact(self.id(ARROW));
-        if arrow.clicked && opens {
-            (tree.turn, self.again) = (Some((row, !open)), true);
+        if arrow.clicked && tree.toggle_row(row) {
+            self.again = true;
         }
         let mark = self.el().key(ARROW).size(16.0, 16.0).align(Align::Center, Align::Center);
         match opens {
             true => mark.icon(if open { DOWN } else { RIGHT }, 12.0, if arrow.hovered { t.text } else { t.text_dim }).sense().show(),
             false => mark.show(),
         };
-        self.text(&tree.shown[row].name, t.font, t.text);
+        if let Some((_, _, _, _, name)) = tree.row_info(row) {
+            self.text(name, t.font, t.text);
+        }
         state
+    }
+    /// Like [`tree_row`](Self::tree_row), but runs `body` inside the row and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn tree_row_with(&mut self, tree: &mut TreeView, row: usize, body: impl FnOnce(&mut Self)) -> Response {
+        let resp = self.tree_row(tree, row);
+        body(self);
+        self.close();
+        resp
     }
 
     /// Keys while focus is on `row`: expand, collapse, move focus, select. Returns whether the
     /// selection changed. (Up/Down at the ends, and Home/End on their row, are left to move
     /// focus out or scroll, as everywhere.)
-    fn walk_branches(&mut self, tree: &mut TreeView, row: usize) -> bool {
+    pub(crate) fn walk_branches(&mut self, tree: &mut TreeView, row: usize) -> bool {
         let (last, depth, opens, open) = (tree.shown.len() - 1, tree.shown[row].depth, tree.shown[row].opens, tree.shown[row].open);
         let (right, left) = (self.key(Key::Right, Mods::NONE), self.key(Key::Left, Mods::NONE));
         if right && opens && !open || left && open {

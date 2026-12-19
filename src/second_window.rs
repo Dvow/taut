@@ -164,6 +164,32 @@ impl Ui {
         self.start_window(state, title, true)
     }
 
+    /// Describes a second window inside `body` while `state` says it is open, closing it
+    /// automatically when `body` returns. Returns `None` while the window is closed.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn window_with<R>(&mut self, state: &mut SecondWindow, title: &str, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.window(state, title) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
+    }
+
+    /// Describes a frameless second window inside `body` while `state` says it is open, closing
+    /// it automatically when `body` returns. Returns `None` while the window is closed.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn frameless_window_with<R>(&mut self, state: &mut SecondWindow, title: &str, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.frameless_window(state, title) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
+    }
+
     /// Starts a second window of either kind, as `window` says.
     fn start_window(&mut self, state: &mut SecondWindow, title: &str, bare: bool) -> bool {
         debug_assert!(self.first.is_none(), "a second window is described in the first one, not in another");
@@ -283,6 +309,11 @@ impl Ui {
     pub fn window_blocked(&self, id: Id) -> bool {
         let from = if id == 0 { 0 } else { self.seconds.iter().position(|kept| kept.id == id).map_or(usize::MAX, |at| at + 1) };
         self.seconds.iter().skip(from).any(|kept| kept.opening.kind == WindowKind::Dialog)
+    }
+
+    /// Read-only access to a second window's interface by id, for headless testing.
+    pub(crate) fn window_ui(&self, id: Id) -> Option<&Ui> {
+        self.seconds.iter().find(|kept| kept.id == id)?.ui.as_deref()
     }
 
     /// Works with a second window's own interface: passing it user input (`event`), its new

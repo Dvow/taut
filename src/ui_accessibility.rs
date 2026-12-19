@@ -207,9 +207,10 @@ extern "C" fn label(element: Obj, _: Sel) -> Obj {
 }
 
 /// A node's value as said: a text box's text (dots for a password), a slider's amount, a
-/// progress bar's percentage.
+/// progress bar's percentage, or "mixed" for a tri-state control.
 fn said_value(node: &AccessNode) -> String {
     match (node.role, node.value_range) {
+        (Role::CheckBox | Role::Button | Role::MenuItem, _) if node.mixed => "mixed".into(),
         (Role::PasswordBox, _) => "\u{2022}".repeat(node.value.chars().count()),
         (Role::Progress, Some([amount, low, high])) if high > low => format!("{:.0}%", (amount - low) / (high - low) * 100.0),
         (_, Some([amount, ..])) if node.value.is_empty() => format!("{amount}"),

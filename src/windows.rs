@@ -735,7 +735,12 @@ impl Fonts {
         // SAFETY: plain calls. With none of the names installed, the font is
         // `DEFAULT_GUI_FONT` (17), always there.
         let value = unsafe {
-            let handle = asked.names.iter().find_map(|name| font_named(dc, name, px_scaled, asked.weight, asked.italic)).unwrap_or_else(|| GetStockObject(17));
+            let handle = asked
+                .names
+                .iter()
+                .flat_map(|name| [crate::system_fonts::weighted(name, asked.weight).map(|named| (named, 400)), Some((name.clone(), asked.weight))].into_iter().flatten())
+                .find_map(|(name, weight)| font_named(dc, &name, px_scaled, weight, asked.italic))
+                .unwrap_or_else(|| GetStockObject(17));
             // Cap height and x-height: how far "H" and "x" reach above the baseline, from
             // `GetGlyphOutlineW` with format 0 (metrics only), identity matrix. Nothing
             // where the font lacks the letter.
@@ -7615,5 +7620,29 @@ RadioButton [Two] picked: True";
         assert_ne!(ACTIVE_TIMER.get(), 0);
         unsafe { DestroyWindow(hwnd) };
         assert_eq!(ACTIVE_TIMER.get(), 0);
+    }
+
+    #[test]
+    fn bold_face_uses_real_segoe_ui_semibold_instead_of_synthesized_bold() {
+        let dc = unsafe { CreateCompatibleDC(0) };
+        assert_ne!(dc, 0);
+        let mut fonts = Fonts::new(dc);
+        let (bold_h, _) = fonts.font(Font::new(14.0).bold(), 1.0);
+        let mut name_buf = [0u16; 64];
+        let mut tm = TEXTMETRICW::default();
+        unsafe {
+            SelectObject(dc, bold_h);
+            GetTextFaceW(dc, name_buf.len() as i32, name_buf.as_mut_ptr());
+            GetTextMetricsW(dc, &mut tm);
+        }
+        let end = name_buf.iter().position(|&u| u == 0).unwrap_or(name_buf.len());
+        let chosen = String::from_utf16_lossy(&name_buf[..end]);
+        assert_eq!(chosen, "Segoe UI Semibold", "Face::Bold should resolve to real Segoe UI Semibold");
+        assert_eq!(tm.weight, 600, "Segoe UI Semibold should report native 600 weight");
+        let w_semibold = fonts.measure("No Process Selected", Font::new(14.0).bold(), 1.0, None);
+        let w_regular = fonts.measure("No Process Selected", Font::new(14.0), 1.0, None);
+        assert!(w_semibold > w_regular && w_semibold < w_regular * 1.12, "semibold width {w_semibold} should stay tight relative to regular {w_regular}");
+        fonts.free();
+        unsafe { DeleteDC(dc) };
     }
 }

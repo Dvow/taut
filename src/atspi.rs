@@ -111,6 +111,7 @@ const SELECTED: u32 = 23;
 const SENSITIVE: u32 = 24;
 const SHOWING: u32 = 25;
 const VISIBLE: u32 = 30;
+const INDETERMINATE: u32 = 32;
 const CHECKABLE: u32 = 41;
 const READ_ONLY: u32 = 43;
 
@@ -603,46 +604,47 @@ impl Bus {
 
 /// The AT-SPI role of an element: its value in `atspi-constants.h`, and its name.
 fn role_of(node: &AccessNode) -> (u32, &'static str) {
-    match (node.role, node.on) {
-        (Role::Text, _) => (29, "label"),
-        (Role::Button, None) | (Role::Fold, _) => (43, "button"),
-        (Role::Button, Some(_)) => (62, "toggle button"),
-        (Role::CheckBox, _) => (7, "check box"),
-        (Role::Switch, _) => (130, "switch"),
-        (Role::RadioButton, _) => (44, "radio button"),
-        (Role::Tab, _) => (37, "page tab"),
-        (Role::Row, _) => (32, "list item"),
-        (Role::Slider, _) => (51, "slider"),
-        (Role::SpinButton, _) => (52, "spin button"),
-        (Role::TextBox, _) => (79, "entry"),
-        (Role::PasswordBox, _) => (40, "password text"),
-        (Role::ComboBox, _) => (11, "combo box"),
-        (Role::MenuItem, None) => (35, "menu item"),
-        (Role::MenuItem, Some(_)) => (8, "check menu item"),
-        (Role::ColumnHeader, _) => (10, "column header"),
-        (Role::Progress, _) => (42, "progress bar"),
-        (Role::Group, _) => (39, "panel"),
-        (Role::Dialog, _) => (16, "dialog"),
-        (Role::Menu, _) => (33, "menu"),
-        (Role::MenuBar, _) => (34, "menu bar"),
-        (Role::Tabs, _) => (38, "page tab list"),
-        (Role::Link, _) => (88, "link"),
-        (Role::Table, _) => (55, "table"),
-        (Role::Cell, _) => (56, "table cell"),
-        (Role::TableRow, _) => (90, "table row"),
-        (Role::Document, _) => (94, "document text"),
-        (Role::Heading, _) => (83, "heading"),
-        (Role::Paragraph, _) => (73, "paragraph"),
-        (Role::List, _) => (31, "list"),
-        (Role::ListItem, _) => (32, "list item"),
-        (Role::Code, _) => (85, "section"),
-        (Role::Quote, _) => (105, "block quote"),
-        (Role::MenuItemRadio, _) => (45, "radio menu item"),
-        (Role::Submenu, _) => (33, "menu"),
-        (Role::ToolBar, _) => (63, "tool bar"),
-        (Role::Tree, _) => (65, "tree"),
-        (Role::TreeItem, _) => (91, "tree item"),
-        (Role::Picture, _) => (27, "image"),
+    let toggle = node.on.is_some() || node.mixed;
+    match node.role {
+        Role::Text => (29, "label"),
+        Role::Button if toggle => (62, "toggle button"),
+        Role::Button | Role::Fold => (43, "button"),
+        Role::CheckBox => (7, "check box"),
+        Role::Switch => (130, "switch"),
+        Role::RadioButton => (44, "radio button"),
+        Role::Tab => (37, "page tab"),
+        Role::Row => (32, "list item"),
+        Role::Slider => (51, "slider"),
+        Role::SpinButton => (52, "spin button"),
+        Role::TextBox => (79, "entry"),
+        Role::PasswordBox => (40, "password text"),
+        Role::ComboBox => (11, "combo box"),
+        Role::MenuItem if toggle => (8, "check menu item"),
+        Role::MenuItem => (35, "menu item"),
+        Role::ColumnHeader => (10, "column header"),
+        Role::Progress => (42, "progress bar"),
+        Role::Group => (39, "panel"),
+        Role::Dialog => (16, "dialog"),
+        Role::Menu => (33, "menu"),
+        Role::MenuBar => (34, "menu bar"),
+        Role::Tabs => (38, "page tab list"),
+        Role::Link => (88, "link"),
+        Role::Table => (55, "table"),
+        Role::Cell => (56, "table cell"),
+        Role::TableRow => (90, "table row"),
+        Role::Document => (94, "document text"),
+        Role::Heading => (83, "heading"),
+        Role::Paragraph => (73, "paragraph"),
+        Role::List => (31, "list"),
+        Role::ListItem => (32, "list item"),
+        Role::Code => (85, "section"),
+        Role::Quote => (105, "block quote"),
+        Role::MenuItemRadio => (45, "radio menu item"),
+        Role::Submenu => (33, "menu"),
+        Role::ToolBar => (63, "tool bar"),
+        Role::Tree => (65, "tree"),
+        Role::TreeItem => (91, "tree item"),
+        Role::Picture => (27, "image"),
     }
 }
 
@@ -695,7 +697,7 @@ fn states_of(node: &AccessNode, active: bool) -> u64 {
     let common = bit(VISIBLE, true) | bit(SHOWING, node.visible) | bit(ENABLED, node.enabled) | bit(SENSITIVE, node.enabled);
     let keyboard = bit(FOCUSABLE, node.takes_keyboard()) | bit(FOCUSED, node.focused && active);
     let own = match node.role {
-        Role::CheckBox | Role::Switch | Role::RadioButton | Role::MenuItem | Role::MenuItemRadio => bit(CHECKABLE, node.on.is_some()) | bit(CHECKED, on),
+        Role::CheckBox | Role::Switch | Role::RadioButton | Role::MenuItem | Role::MenuItemRadio => bit(CHECKABLE, node.on.is_some() || node.mixed) | bit(CHECKED, on) | bit(INDETERMINATE, node.mixed),
         Role::Tab | Role::Row => bit(SELECTABLE, true) | bit(SELECTED, on),
         Role::TableRow => bit(SELECTABLE, node.on.is_some()) | bit(SELECTED, on),
         // A tree item is selectable and expandable, each where it can be.
@@ -705,7 +707,7 @@ fn states_of(node: &AccessNode, active: bool) -> u64 {
         }
         Role::Tree => bit(MULTISELECTABLE, on),
         Role::Fold | Role::ComboBox | Role::Submenu => bit(EXPANDABLE, true) | bit(EXPANDED, on) | bit(COLLAPSED, !on),
-        Role::Button => bit(PRESSED, on),
+        Role::Button => bit(PRESSED, on) | bit(INDETERMINATE, node.mixed),
         // A text box with a suggestion list expands as the list opens.
         Role::TextBox | Role::PasswordBox => bit(EDITABLE_NOW, node.enabled) | bit(EXPANDABLE, node.on.is_some()) | bit(EXPANDED, on) | bit(COLLAPSED, node.on == Some(false)),
         Role::Progress => bit(READ_ONLY, true),
@@ -863,8 +865,11 @@ fn changes(of: &str, [was, now]: [&AccessNode; 2], [was_on_it, on_it]: [bool; 2]
         Role::Fold | Role::ComboBox | Role::Submenu | Role::TextBox => "Object:StateChanged:expanded",
         _ => "Object:StateChanged:pressed",
     };
-    if was.on != now.on {
+    if (was.on == Some(true)) != (now.on == Some(true)) {
         tell(state, [(now.on == Some(true)) as i32, 0], Any::Number(0));
+    }
+    if was.mixed != now.mixed {
+        tell("Object:StateChanged:indeterminate", [now.mixed as i32, 0], Any::Number(0));
     }
     // A tree item's expanded state, besides its selection.
     if was.expanded != now.expanded {
@@ -3826,5 +3831,33 @@ pub(crate) mod tests {
         assert_eq!(states_of(&said(Role::TextBox, None, true, false), true), shown | 1 << 8 | 1 << 24 | 1 << 11 | 1 << 7);
         assert_eq!(states_of(&said(Role::Progress, None, true, false), true), shown | 1 << 8 | 1 << 24 | 1 << 43);
         assert_eq!(states_of(&said(Role::MenuItem, None, true, false), true), shown | 1 << 8 | 1 << 24 | 1 << 11, "one that is not ticked off cannot be");
+    }
+
+    #[test]
+    fn mixed_controls_report_indeterminate_state_and_changes() {
+        let base = |role| AccessNode::plain(1, role, "All".into(), crate::Rect::EMPTY, None);
+        let mixed_box = AccessNode { mixed: true, ..base(Role::CheckBox) };
+        let mixed_btn = AccessNode { mixed: true, ..base(Role::Button) };
+        let mixed_item = AccessNode { mixed: true, ..base(Role::MenuItem) };
+        assert_eq!((role_of(&mixed_box).0, role_of(&mixed_btn).0, role_of(&mixed_item).0), (7, 62, 8));
+        let has = |bits: u64, state: u32| (bits >> state) & 1 == 1;
+        let box_bits = states_of(&mixed_box, true);
+        assert!(has(box_bits, CHECKABLE) && has(box_bits, INDETERMINATE) && !has(box_bits, CHECKED));
+        let btn_bits = states_of(&mixed_btn, true);
+        assert!(has(btn_bits, INDETERMINATE) && !has(btn_bits, PRESSED));
+        let item_bits = states_of(&mixed_item, true);
+        assert!(has(item_bits, CHECKABLE) && has(item_bits, INDETERMINATE) && !has(item_bits, CHECKED));
+        // StateChanged events for Off -> Mixed -> On -> Mixed.
+        let off = AccessNode { on: Some(false), ..base(Role::CheckBox) };
+        let on = AccessNode { on: Some(true), ..base(Role::CheckBox) };
+        let diff = |was: &AccessNode, now: &AccessNode| {
+            let mut news = Vec::new();
+            changes("/a", [was, now], [false, false], &mut news);
+            news.into_iter().map(|n| (n.kind, n.numbers)).collect::<Vec<_>>()
+        };
+        assert_eq!(diff(&off, &mixed_box), [("Object:StateChanged:indeterminate", [1, 0])]);
+        assert_eq!(diff(&mixed_box, &on), [("Object:StateChanged:checked", [1, 0]), ("Object:StateChanged:indeterminate", [0, 0])]);
+        assert_eq!(diff(&on, &mixed_box), [("Object:StateChanged:checked", [0, 0]), ("Object:StateChanged:indeterminate", [1, 0])]);
+        assert_eq!(diff(&mixed_box, &off), [("Object:StateChanged:indeterminate", [0, 0])]);
     }
 }

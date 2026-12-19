@@ -23,12 +23,20 @@
 //! # Where to go next
 //!
 //! - [`guide`]: every call on one page, in the order an app needs them.
-//! - [`Ui`]: describes a window. Its calls make boxes (containers: [`Ui::row`], [`Ui::column`],
-//!   [`Ui::grid`]) and parts (widgets: [`Ui::button`], [`Ui::text_box`], [`Ui::table`]).
+//! - [`Ui`]: describes a window, with a full [method index](Ui#method-index) grouped by category.
 //! - [`Surface`]: the UI drawn into a pixel buffer, for the app's own renderer (as a texture)
-//!   or a DLL; [`testing::Trial`]: a window tested with no screen.
+//!   or a DLL; [`testing::Trial`]: single- and multi-window testing with no screen.
 //! - The book, a ten-chapter tutorial from a first window to taut inside other programs, is the
 //!   package's `docs` folder (`docs/README.md`); `examples/` holds whole apps.
+//!
+//! | Area | Core types |
+//! |---|---|
+//! | Window & app loop | [`run`], [`Window`], [`SecondWindow`], [`Ui`], [`El`], [`Response`], [`Theme`] |
+//! | Data & trees | [`Table`], [`Column`], [`TreeView`], [`TreeItem`], [`TreeTable`], [`Selection`] |
+//! | Text, code & docs | [`CodeEditor`], [`Syntax`], [`RichDoc`], [`Markdown`], [`Font`], [`Face`] |
+//! | Workspaces & graphs | [`Dock`], [`Panel`], [`Graph`], [`PanZoom`], [`Chart`], [`FileDialog`], [`Inspector`] |
+//! | Input, numbers & async | [`Keystroke`], [`Keymap`], [`Number`], [`HexNumber`], [`HexFormat`], [`channel`] |
+//! | Testing & embedding | [`testing::Trial`], [`testing::WindowTrial`], [`Surface`], [`AccessNode`], [`CheckState`] |
 //!
 //! # Features
 //!
@@ -336,6 +344,7 @@ mod touch_windows;
 mod translations;
 #[cfg_attr(target_os = "android", allow(dead_code))] // (Desktop back ends only.)
 mod tray;
+mod tree_table;
 mod tree_view;
 #[cfg(feature = "hinting")]
 mod truetype_hinting;
@@ -439,7 +448,7 @@ mod xcursor;
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android")), feature = "touch"))]
 mod xinput;
 
-pub use accessibility::{AccessNode, Role};
+pub use accessibility::{AccessNode, CheckState, Role};
 pub use actions::{Channel, Keymap, Keystroke, Sender, channel};
 pub use animation::Animation;
 pub use bidi::BidiText;
@@ -469,7 +478,7 @@ pub use locale::{AmPmPlace, DateOrder, Locale};
 pub use markdown::Markdown;
 pub use node_graph::{Frame, Graph, GraphAction, GraphWords, Node, Port, Reroute, Wire};
 pub use notifications::Notification;
-pub use number::Number;
+pub use number::{HexFormat, HexNumber, Number};
 pub use open_with::open_with_system;
 pub use pan_zoom::PanZoom;
 pub use panel::Panel;
@@ -498,6 +507,7 @@ pub use text_edit::{TextCommand, TextEditState};
 pub use theme::{ContrastColors, Theme};
 pub use tile_grid::TileGridInfo;
 pub use touch::{Stylus, Touch, TouchPhase, Zoom};
+pub use tree_table::TreeTable;
 pub use tree_view::{TreeItem, TreeView};
 pub use ui::{Icon, Picture, Response, Spring, Ui};
 pub use variable_fonts::FontAxis;

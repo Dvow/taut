@@ -73,6 +73,7 @@ const LIST: Id = 0x7ab1_e5c0_1c0d_e5ed;
 
 /// One column of a table, as the app specifies it.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Column<'a> {
     /// Its header text.
     pub name: &'a str,
@@ -264,8 +265,18 @@ impl Ui {
     pub fn table(&mut self, state: &mut Table, columns: &[Column]) -> Response {
         self.table_of(state, columns, true)
     }
+    /// Like [`table`](Self::table), but runs `body` inside the table and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn table_with(&mut self, state: &mut Table, columns: &[Column], body: impl FnOnce(&mut Self, &mut Table, &Response)) -> Response {
+        let resp = self.table(state, columns);
+        body(self, state, &resp);
+        self.close();
+        resp
+    }
     /// The same for a list navigated a row at a time (the file dialog's): its rows take focus
     /// one by one, as a list's do, and it has no focus cell.
+    #[cfg_attr(debug_assertions, track_caller)]
     pub(crate) fn table_of_rows(&mut self, state: &mut Table, columns: &[Column]) -> Response {
         self.table_of(state, columns, false)
     }
@@ -572,6 +583,15 @@ impl Ui {
         place.into_iter().for_each(|(nth, count)| self.tell_position(nth, count));
         state
     }
+    /// Like [`selectable_row`](Self::selectable_row), but runs `body` for the row's cells and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn selectable_row_with(&mut self, key: impl Hash, picked: bool, body: impl FnOnce(&mut Self)) -> Response {
+        let resp = self.selectable_row(key, picked);
+        body(self);
+        self.close();
+        resp
+    }
 
     /// Starts `count` rows, each `row` units high, inside a scroll box, and returns the indices
     /// of the visible ones. Describe just those, one box each (made `row` high), then
@@ -618,6 +638,16 @@ impl Ui {
             (open.row, open.count, open.children) = (row, count as u32, open.children + rows.start as u32);
         }
         rows
+    }
+    /// Like [`rows`](Self::rows), but calls `draw` for each visible row index and closes the rows box automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn rows_with(&mut self, count: usize, row: f32, mut draw: impl FnMut(&mut Self, usize)) {
+        let range = self.rows(count, row);
+        for i in range {
+            draw(self, i);
+        }
+        self.close();
     }
 
     /// How many leading rows of a long list are left out of its scroll box (`within`), and how
@@ -690,5 +720,16 @@ impl Ui {
         self.column().grow().scroll().open();
         self.join_next = true;
         self.rows(count, row)
+    }
+    /// Like [`list`](Self::list), but calls `draw` for each visible row index and closes the list automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    #[doc(alias("listbox"))]
+    pub fn list_with(&mut self, count: usize, row: f32, mut draw: impl FnMut(&mut Self, usize)) {
+        let range = self.list(count, row);
+        for i in range {
+            draw(self, i);
+        }
+        self.close();
     }
 }

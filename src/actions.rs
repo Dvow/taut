@@ -4,11 +4,16 @@
 //! or async tasks push updates and wake the idle window loop in one call. [`Keymap`] resolves
 //! [`Keystroke`]s through a stack of active focus contexts, from innermost to outermost and then
 //! global.
-use crate::event::{Key, Mods, parse_keys};
+use crate::accessibility::Role;
+use crate::color::Color;
+use crate::event::{Cursor, Key, Mods, parse_keys};
+use crate::layout::{Align, Length};
 use crate::platform::Waker;
+use crate::ui::{Response, Stroke, Ui};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Creates a multi-producer, single-consumer channel that wakes the UI whenever items arrive.
@@ -169,6 +174,13 @@ impl Keystroke {
     }
 }
 
+impl FromStr for Keystroke {
+    type Err = ();
+    fn from_str(written: &str) -> Result<Self, Self::Err> {
+        Self::parse(written).ok_or(())
+    }
+}
+
 impl Hash for Keystroke {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(&self.key).hash(state);
@@ -308,6 +320,163 @@ impl<A> Keymap<A> {
     }
     fn lookup(&self, context: &str, stroke: Keystroke) -> Option<&A> {
         self.contexts.get(context)?.iter().find(|(bound, _)| *bound == stroke).map(|(_, action)| action)
+    }
+}
+
+/// Outcome of inspecting pending strokes while [`Ui::keystroke_box`] is recording.
+enum Captured {
+    Cancel,
+    Clear,
+    Bound(Keystroke),
+}
+
+/// Consumes the first keystroke (or standalone ASCII graphic text fallback) while recording.
+fn take_keystroke(ui: &mut Ui) -> Option<Captured> {
+    if let Some(at) = ui.input.strokes.iter().position(|s| matches!(s, Stroke::Key(..))) {
+        let Stroke::Key(key, mods) = ui.input.strokes.remove(at) else { return None };
+        ui.input.strokes.retain(|s| !matches!(s, Stroke::Text(_)));
+        return Some(classify_keystroke(key, mods));
+    }
+    let at = ui.input.strokes.iter().position(|s| matches!(s, Stroke::Text(text) if single_graphic_ascii(text).is_some()))?;
+    let Stroke::Text(text) = ui.input.strokes.remove(at) else { return None };
+    let ch = single_graphic_ascii(&text)?;
+    ui.input.strokes.retain(|s| !matches!(s, Stroke::Text(_)));
+    Some(Captured::Bound(Keystroke::new(Key::Char(ch.to_ascii_lowercase()), ui.frame.held)))
+}
+
+fn classify_keystroke(key: Key, mods: Mods) -> Captured {
+    match (key, mods) {
+        (Key::Escape, Mods::NONE) => Captured::Cancel,
+        (Key::Backspace | Key::Delete, Mods::NONE) => Captured::Clear,
+        (Key::Char(ch), mods) => Captured::Bound(Keystroke::new(Key::Char(ch.to_ascii_lowercase()), mods)),
+        (key, mods) => Captured::Bound(Keystroke::new(key, mods)),
+    }
+}
+
+fn single_graphic_ascii(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    (chars.next().is_none() && ch.is_ascii_graphic()).then_some(ch)
+}
+
+fn recording_label(held: Mods) -> String {
+    if held == Mods::NONE {
+        return String::from("Press keys...");
+    }
+    let mut out = String::new();
+    if held.ctrl {
+        out.push_str("Ctrl+");
+    }
+    if held.shift {
+        out.push_str("Shift+");
+    }
+    if held.alt {
+        out.push_str("Alt+");
+    }
+    out.push_str("...");
+    out
+}
+
+fn keystroke_style(t: &crate::theme::Theme, recording: bool, focused: bool, hovered: bool, has_value: bool) -> (Color, Color, f32, Color) {
+    if recording {
+        return (t.raised.lerp(t.accent, 0.16), t.accent, 1.5, t.text);
+    }
+    let fill = if hovered { t.hover } else { t.raised };
+    let border = if focused {
+        t.accent
+    } else if hovered {
+        t.line_strong
+    } else {
+        t.line
+    };
+    let ink = if has_value { t.text } else { t.text_faint };
+    (fill, border, 1.0, ink)
+}
+
+/// Interactive keybinding recorder widget.
+impl Ui {
+    /// A keybinding recorder box that displays and captures an optional [`Keystroke`].
+    ///
+    /// Uses a two-phase focus/recording flow so keyboard navigation never traps focus:
+    /// - **Idle:** clicking the box or pressing Enter/Space while focused starts recording.
+    ///   Pressing Backspace or Delete while focused and idle clears the binding.
+    /// - **Recording:** the next key press is captured (including Enter and Space); Escape cancels
+    ///   without changing the binding (and is consumed so an enclosing [`dialog`](Self::dialog)
+    ///   stays open); Backspace or Delete clears it; Tab moves focus away and cancels; clicking
+    ///   the box again cancels.
+    ///
+    /// Changing `*value` automatically schedules a rerun before painting, so reacting to
+    /// `response.changed` does not require calling [`rerun`](Self::rerun).
+    pub fn keystroke_box(&mut self, value: &mut Option<Keystroke>, hint: &str) -> Response {
+        let (t, id, was) = (self.theme, self.next_id(), *value);
+        if self.recording_key == id && (!self.enabled || self.focus != id) {
+            self.recording_key = 0;
+        }
+        let mut recording = self.enabled && self.focus == id && self.recording_key == id;
+        let mut state = if recording { self.interact(id) } else { self.press(id) };
+        if recording {
+            recording = self.step_recording(value, &state);
+        } else if state.clicked {
+            (self.recording_key, recording, self.again) = (id, true, true);
+            self.announce("Press keys");
+        } else if state.focused && (self.key(Key::Backspace, Mods::NONE) || self.key(Key::Delete, Mods::NONE)) {
+            *value = None;
+            if was.is_some() {
+                self.announce("Cleared");
+            }
+        }
+        state.changed = *value != was;
+        self.again |= state.changed;
+        if state.hovered {
+            self.set_cursor(Cursor::Hand);
+        }
+        let current = value.map_or_else(String::new, |stroke| stroke.to_string());
+        let shown = if recording {
+            recording_label(self.frame.held)
+        } else if current.is_empty() {
+            hint.to_string()
+        } else {
+            current.clone()
+        };
+        let (fill, border, border_width, ink) = keystroke_style(&t, recording, state.focused, state.hovered, !current.is_empty());
+        self.el()
+            .text(&shown, t.font, ink)
+            .text_align(Align::Center)
+            .h(Length::Px(t.control_height))
+            .min(120.0, 0.0)
+            .pad((10.0, 0.0))
+            .fill(fill)
+            .border(border, border_width)
+            .radius(t.radius)
+            .sense()
+            .focusable()
+            .show();
+        self.keep_note(&state, Role::Button, Some(recording), hint, &current);
+        state
+    }
+
+    /// Processes click-cancel or captured keys while a [`keystroke_box`](Self::keystroke_box) is
+    /// recording; returns whether it remains in recording mode.
+    fn step_recording(&mut self, value: &mut Option<Keystroke>, state: &Response) -> bool {
+        if state.clicked {
+            (self.recording_key, self.again) = (0, true);
+            self.announce("Canceled");
+            return false;
+        }
+        let Some(captured) = take_keystroke(self) else { return true };
+        (self.recording_key, self.again) = (0, true);
+        match captured {
+            Captured::Cancel => self.announce("Canceled"),
+            Captured::Clear => {
+                *value = None;
+                self.announce("Cleared");
+            }
+            Captured::Bound(stroke) => {
+                *value = Some(stroke);
+                self.announce(&stroke.to_string());
+            }
+        }
+        false
     }
 }
 
@@ -507,5 +676,98 @@ mod tests {
         }
         assert_eq!(set.len(), strokes.len());
         assert_eq!(Keystroke::parse("not-a-key"), None);
+        assert_eq!("Ctrl+S".parse::<Keystroke>(), Ok(Keystroke::cmd(Key::Char('s'))));
+        assert_eq!("not-a-key".parse::<Keystroke>(), Err(()));
+    }
+
+    #[derive(Default)]
+    struct KeystrokeApp {
+        shortcut: Option<Keystroke>,
+        changes: usize,
+        dialog_open: bool,
+    }
+
+    fn keystroke_ui(app: &mut KeystrokeApp, ui: &mut Ui) {
+        ui.column().pad(12.0).gap(8.0).open();
+        if ui.keystroke_box(&mut app.shortcut, "Save shortcut").changed {
+            app.changes += 1;
+        }
+        let _ = ui.button("Next");
+        if app.dialog_open {
+            if ui.dialog().clicked {
+                app.dialog_open = false;
+            }
+            ui.label("Dialog");
+            if ui.keystroke_box(&mut app.shortcut, "Dialog shortcut").changed {
+                app.changes += 1;
+            }
+            ui.close();
+        }
+        ui.close();
+    }
+
+    #[test]
+    fn keystroke_box_captures_cancels_clears_and_never_traps_tab() {
+        use crate::event::Event;
+        use crate::testing::Trial;
+
+        let mut trial = Trial::new(KeystrokeApp::default(), keystroke_ui);
+        assert_eq!(trial.find(Role::Button, "Save shortcut").on, Some(false));
+        assert_eq!(trial.find(Role::Button, "Save shortcut").value, "");
+
+        // Click to arm recording, hold modifiers for live preview, then bind Ctrl+S.
+        trial.press(Role::Button, "Save shortcut");
+        assert_eq!(trial.find(Role::Button, "Save shortcut").on, Some(true));
+        trial.event(Event::ModifiersChanged(Mods { ctrl: true, shift: true, alt: false }));
+        assert_eq!(trial.find(Role::Button, "Save shortcut").on, Some(true));
+        trial.event(Event::ModifiersChanged(Mods::NONE));
+        trial.key("Ctrl+S");
+        assert_eq!(trial.app.shortcut, Some(Keystroke::cmd(Key::Char('s'))));
+        assert_eq!(trial.app.changes, 1);
+        assert_eq!(trial.find(Role::Button, "Save shortcut").value, "Ctrl+S");
+        assert_eq!(trial.find(Role::Button, "Save shortcut").on, Some(false));
+
+        // Click to arm recording, then Escape cancels and preserves Ctrl+S.
+        trial.press(Role::Button, "Save shortcut");
+        assert_eq!(trial.find(Role::Button, "Save shortcut").on, Some(true));
+        trial.key("Esc");
+        assert_eq!(trial.app.shortcut, Some(Keystroke::cmd(Key::Char('s'))));
+        assert_eq!(trial.app.changes, 1);
+        assert_eq!(trial.find(Role::Button, "Save shortcut").on, Some(false));
+
+        // Click to arm recording, then Backspace clears to None.
+        trial.press(Role::Button, "Save shortcut");
+        trial.key("Backspace");
+        assert_eq!(trial.app.shortcut, None);
+        assert_eq!(trial.app.changes, 2);
+        assert_eq!(trial.find(Role::Button, "Save shortcut").value, "");
+
+        // Tab does NOT trap focus while recording; it moves focus cleanly to "Next".
+        trial.press(Role::Button, "Save shortcut");
+        assert_eq!(trial.find(Role::Button, "Save shortcut").on, Some(true));
+        trial.key("Tab");
+        assert_eq!(trial.find(Role::Button, "Save shortcut").on, Some(false));
+        assert!(trial.find(Role::Button, "Next").focused);
+
+        // Space and Enter can be bound directly while recording.
+        trial.press(Role::Button, "Save shortcut");
+        trial.key("Space");
+        assert_eq!(trial.app.shortcut, Some(Keystroke::key(Key::Space)));
+        assert_eq!(trial.find(Role::Button, "Save shortcut").value, "Space");
+
+        trial.press(Role::Button, "Save shortcut");
+        trial.key("Enter");
+        assert_eq!(trial.app.shortcut, Some(Keystroke::key(Key::Enter)));
+        assert_eq!(trial.find(Role::Button, "Save shortcut").value, "Enter");
+
+        // Escape while recording inside a dialog cancels recording WITHOUT closing the dialog.
+        trial.app.dialog_open = true;
+        trial.run();
+        trial.press(Role::Button, "Dialog shortcut");
+        assert_eq!(trial.find(Role::Button, "Dialog shortcut").on, Some(true));
+        trial.key("Esc");
+        assert!(trial.app.dialog_open, "Escape must cancel recording without dismissing the dialog");
+        assert_eq!(trial.find(Role::Button, "Dialog shortcut").on, Some(false));
+        assert_eq!(trial.app.shortcut, Some(Keystroke::key(Key::Enter)));
     }
 }

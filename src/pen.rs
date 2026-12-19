@@ -67,6 +67,7 @@ pub enum Join {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[must_use]
+#[non_exhaustive]
 pub struct Pen<'a> {
     /// Its width.
     pub width: f32,

@@ -193,10 +193,29 @@ impl Ui {
     pub fn pan_zoom(&mut self, view: &mut PanZoom, name: &str, zoom: RangeInclusive<f32>) -> Response {
         self.open_pan_zoom(view, name, zoom, true, true)
     }
+    /// Runs `body` inside a [`pan_zoom`](Self::pan_zoom) view and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn pan_zoom_with(&mut self, view: &mut PanZoom, name: &str, zoom: RangeInclusive<f32>, body: impl FnOnce(&mut Self)) -> Response {
+        let response = self.pan_zoom(view, name, zoom);
+        body(self);
+        self.close();
+        response
+    }
     /// A view where a plain drag belongs to the app (to select with a rectangle, to draw).
     /// Pans by middle button drag, or drag with Space held.
     pub fn pan_zoom_editor(&mut self, view: &mut PanZoom, name: &str, zoom: RangeInclusive<f32>) -> Response {
         self.open_pan_zoom(view, name, zoom, false, true)
+    }
+    /// Runs `body` inside a [`pan_zoom_editor`](Self::pan_zoom_editor) view and closes it
+    /// automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn pan_zoom_editor_with(&mut self, view: &mut PanZoom, name: &str, zoom: RangeInclusive<f32>, body: impl FnOnce(&mut Self)) -> Response {
+        let response = self.pan_zoom_editor(view, name, zoom);
+        body(self);
+        self.close();
+        response
     }
     /// Registers a thing at `at` (content units) in the view being described; returns whether
     /// any of it is in view, and so should be described. Register everything, in view or not:

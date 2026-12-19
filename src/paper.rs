@@ -407,9 +407,10 @@ impl Paper {
                 crate::Role::Tab => "tab",
                 _ => "",
             };
-            let on = match node.on {
-                Some(true) if !role.is_empty() => ", on",
-                Some(false) if !role.is_empty() => ", off",
+            let on = match (node.mixed, node.on) {
+                (true, _) if !role.is_empty() => ", mixed",
+                (false, Some(true)) if !role.is_empty() => ", on",
+                (false, Some(false)) if !role.is_empty() => ", off",
                 _ => "",
             };
             let line = [name, role, value].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(", ");
@@ -943,5 +944,15 @@ mod tests {
         let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paper.render_page(0, 1.0)));
         let (_, pixels) = drawn.expect("the page is drawn");
         assert_eq!(pixels[20 * 40 + 20] & 0xff_ffff, 0x11_2233, "the picture over all of it shows");
+    }
+
+    #[test]
+    fn mixed_checkbox_is_described_as_mixed_in_pdf_alt_text() {
+        let mut ui = Ui::new(Box::new(crate::text::BuiltInFont), Box::new(crate::LocalClipboard::default()));
+        ui.resize(Size { w: 200.0, h: 100.0 }, 1.0);
+        ui.set_screen_reader(true);
+        let mut state = None;
+        ui.run(&mut |ui| _ = ui.checkbox_mixed(&mut state, "Select all"));
+        assert!(Paper::told(&ui).contains("Select all, check box, mixed."), "{}", Paper::told(&ui));
     }
 }

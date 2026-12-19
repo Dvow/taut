@@ -916,6 +916,16 @@ impl Ui {
         self.show_node(graph, node);
         Some(node)
     }
+    /// Describes every visible node of [`graph`](Self::graph) with `body` and closes each node
+    /// automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn graph_with<T: Clone>(&mut self, graph: &mut Graph<T>, name: &str, mut body: impl FnMut(&mut Self, &mut Graph<T>, usize)) {
+        while let Some(node) = self.graph(graph, name) {
+            body(self, graph, node);
+            self.close();
+        }
+    }
 
     /// Whether a graph is being described this pass: its view opened this pass and still open.
     /// (Not one left open from an earlier pass by an app that stopped asking for nodes.)

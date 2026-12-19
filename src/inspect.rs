@@ -73,6 +73,7 @@ type Way = Vec<(Id, usize)>;
 /// fields.field(Field::new("Power").unit("W").within(0.0, 2000.0).step(10.0), &mut self.power);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Field<'a> {
     /// The row's label.
     pub name: &'a str,
@@ -871,17 +872,12 @@ impl InspectorRow<'_> {
     }
     /// A check box with a dash, where the values differ: pressing it checks them all.
     fn tick_differs(&mut self, value: &mut bool) -> Response {
-        let ui = &mut *self.ui;
-        let t = ui.theme;
-        let mut state = ui.press(ui.next_id());
-        let edge = if state.hovered { t.text_faint } else { t.line_strong };
-        ui.row().size(16.0, 16.0).fill(t.panel).border(edge, 1.0).radius(4.0).align(Align::Center, Align::Center).sense().focusable().open();
-        ui.el().size(8.0, 2.0).fill(t.text_dim).show();
-        ui.close();
-        ui.tell(&state, Role::CheckBox, None, "");
-        *value |= state.clicked;
-        state.changed = state.clicked;
-        state
+        let mut state = None;
+        let resp = self.ui.checkbox_mixed(&mut state, "");
+        if let Some(v) = state {
+            *value = v;
+        }
+        resp
     }
     /// A path: typed, or picked with the file dialog (a folder, if the field says so).
     fn path(&mut self, value: &mut PathBuf) -> Response {

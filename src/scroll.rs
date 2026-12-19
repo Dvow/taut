@@ -476,6 +476,17 @@ impl Ui {
         self.asks.forget = Some(Asks::forget);
         first..end
     }
+    /// Describes the visible rows of [`variable_rows`](Self::variable_rows) with `row` and closes
+    /// the list automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn variable_rows_with(&mut self, count: usize, about: f32, mut row: impl FnMut(&mut Self, usize)) {
+        let range = self.variable_rows(count, about);
+        for i in range {
+            row(self, i);
+        }
+        self.close();
+    }
     /// Starts a long list of rows of varying height in a scroll box of its own:
     /// [`variable_rows`](Self::variable_rows) and the box around them. Describe the rows it
     /// gives back, then [`close`](Self::close) it.
@@ -484,6 +495,17 @@ impl Ui {
         self.column().grow().scroll().open();
         self.join_next = true;
         self.variable_rows(count, about)
+    }
+    /// Describes the visible rows of [`variable_list`](Self::variable_list) with `row` and closes
+    /// the list automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn variable_list_with(&mut self, count: usize, about: f32, mut row: impl FnMut(&mut Self, usize)) {
+        let range = self.variable_list(count, about);
+        for i in range {
+            row(self, i);
+        }
+        self.close();
     }
     /// After layout: each visible row's height in lists of varying row height. Where any
     /// differs from what the list had, the window is described again; and where the row

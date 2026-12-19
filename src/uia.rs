@@ -667,17 +667,22 @@ fn compare(old: &AccessNode, new: &AccessNode, changes: &mut Vec<Change>) {
     }
 }
 
+/// UIA `ToggleState`: `Off` (0), `On` (1), or `Indeterminate` (2).
+fn toggle_state_of(node: &AccessNode) -> i32 {
+    if node.mixed { 2 } else { i32::from(node.on == Some(true)) }
+}
+
 /// Compares role-dependent toggle, fold, and selection state changes.
 fn compare_state(old: &AccessNode, new: &AccessNode, changes: &mut Vec<Change>) {
     let (id, on_old, on_new) = (new.id, old.on == Some(true), new.on == Some(true));
     // State is reported as the property its role has for it.
     match new.role {
-        Role::CheckBox | Role::Switch | Role::MenuItem | Role::Button => diff_opt_i32(changes, id, TICKED, Some(on_old as i32), Some(on_new as i32)),
+        Role::CheckBox | Role::Switch | Role::MenuItem | Role::Button => diff_opt_i32(changes, id, TICKED, Some(toggle_state_of(old)), Some(toggle_state_of(new))),
         Role::Fold | Role::ComboBox | Role::Submenu => diff_opt_i32(changes, id, UNFOLDED, Some(on_old as i32), Some(on_new as i32)),
         _ => diff_bool(changes, id, IS_SELECTED, on_old, on_new),
     }
-    // (A tree item's expand state, which it has besides selection.)
-    let opened = |node: &AccessNode| node.expanded.filter(|_| node.role == Role::TreeItem).map(|open| open as i32);
+    // (A tree item's or expandable table row's expand state, which it has besides selection.)
+    let opened = |node: &AccessNode| node.expanded.filter(|_| matches!(node.role, Role::TreeItem | Role::TableRow)).map(|open| open as i32);
     diff_opt_i32(changes, id, UNFOLDED, opened(old), opened(new));
     if matches!(new.role, Role::RadioButton | Role::Tab | Role::Row | Role::TableRow | Role::MenuItemRadio | Role::TreeItem) && on_new && !on_old {
         push_change(changes, Change::Picked(id));
@@ -1006,7 +1011,7 @@ static AS_PLACE: PlaceTable =
     PlaceTable { unknown: UNKNOWN, navigate: Provider::navigate, runtime_id: Provider::runtime_id, bounds: Provider::bounds, roots: Provider::roots, focus: Provider::focus, root: Provider::root };
 static AS_WINDOW: WindowTable = WindowTable { unknown: UNKNOWN, at_point: Provider::at_point, focused: Provider::focused };
 static AS_PRESS: PressTable = PressTable { unknown: UNKNOWN, press: Provider::press };
-static AS_TICK: TickTable = TickTable { unknown: UNKNOWN, tick: Provider::press, ticked: Provider::on };
+static AS_TICK: TickTable = TickTable { unknown: UNKNOWN, tick: Provider::press, ticked: Provider::toggle_state };
 static AS_CHOICE: ChoiceTable = ChoiceTable { unknown: UNKNOWN, pick: Provider::pick, add: Provider::add_pick, remove: Provider::unpick, picked: Provider::on, among: Provider::among };
 static AS_TYPED: TypedTable = TypedTable { unknown: UNKNOWN, put: Provider::type_in, value: Provider::typed, read_only: Provider::read_only };
 static AS_SLIDE: SlideTable = SlideTable {
@@ -1103,7 +1108,7 @@ fn way(node: &AccessNode, pattern: i32) -> Option<usize> {
         (10002, Role::TextBox | Role::PasswordBox | Role::ComboBox | Role::SpinButton) => Some(TYPED),
         (10003, Role::Slider | Role::Progress | Role::SpinButton) => Some(SLIDE),
         (10005, Role::Fold | Role::ComboBox | Role::Submenu) => Some(FOLD),
-        (10005, Role::TreeItem) if node.expanded.is_some() => Some(FOLD),
+        (10005, Role::TreeItem | Role::TableRow) if node.expanded.is_some() => Some(FOLD),
         (10010, Role::TreeItem) if node.on.is_some() => Some(CHOICE),
         (10001, Role::Tree | Role::Table) => Some(SELECTION),
         (10010, Role::RadioButton | Role::Tab | Role::Row | Role::MenuItemRadio) => Some(CHOICE),
@@ -1114,8 +1119,7 @@ fn way(node: &AccessNode, pattern: i32) -> Option<usize> {
         (10013, Role::Cell) => Some(UNDER_HEADING),
         (10017, _) => Some(SCROLL_ITEM),
         (10015, Role::CheckBox | Role::Switch) => Some(TICK),
-        (10015, Role::Button) if node.on.is_some() => Some(TICK),
-        (10015, Role::MenuItem) if node.on.is_some() => Some(TICK),
+        (10015, Role::Button | Role::MenuItem) if node.on.is_some() || node.mixed => Some(TICK),
         (10014, _) if node.reads_text() => Some(TEXT),
         _ => None,
     }
@@ -1706,7 +1710,13 @@ impl Provider {
         // SAFETY: as for `answer_do`.
         unsafe { answer_do(this, |provider| provider.ask(Ask::Press(provider.id))) }
     }
-    /// Toggle, selection or expand state: on (1) or off (0).
+    /// Toggle state: off (0), on (1), or indeterminate (2).
+    #[cold]
+    unsafe extern "system" fn toggle_state(this: *mut Face, out: *mut i32) -> i32 {
+        // SAFETY: as for `answer_i32`.
+        unsafe { answer_i32(this, out, toggle_state_of) }
+    }
+    /// Selection state: on (1) or off (0).
     #[cold]
     unsafe extern "system" fn on(this: *mut Face, out: *mut i32) -> i32 {
         // SAFETY: as for `answer_i32`.
@@ -3905,6 +3915,35 @@ pub(crate) mod tests {
             faces.into_iter().for_each(|face| _ = Provider::release(face));
             DestroyWindow(window);
         }
+        tree.hwnd.set(0);
+    }
+
+    #[test]
+    fn mixed_toggle_controls_report_indeterminate_and_state_changes() {
+        enable_inputs();
+        enable_choices();
+        enable_tables();
+        let tree = made_tree(vec![
+            AccessNode { mixed: true, ..thing(1, Role::CheckBox, "All", None) },
+            AccessNode { mixed: true, ..thing(2, Role::Button, "Bold", None) },
+            AccessNode { mixed: true, ..thing(3, Role::MenuItem, "Wrap", None) },
+            AccessNode { on: Some(false), ..thing(4, Role::CheckBox, "None", None) },
+            AccessNode { on: Some(true), ..thing(5, Role::CheckBox, "Every", None) },
+        ]);
+        let ticked = |id: Id| {
+            let way = Held::of(&tree, id).way(TO_TICK).expect("supports TogglePattern");
+            way.get(way.table::<TickTable>().ticked)
+        };
+        assert_eq!([1, 2, 3, 4, 5].map(ticked), [Ok(2), Ok(2), Ok(2), Ok(0), Ok(1)]);
+        // ToggleState property changes across Off (0) <-> Indeterminate (2) <-> On (1).
+        let off = vec![AccessNode { on: Some(false), ..thing(1, Role::CheckBox, "All", None) }];
+        let mixed = vec![AccessNode { mixed: true, ..thing(1, Role::CheckBox, "All", None) }];
+        let on = vec![AccessNode { on: Some(true), ..thing(1, Role::CheckBox, "All", None) }];
+        let prop = |was: i32, is: i32| [Change::Property(1, TICKED, Value::Number(was), Value::Number(is))];
+        assert_eq!(changes(&off, true, &mixed, true), prop(0, 2));
+        assert_eq!(changes(&mixed, true, &on, true), prop(2, 1));
+        assert_eq!(changes(&on, true, &mixed, true), prop(1, 2));
+        assert_eq!(changes(&mixed, true, &off, true), prop(2, 0));
         tree.hwnd.set(0);
     }
 }

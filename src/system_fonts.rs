@@ -381,7 +381,7 @@ impl Drop for Selected {
 /// The GDI family name a family uses for a weight it ships separately: the weight's name after
 /// the family's. (Regular and bold are the family's own.)
 #[cfg(windows)]
-fn weighted(name: &str, weight: i32) -> Option<String> {
+pub(crate) fn weighted(name: &str, weight: i32) -> Option<String> {
     let style = match weight {
         ..150 => "Thin",
         150..250 => "ExtraLight",

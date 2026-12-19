@@ -159,6 +159,17 @@ impl Ui {
     pub fn panel(&mut self, state: &mut Panel, title: &str) -> bool {
         self.panel_as(state, title, true)
     }
+    /// Runs `body` inside [`panel`](Self::panel) when open and unfolded, closing it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn panel_with<R>(&mut self, state: &mut Panel, title: &str, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.panel(state, title) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
+    }
     /// The same for a floating dock panel: a double click on its title does not fold it but is
     /// noted for the dock (which puts the panel back where it was docked).
     pub(crate) fn dock_panel(&mut self, state: &mut Panel, title: &str) -> bool {
@@ -359,5 +370,55 @@ mod tests {
         assert_eq!(kept_inside(rect(10.0, 10.0, 380.0, 60.0), WINDOW, Size { w: 100.0, h: 200.0 }), rect(0.0, 10.0, 140.0, 60.0));
         // One the person put partly outside the window stays where it is.
         assert_eq!(kept_inside(rect(350.0, 20.0, 100.0, 60.0), WINDOW, now), rect(350.0, 20.0, 100.0, 60.0));
+    }
+
+    #[test]
+    fn panel_with_matches_manual_open_folded_and_closed() {
+        let make_ui = || {
+            let mut ui = Ui::new(Box::new(crate::text::BuiltInFont), Box::new(crate::platform::LocalClipboard::default()));
+            ui.resize(WINDOW, 1.0);
+            ui
+        };
+        let mut open_m = Panel::new(20.0, 20.0, 180.0, 120.0);
+        let mut folded_m = Panel { folded: true, ..Panel::new(210.0, 20.0, 160.0, 100.0) };
+        let mut closed_m = Panel { open: false, ..Panel::new(20.0, 160.0, 160.0, 100.0) };
+        let (mut open_s, mut folded_s, mut closed_s) = (open_m, folded_m, closed_m);
+
+        let mut manual = make_ui();
+        manual.run(&mut |ui| {
+            if ui.panel(&mut open_m, "Open") {
+                ui.label("Body");
+                ui.close();
+            }
+            if ui.panel(&mut folded_m, "Folded") {
+                ui.label("Hidden");
+                ui.close();
+            }
+            if ui.panel(&mut closed_m, "Closed") {
+                ui.label("Gone");
+                ui.close();
+            }
+        });
+
+        let mut scoped = make_ui();
+        let mut results = (None, None, None);
+        scoped.run(&mut |ui| {
+            let a = ui.panel_with(&mut open_s, "Open", |ui| {
+                ui.label("Body");
+                10
+            });
+            let b = ui.panel_with(&mut folded_s, "Folded", |ui| {
+                ui.label("Hidden");
+                20
+            });
+            let c = ui.panel_with(&mut closed_s, "Closed", |ui| {
+                ui.label("Gone");
+                30
+            });
+            results = (a, b, c);
+        });
+
+        assert_eq!(results, (Some(10), None, None));
+        assert_eq!(crate::surface::Surface::draw(&mut scoped, 1024).pixels, crate::surface::Surface::draw(&mut manual, 1024).pixels, "panel_with must match manual panel/close pixel-for-pixel");
     }
 }

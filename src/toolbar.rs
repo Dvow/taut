@@ -72,9 +72,27 @@ impl Ui {
     pub fn tool_bar(&mut self) -> Response {
         self.bar_of_tools(false)
     }
+    /// Runs `body` inside a [`tool_bar`](Self::tool_bar) and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn tool_bar_with(&mut self, body: impl FnOnce(&mut Self)) -> Response {
+        let response = self.tool_bar();
+        body(self);
+        self.close();
+        response
+    }
     /// The same as a column taking the room down, its menu opening beside it.
     pub fn tool_column(&mut self) -> Response {
         self.bar_of_tools(true)
+    }
+    /// Runs `body` inside a [`tool_column`](Self::tool_column) and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn tool_column_with(&mut self, body: impl FnOnce(&mut Self)) -> Response {
+        let response = self.tool_column();
+        body(self);
+        self.close();
+        response
     }
     #[cfg_attr(debug_assertions, track_caller)]
     fn bar_of_tools(&mut self, down: bool) -> Response {
@@ -110,6 +128,7 @@ impl Ui {
         self.tool_like(icon, hint, None)
     }
     /// A tool that stays down while `on`: pressing it flips that, and `changed` says so.
+    /// Automatically schedules a same-run [`Ui::rerun`] when [`Response::changed`] is set.
     pub fn tool_toggle(&mut self, on: &mut bool, icon: Icon, hint: &str) -> Response {
         let mut state = self.tool_like(icon, hint, Some(*on));
         if state.clicked {

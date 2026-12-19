@@ -239,6 +239,12 @@ fn add_children(env: Env, info: Obj, view: Obj, parent: Option<usize>) {
     }
 }
 
+/// Android API level (`android.os.Build.VERSION.SDK_INT`), read once.
+fn sdk_int(env: Env) -> i32 {
+    static SDK_INT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *SDK_INT.get_or_init(|| env.static_int(c"android/os/Build$VERSION", c"SDK_INT"))
+}
+
 /// What a node's info says: what it is like, its text and state, where it is, what can be done
 /// to it.
 fn describe(env: Env, info: Obj, view: Obj, id: i32, node: &AccessNode) {
@@ -272,9 +278,14 @@ fn describe(env: Env, info: Obj, view: Obj, id: i32, node: &AccessNode) {
             text(c"setText", &node.name);
         }
     }
-    if let Some(on) = node.on.filter(|_| matches!(node.role, Role::CheckBox | Role::Switch | Role::RadioButton | Role::MenuItemRadio)) {
+    if matches!(node.role, Role::CheckBox | Role::Switch | Role::RadioButton | Role::MenuItemRadio) && (node.on.is_some() || node.mixed) {
         set(c"setCheckable", true);
-        set(c"setChecked", on);
+        set(c"setChecked", node.on == Some(true));
+        if node.mixed && sdk_int(env) >= 30 {
+            let state = env.string("partially checked");
+            env.call(info, c"setStateDescription", c"(Ljava/lang/CharSequence;)V", &[Value::obj(state)]);
+            env.drop_local(state);
+        }
     }
     set(c"setSelected", node.on == Some(true) && matches!(node.role, Role::Tab | Role::Row | Role::TableRow | Role::TreeItem));
     set(c"setHeading", node.role == Role::Heading);

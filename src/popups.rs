@@ -299,6 +299,17 @@ impl Ui {
         self.menu_box(wide);
         true
     }
+    /// Runs `body` inside [`menu`](Self::menu) when popup `id` is open, closing it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn menu_with<R>(&mut self, id: Id, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.menu(id) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
+    }
     /// The largest size of a popup's own box: the window, inset a little. (Larger content
     /// inside scrolls.)
     pub(crate) fn popup_most(&self) -> [f32; 2] {
@@ -326,6 +337,17 @@ impl Ui {
             (self.frame.keyed, self.frame.go_row) = (true, Some(0));
         }
         self.menu(of.id ^ CONTEXT)
+    }
+    /// Runs `body` inside [`context_menu`](Self::context_menu) when open, closing it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn context_menu_with<R>(&mut self, of: &Response, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.context_menu(of) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
     }
 
     /// What menu rows share. After a tab, `label` continues with muted text for the row's far
@@ -424,6 +446,7 @@ impl Ui {
         state
     }
     /// A check menu row, checked while `on`: choosing it flips that and closes the menu.
+    /// Automatically schedules a same-run [`Ui::rerun`] when [`Response::changed`] is set.
     pub fn menu_checkbox(&mut self, on: &mut bool, label: &str) -> Response {
         let mut state = self.menu_row(label, Row { lead: Lead::Tick(*on), on: Some(*on), ..Row::ITEM });
         if state.clicked {
@@ -433,7 +456,8 @@ impl Ui {
         state
     }
     /// A radio menu row, one of several mutually exclusive choices, dotted while selected:
-    /// choosing it sets `choice` to `value` and closes the menu.
+    /// choosing it sets `choice` to `value` and closes the menu. Automatically schedules a
+    /// same-run [`Ui::rerun`] when [`Response::changed`] is set.
     pub fn menu_radio<T: PartialEq>(&mut self, choice: &mut T, value: T, label: &str) -> Response {
         let picked = *choice == value;
         let mut state = self.menu_row(label, Row { lead: Lead::Dot(picked), role: Role::MenuItemRadio, on: Some(picked), ..Row::ITEM });
@@ -458,6 +482,17 @@ impl Ui {
             self.frame.go_row = if keyed { Some(0) } else { self.frame.go_row };
         }
         self.menu(id)
+    }
+    /// Runs `body` inside [`submenu`](Self::submenu) when open, closing it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn submenu_with<R>(&mut self, label: &str, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.submenu(label) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
     }
 
     /// A quiet button opening a menu below it; says whether the menu is open. When it is,
@@ -497,6 +532,17 @@ impl Ui {
         self.scratch = words;
         self.menu(state.id)
     }
+    /// Runs `body` inside [`menu_button`](Self::menu_button) when open, closing it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn menu_button_with<R>(&mut self, label: &str, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.menu_button(label) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
+    }
     /// Starts the menu bar across the window's top: describe a
     /// [`menu_button`](Self::menu_button) per menu, then [`close`](Self::close) the bar. Alt
     /// pressed and released alone focuses its first menu (and returns focus the next time), and
@@ -517,6 +563,15 @@ impl Ui {
         }
         bar
     }
+    /// Runs `body` inside a [`menu_bar`](Self::menu_bar) and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn menu_bar_with(&mut self, body: impl FnOnce(&mut Self)) -> Response {
+        let response = self.menu_bar();
+        body(self);
+        self.close();
+        response
+    }
     /// Alt was released alone: focus moves to the bar's first menu, or off the bar and its
     /// menus, back to where it was.
     fn tap_bar(&mut self, first: Id) {
@@ -531,13 +586,15 @@ impl Ui {
     }
 
     /// A combo box showing one of `options`, opening a menu to choose another. `choice` is the
-    /// selected index; `changed` says when the user chose.
+    /// selected index; `changed` says when the user chose. Automatically schedules a same-run
+    /// [`Ui::rerun`] when [`Response::changed`] is set.
     #[doc(alias("dropdown", "combobox"))]
     pub fn select(&mut self, choice: &mut usize, options: &[&str]) -> Response {
         self.select_named(choice, options.len(), &|at| options[at])
     }
     /// The same for an app value: `options` are its possible values, each with a label;
     /// choosing one sets `value`. (A value matching none shows as "-" until one is chosen.)
+    /// Automatically schedules a same-run [`Ui::rerun`] when [`Response::changed`] is set.
     ///
     /// ```
     /// # fn describe(ui: &mut taut::Ui) {
@@ -618,6 +675,17 @@ impl Ui {
         self.tell(&whole, Role::Group, None, "");
         true
     }
+    /// Runs `body` inside [`popover`](Self::popover) when open, closing it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn popover_with<R>(&mut self, id: Id, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.popover(id) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
+    }
     /// The arrows of this pass's popovers, each over its popover's edge.
     fn show_arrows(&mut self) {
         let (t, arrows) = (self.theme, std::mem::take(&mut self.frame.arrows));
@@ -652,6 +720,16 @@ impl Ui {
     pub fn dialog(&mut self) -> Response {
         self.dialog_max_width(520.0)
     }
+    /// Runs `body` inside a [`dialog`](Self::dialog) and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    #[doc(alias("modal"))]
+    pub fn dialog_with(&mut self, body: impl FnOnce(&mut Self)) -> Response {
+        let response = self.dialog();
+        body(self);
+        self.close();
+        response
+    }
     /// Pins the next opened box to a window corner, or the middle of an edge (`across` and
     /// `down` say which: `End` for both is bottom right, `Center` for one the middle that way),
     /// over the page, panels and everything described before: a bottom task bar, a floating
@@ -662,6 +740,16 @@ impl Ui {
         let id = hash((self.next_id(), PINNED, across as u8, down as u8));
         self.layer(id, Anchor::Corner(across, down), false, Color::NONE);
     }
+    /// Runs `body` inside a pinned layer ([`pin`](Self::pin)) and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn pin_with<R>(&mut self, across: Align, down: Align, body: impl FnOnce(&mut Self) -> R) -> R {
+        self.pin(across, down);
+        self.join_next = false;
+        let out = body(self);
+        self.close();
+        out
+    }
     /// Starts a column in a window corner (as `pin` places it), inset a little, for transient
     /// notices. Describe a box for each, then [`close`](Self::close) it. (Described last, they
     /// lie over dialogs too.)
@@ -670,6 +758,15 @@ impl Ui {
         let gap = self.theme.gap;
         self.pin(across, down);
         self.column().pad(12.0).gap(gap).align(Align::Start, across).open();
+    }
+    /// Runs `body` inside a [`notices`](Self::notices) column and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn notices_with<R>(&mut self, across: Align, down: Align, body: impl FnOnce(&mut Self) -> R) -> R {
+        self.notices(across, down);
+        let out = body(self);
+        self.close();
+        out
     }
 
     /// Shows a message in a window corner for a few seconds, over everything: "Saved", "3 files
@@ -757,6 +854,16 @@ impl Ui {
         self.tell(&whole, Role::Dialog, None, "");
         beside
     }
+    /// Runs `body` inside a [`dialog_max_width`](Self::dialog_max_width) and closes it
+    /// automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn dialog_max_width_with(&mut self, widest: f32, body: impl FnOnce(&mut Self)) -> Response {
+        let response = self.dialog_max_width(widest);
+        body(self);
+        self.close();
+        response
+    }
 }
 
 #[cfg(test)]
@@ -777,5 +884,183 @@ mod tests {
         assert_eq!(read("Ö&ffnen && &Speichern"), (Some((2, 'f')), "Öffnen & &Speichern".to_string()));
         assert_eq!(read("Plain"), (None, "Plain".to_string()));
         assert_eq!(read("Ends in &"), (None, "Ends in &".to_string()));
+    }
+
+    fn test_ui(w: f32, h: f32) -> Ui {
+        let mut ui = Ui::new(Box::new(crate::text::BuiltInFont), Box::new(crate::platform::LocalClipboard::default()));
+        ui.resize(Size { w, h }, 1.0);
+        ui
+    }
+
+    #[test]
+    fn pin_with_nested_row_with_matches_manual_pin_pixel_for_pixel() {
+        let mut manual = test_ui(320.0, 200.0);
+        manual.run(&mut |ui| {
+            let t = ui.theme;
+            ui.column().pad(8.0).gap(6.0).open();
+            ui.label("Before");
+            ui.pin(Align::End, Align::End);
+            ui.row().pad(6.0).gap(4.0).fill(t.raised).border(t.line_strong, 1.0).radius(6.0).open();
+            ui.label("Pinned");
+            let _ = ui.button("OK");
+            ui.close();
+            ui.notices(Align::Start, Align::End);
+            ui.label("Toast");
+            ui.close();
+            ui.label("After");
+            ui.close();
+        });
+
+        let mut scoped = test_ui(320.0, 200.0);
+        let mut pin_ret = 0u32;
+        let mut notice_ret = 0u32;
+        scoped.run(&mut |ui| {
+            let t = ui.theme;
+            ui.column().pad(8.0).gap(6.0).with(|ui| {
+                ui.label("Before");
+                pin_ret = ui.pin_with(Align::End, Align::End, |ui| {
+                    ui.row().pad(6.0).gap(4.0).fill(t.raised).border(t.line_strong, 1.0).radius(6.0).with(|ui| {
+                        ui.label("Pinned");
+                        let _ = ui.button("OK");
+                    });
+                    7
+                });
+                notice_ret = ui.notices_with(Align::Start, Align::End, |ui| {
+                    ui.label("Toast");
+                    9
+                });
+                ui.label("After");
+            });
+        });
+
+        assert_eq!((pin_ret, notice_ret), (7, 9));
+        let expected = crate::surface::Surface::draw(&mut manual, 1024).pixels;
+        let actual = crate::surface::Surface::draw(&mut scoped, 1024).pixels;
+        assert_eq!(actual, expected, "pin_with/notices_with must match manual pin/notices pixel-for-pixel");
+    }
+
+    #[test]
+    fn menu_bar_button_dialog_and_context_menu_with_match_manual() {
+        use crate::event::{Button, Event};
+
+        // 1. menu_bar_with + menu_button_with (opened by clicking the menu button)
+        let mut manual = test_ui(320.0, 220.0);
+        let mut scoped = test_ui(320.0, 220.0);
+        let mut bar_rect = Rect::EMPTY;
+        let run_manual = |ui: &mut Ui, bar_rect: &mut Rect| {
+            ui.run(&mut |ui| {
+                ui.column().grow().open();
+                let bar = ui.menu_bar();
+                *bar_rect = bar.rect;
+                if ui.menu_button("&File") {
+                    let _ = ui.menu_item("&Open\tCtrl+O");
+                    if ui.submenu("&Recent") {
+                        let _ = ui.menu_item("notes.txt");
+                        ui.close();
+                    }
+                    ui.close();
+                }
+                ui.close();
+                ui.close();
+            });
+        };
+        let run_scoped = |ui: &mut Ui| -> Option<u32> {
+            let mut opened = None;
+            ui.run(&mut |ui| {
+                ui.column().grow().with(|ui| {
+                    ui.menu_bar_with(|ui| {
+                        opened = ui.menu_button_with("&File", |ui| {
+                            let _ = ui.menu_item("&Open\tCtrl+O");
+                            let _ = ui.submenu_with("&Recent", |ui| {
+                                let _ = ui.menu_item("notes.txt");
+                            });
+                            42
+                        });
+                    });
+                });
+            });
+            opened
+        };
+        for _ in 0..2 {
+            run_manual(&mut manual, &mut bar_rect);
+            assert_eq!(run_scoped(&mut scoped), None);
+        }
+        let file_rect = manual.bar[0].1;
+        assert!(!file_rect.is_empty());
+        let click_at = pt(file_rect.x + file_rect.w / 2.0, file_rect.y + file_rect.h / 2.0);
+        for ui in [&mut manual, &mut scoped] {
+            let _ = ui.event(Event::Move(click_at));
+            let _ = ui.event(Event::Press(Button::Left, Mods::NONE));
+        }
+        run_manual(&mut manual, &mut bar_rect);
+        let _ = run_scoped(&mut scoped);
+        for ui in [&mut manual, &mut scoped] {
+            let _ = ui.event(Event::Release(Button::Left));
+        }
+        run_manual(&mut manual, &mut bar_rect);
+        assert_eq!(run_scoped(&mut scoped), Some(42));
+        assert_eq!(crate::surface::Surface::draw(&mut scoped, 1024).pixels, crate::surface::Surface::draw(&mut manual, 1024).pixels, "menu_bar_with + menu_button_with must match manual open/close");
+
+        // 2. dialog_with + dialog_max_width_with
+        let mut d_manual = test_ui(320.0, 220.0);
+        d_manual.run(&mut |ui| {
+            let _ = ui.dialog();
+            ui.label("Confirm");
+            let _ = ui.button("OK");
+            ui.close();
+            let _ = ui.dialog_max_width(240.0);
+            ui.label("Narrow");
+            ui.close();
+        });
+        let mut d_scoped = test_ui(320.0, 220.0);
+        d_scoped.run(&mut |ui| {
+            ui.dialog_with(|ui| {
+                ui.label("Confirm");
+                let _ = ui.button("OK");
+            });
+            ui.dialog_max_width_with(240.0, |ui| {
+                ui.label("Narrow");
+            });
+        });
+        assert_eq!(crate::surface::Surface::draw(&mut d_scoped, 1024).pixels, crate::surface::Surface::draw(&mut d_manual, 1024).pixels, "dialog_with must match manual dialog/close");
+
+        // 3. context_menu_with
+        let mut c_manual = test_ui(320.0, 220.0);
+        let mut c_scoped = test_ui(320.0, 220.0);
+        let mut target_rect = Rect::EMPTY;
+        let run_c_manual = |ui: &mut Ui, target_rect: &mut Rect| {
+            ui.run(&mut |ui| {
+                let target = ui.button("Target");
+                *target_rect = target.rect;
+                if ui.context_menu(&target) {
+                    let _ = ui.menu_item("Copy");
+                    ui.close();
+                }
+            });
+        };
+        let run_c_scoped = |ui: &mut Ui| -> Option<u32> {
+            let mut opened = None;
+            ui.run(&mut |ui| {
+                let target = ui.button("Target");
+                opened = ui.context_menu_with(&target, |ui| {
+                    let _ = ui.menu_item("Copy");
+                    11
+                });
+            });
+            opened
+        };
+        for _ in 0..2 {
+            run_c_manual(&mut c_manual, &mut target_rect);
+            assert_eq!(run_c_scoped(&mut c_scoped), None);
+        }
+        assert!(!target_rect.is_empty());
+        let right_at = pt(target_rect.x + 10.0, target_rect.y + target_rect.h / 2.0);
+        for ui in [&mut c_manual, &mut c_scoped] {
+            let _ = ui.event(Event::Move(right_at));
+            let _ = ui.event(Event::Press(Button::Right, Mods::NONE));
+        }
+        run_c_manual(&mut c_manual, &mut target_rect);
+        assert_eq!(run_c_scoped(&mut c_scoped), Some(11));
+        assert_eq!(crate::surface::Surface::draw(&mut c_scoped, 1024).pixels, crate::surface::Surface::draw(&mut c_manual, 1024).pixels, "context_menu_with must match manual context_menu/close");
     }
 }

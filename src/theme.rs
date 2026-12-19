@@ -110,6 +110,13 @@ impl ContrastColors {
     };
 }
 
+impl Default for Theme {
+    /// The dark theme ([`Theme::dark`]).
+    fn default() -> Self {
+        Self::dark()
+    }
+}
+
 impl Theme {
     /// Light text on a dark ground.
     pub fn dark() -> Self {

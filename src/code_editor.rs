@@ -149,6 +149,7 @@ pub struct CodeEdit {
 
 /// A string syntax of a language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StringSyntax {
     /// Opening and closing delimiters. (A backslash escapes the next character.)
     pub delimiters: [&'static str; 2],
@@ -159,9 +160,34 @@ pub struct StringSyntax {
     pub char_literal: bool,
 }
 
+impl Default for StringSyntax {
+    /// A single-line double-quoted string (`"..."`).
+    fn default() -> Self {
+        StringSyntax::new("\"", "\"")
+    }
+}
+
+impl StringSyntax {
+    /// A single-line string syntax delimited by `open` and `close`.
+    pub const fn new(open: &'static str, close: &'static str) -> Self {
+        StringSyntax { delimiters: [open, close], multiline: false, char_literal: false }
+    }
+    /// Sets whether the string may span multiple lines.
+    pub const fn multiline(mut self, yes: bool) -> Self {
+        self.multiline = yes;
+        self
+    }
+    /// Sets whether this syntax is a single-character literal (such as Rust's `'a'`).
+    pub const fn char_literal(mut self, yes: bool) -> Self {
+        self.char_literal = yes;
+        self
+    }
+}
+
 /// A language's syntax for highlighting, and what indents the next line: plain data, so an app
 /// writes rules for its own language the same way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Syntax {
     /// Keywords.
     pub keywords: &'static [&'static str],
@@ -169,6 +195,8 @@ pub struct Syntax {
     pub types: &'static [&'static str],
     /// A capitalized word is a type name too.
     pub capitalized_types: bool,
+    /// Match keywords and type names without regard to ASCII case (for languages like SQL).
+    pub case_insensitive: bool,
     /// Line comment start; "" for none.
     pub line_comment: &'static str,
     /// Block comment start and end; "" for none.
@@ -179,9 +207,16 @@ pub struct Syntax {
     pub indent_after: &'static str,
 }
 
+impl Default for Syntax {
+    /// [`Syntax::PLAIN`]: no highlighting, every token is plain.
+    fn default() -> Self {
+        Syntax::PLAIN
+    }
+}
+
 impl Syntax {
     /// No highlighting: every token is plain.
-    pub const PLAIN: Syntax = Syntax { keywords: &[], types: &[], capitalized_types: false, line_comment: "", block_comment: ["", ""], strings: &[], indent_after: "([{" };
+    pub const PLAIN: Syntax = Syntax { keywords: &[], types: &[], capitalized_types: false, case_insensitive: false, line_comment: "", block_comment: ["", ""], strings: &[], indent_after: "([{" };
     /// Rust.
     pub const RUST: Syntax = Syntax {
         keywords: &[
@@ -190,6 +225,7 @@ impl Syntax {
         ],
         types: &["bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64"],
         capitalized_types: true,
+        case_insensitive: false,
         line_comment: "//",
         block_comment: ["/*", "*/"],
         strings: &[StringSyntax { delimiters: ["\"", "\""], multiline: true, char_literal: false }, StringSyntax { delimiters: ["'", "'"], multiline: false, char_literal: true }],
@@ -241,6 +277,7 @@ impl Syntax {
         ],
         types: &["bool", "char", "double", "float", "int", "long", "short", "signed", "size_t", "unsigned", "void"],
         capitalized_types: false,
+        case_insensitive: false,
         line_comment: "//",
         block_comment: ["/*", "*/"],
         strings: &[StringSyntax { delimiters: ["\"", "\""], multiline: false, char_literal: false }, StringSyntax { delimiters: ["'", "'"], multiline: false, char_literal: true }],
@@ -254,6 +291,7 @@ impl Syntax {
         ],
         types: &["bool", "bytes", "dict", "float", "int", "list", "object", "set", "str", "tuple"],
         capitalized_types: true,
+        case_insensitive: false,
         line_comment: "#",
         block_comment: ["", ""],
         strings: &[
@@ -313,6 +351,7 @@ impl Syntax {
         ],
         types: &["any", "boolean", "never", "number", "object", "string", "unknown"],
         capitalized_types: true,
+        case_insensitive: false,
         line_comment: "//",
         block_comment: ["/*", "*/"],
         strings: &[
@@ -322,6 +361,52 @@ impl Syntax {
         ],
         indent_after: "([{",
     };
+
+    /// An empty syntax with no highlighting, equivalent to [`Syntax::PLAIN`], to customize with
+    /// builder methods.
+    pub const fn new() -> Self {
+        Self::PLAIN
+    }
+    /// Sets the language's keyword list.
+    pub const fn keywords(mut self, keywords: &'static [&'static str]) -> Self {
+        self.keywords = keywords;
+        self
+    }
+    /// Sets the language's built-in type names.
+    pub const fn types(mut self, types: &'static [&'static str]) -> Self {
+        self.types = types;
+        self
+    }
+    /// Sets whether capitalized words are highlighted as type names.
+    pub const fn capitalized_types(mut self, yes: bool) -> Self {
+        self.capitalized_types = yes;
+        self
+    }
+    /// Sets whether `keywords` and `types` match without regard to ASCII case.
+    pub const fn case_insensitive(mut self, yes: bool) -> Self {
+        self.case_insensitive = yes;
+        self
+    }
+    /// Sets the line-comment marker (`""` for none).
+    pub const fn line_comment(mut self, marker: &'static str) -> Self {
+        self.line_comment = marker;
+        self
+    }
+    /// Sets the block-comment delimiters (`"", ""` for none).
+    pub const fn block_comment(mut self, open: &'static str, close: &'static str) -> Self {
+        self.block_comment = [open, close];
+        self
+    }
+    /// Sets the language's string literal syntaxes (longer prefixes first).
+    pub const fn strings(mut self, strings: &'static [StringSyntax]) -> Self {
+        self.strings = strings;
+        self
+    }
+    /// Sets the line-end characters after which Enter indents one more step.
+    pub const fn indent_after(mut self, openers: &'static str) -> Self {
+        self.indent_after = openers;
+        self
+    }
 
     /// Highlights one line. Pushes onto `pieces` each run's end (bytes from the line start) and
     /// kind. `open` is the state before the line (0 at the text's start); returns the state at
@@ -405,9 +490,10 @@ impl Syntax {
 
     /// A word's kind: keyword, type name, or neither.
     fn sort_of(&self, word: &str) -> TokenKind {
-        if self.keywords.contains(&word) {
+        let matches = |list: &[&str]| if self.case_insensitive { list.iter().any(|item| item.eq_ignore_ascii_case(word)) } else { list.contains(&word) };
+        if matches(self.keywords) {
             TokenKind::Keyword
-        } else if self.types.contains(&word) || self.capitalized_types && word.starts_with(char::is_uppercase) {
+        } else if matches(self.types) || self.capitalized_types && word.starts_with(char::is_uppercase) {
             TokenKind::Type
         } else {
             TokenKind::Plain
@@ -3764,5 +3850,44 @@ mod tests {
         assert_eq!(after_reset.len(), 1);
         assert_eq!(after_reset[0].text, "!");
         assert_eq!(code.text(), "fresh!");
+    }
+
+    #[test]
+    fn const_syntax_builders_and_case_insensitive_highlighting() {
+        const SQL: Syntax = Syntax::new().keywords(&["select", "from", "where"]).types(&["int", "varchar"]).case_insensitive(true).line_comment("--");
+        const SQL_STRINGS: &[StringSyntax] = &[StringSyntax::new("'", "'").multiline(true)];
+        const SQL_FULL: Syntax = SQL.block_comment("/*", "*/").strings(SQL_STRINGS).capitalized_types(false).indent_after("(");
+        assert_eq!(Syntax::default(), Syntax::PLAIN);
+        assert_eq!(StringSyntax::default(), StringSyntax::new("\"", "\""));
+        assert!(StringSyntax::new("'", "'").char_literal(true).char_literal);
+        assert_eq!(SQL_FULL.indent_after, "(");
+
+        fn tokens<'a>(syntax: &Syntax, line: &'a str) -> Vec<(&'a str, TokenKind)> {
+            let mut pieces = Vec::new();
+            syntax.line(line, 0, &mut pieces);
+            let mut from = 0;
+            pieces.into_iter().map(|(end, kind)| (&line[std::mem::replace(&mut from, end)..end], kind)).collect()
+        }
+
+        assert_eq!(
+            tokens(&SQL, "SELECT id FROM users WHERE count > 0 -- int\n"),
+            [
+                ("SELECT", TokenKind::Keyword),
+                (" id ", TokenKind::Plain),
+                ("FROM", TokenKind::Keyword),
+                (" users ", TokenKind::Plain),
+                ("WHERE", TokenKind::Keyword),
+                (" count > ", TokenKind::Plain),
+                ("0", TokenKind::Number),
+                (" ", TokenKind::Plain),
+                ("-- int\n", TokenKind::Comment),
+            ]
+        );
+        assert_eq!(tokens(&SQL, "Int VARCHAR int"), [("Int", TokenKind::Type), (" ", TokenKind::Plain), ("VARCHAR", TokenKind::Type), (" ", TokenKind::Plain), ("int", TokenKind::Type)]);
+        // Built-in Syntax::RUST remains case-sensitive: "FN" and "LET" are capitalized types, not keywords, and "u32" vs "U32".
+        assert_eq!(
+            tokens(&Syntax::RUST, "FN LET fn let"),
+            [("FN", TokenKind::Type), (" ", TokenKind::Plain), ("LET", TokenKind::Type), (" ", TokenKind::Plain), ("fn", TokenKind::Keyword), (" ", TokenKind::Plain), ("let", TokenKind::Keyword)]
+        );
     }
 }

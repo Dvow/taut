@@ -386,6 +386,17 @@ impl Ui {
         self.frame.docks += 1;
         self.frame.later[2] = Some(Ui::keyboard_into);
     }
+    /// Runs `body` inside [`dock`](Self::dock) and closes it automatically, passing `dock` through
+    /// so panels can call [`docked_with`](Self::docked_with) or
+    /// [`docked_closable_with`](Self::docked_closable_with) without borrow conflicts.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn dock_with<R>(&mut self, dock: &mut Dock, body: impl FnOnce(&mut Self, &mut Dock) -> R) -> R {
+        self.dock(dock);
+        let out = body(self, dock);
+        self.close();
+        out
+    }
 
     /// Keys while focus is in the dock: Ctrl+Tab brings the next panel of its place to the
     /// front and focuses it (Shift: previous); Ctrl+F6 focuses the front panel of the next
@@ -602,12 +613,36 @@ impl Ui {
     pub fn docked(&mut self, dock: &mut Dock, name: &str) -> bool {
         self.docked_as(dock, name, false)
     }
+    /// Runs `body` inside [`docked`](Self::docked) when the panel is visible, closing it
+    /// automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn docked_with<R>(&mut self, dock: &mut Dock, name: &str, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.docked(dock, name) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
+    }
     /// [`docked`](Self::docked), for a panel the user may close: its tab has a close button,
     /// and the middle button, Ctrl+F4 and its floating window's close button close it too. It
     /// then joins `dock.closed`, hidden until the app reopens it.
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn docked_closable(&mut self, dock: &mut Dock, name: &str) -> bool {
         self.docked_as(dock, name, true)
+    }
+    /// Runs `body` inside [`docked_closable`](Self::docked_closable) when the panel is visible,
+    /// closing it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn docked_closable_with<R>(&mut self, dock: &mut Dock, name: &str, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.docked_closable(dock, name) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
     }
     #[cfg_attr(debug_assertions, track_caller)]
     fn docked_as(&mut self, dock: &mut Dock, name: &str, closable: bool) -> bool {
@@ -855,5 +890,74 @@ mod tests {
         assert_eq!(dock.maximized.as_deref(), Some("b"));
         dock.close("b");
         assert_eq!(dock.maximized, None);
+    }
+
+    #[test]
+    fn dock_with_and_docked_with_match_manual() {
+        let make_ui = || {
+            let mut ui = Ui::new(Box::new(crate::text::BuiltInFont), Box::new(crate::platform::LocalClipboard::default()));
+            ui.resize(crate::geom::Size { w: 400.0, h: 300.0 }, 1.0);
+            ui
+        };
+        let initial = Dock::of(&["Files"]).beside(Dock::of(&["Editor", "Preview"]).above(Dock::of(&["Log"]), 0.7), 0.3);
+
+        let mut manual_ui = make_ui();
+        let mut manual_dock = initial.clone();
+        for _ in 0..2 {
+            manual_ui.run(&mut |ui| {
+                ui.dock(&mut manual_dock);
+                if ui.docked(&mut manual_dock, "Files") {
+                    ui.label("Tree");
+                    ui.close();
+                }
+                if ui.docked(&mut manual_dock, "Editor") {
+                    ui.label("Code");
+                    ui.close();
+                }
+                if ui.docked(&mut manual_dock, "Preview") {
+                    ui.label("Hidden tab");
+                    ui.close();
+                }
+                if ui.docked_closable(&mut manual_dock, "Log") {
+                    ui.label("Output");
+                    ui.close();
+                }
+                ui.close();
+            });
+        }
+
+        let mut scoped_ui = make_ui();
+        let mut scoped_dock = initial;
+        let mut seen = (None, None, None, None);
+        for _ in 0..2 {
+            scoped_ui.run(&mut |ui| {
+                seen = ui.dock_with(&mut scoped_dock, |ui, dock| {
+                    let a = ui.docked_with(dock, "Files", |ui| {
+                        ui.label("Tree");
+                        1
+                    });
+                    let b = ui.docked_with(dock, "Editor", |ui| {
+                        ui.label("Code");
+                        2
+                    });
+                    let c = ui.docked_with(dock, "Preview", |ui| {
+                        ui.label("Hidden tab");
+                        3
+                    });
+                    let d = ui.docked_closable_with(dock, "Log", |ui| {
+                        ui.label("Output");
+                        4
+                    });
+                    (a, b, c, d)
+                });
+            });
+        }
+
+        assert_eq!(seen, (Some(1), Some(2), None, Some(4)));
+        assert_eq!(
+            crate::surface::Surface::draw(&mut scoped_ui, 1024).pixels,
+            crate::surface::Surface::draw(&mut manual_ui, 1024).pixels,
+            "dock_with + docked_with must match manual dock/docked pixel-for-pixel"
+        );
     }
 }

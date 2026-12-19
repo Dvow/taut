@@ -22,7 +22,7 @@ pub(crate) struct Mirror {
 /// The ARIA role a node's element takes ("" for plain text), and whether the element can take
 /// the keyboard.
 pub(crate) fn role_of(node: &AccessNode) -> &'static str {
-    match (node.role, node.on) {
+    match (node.role, node.on.is_some() || node.mixed) {
         (Role::Text, _) => "",
         (Role::Button | Role::Fold, _) => "button",
         (Role::CheckBox, _) => "checkbox",
@@ -34,8 +34,8 @@ pub(crate) fn role_of(node: &AccessNode) -> &'static str {
         (Role::SpinButton, _) => "spinbutton",
         (Role::TextBox | Role::PasswordBox, _) => "textbox",
         (Role::ComboBox, _) => "combobox",
-        (Role::MenuItem, None) | (Role::Submenu, _) => "menuitem",
-        (Role::MenuItem, Some(_)) => "menuitemcheckbox",
+        (Role::MenuItem, false) | (Role::Submenu, _) => "menuitem",
+        (Role::MenuItem, true) => "menuitemcheckbox",
         (Role::MenuItemRadio, _) => "menuitemradio",
         (Role::ColumnHeader, _) => "columnheader",
         (Role::Progress, _) => "progressbar",
@@ -68,10 +68,12 @@ pub(crate) fn states_of(node: &AccessNode) -> Vec<(&'static str, String)> {
     let mut said = Vec::new();
     let mut say = |name: &'static str, value: String| said.push((name, value));
     let on = node.on == Some(true);
+    let tri = || if node.mixed { "mixed".into() } else { on.to_string() };
     match node.role {
-        Role::CheckBox | Role::Switch | Role::RadioButton | Role::MenuItemRadio => say("aria-checked", on.to_string()),
-        Role::MenuItem if node.on.is_some() => say("aria-checked", on.to_string()),
-        Role::Button if node.on.is_some() => say("aria-pressed", on.to_string()),
+        Role::CheckBox => say("aria-checked", tri()),
+        Role::Switch | Role::RadioButton | Role::MenuItemRadio => say("aria-checked", on.to_string()),
+        Role::MenuItem if node.on.is_some() || node.mixed => say("aria-checked", tri()),
+        Role::Button if node.on.is_some() || node.mixed => say("aria-pressed", tri()),
         Role::Tab | Role::Row => say("aria-selected", on.to_string()),
         Role::TableRow | Role::TreeItem if node.on.is_some() => say("aria-selected", on.to_string()),
         Role::Fold | Role::ComboBox | Role::Submenu => say("aria-expanded", on.to_string()),
@@ -353,5 +355,16 @@ mod tests {
         let sent = mirror.update(&nodes, &[]).unwrap();
         assert!(sent.contains(&format!("\"focus\":\"{:x}\"", focused.id)), "{sent}");
         assert_eq!(mirror.update(&nodes, &[]), None);
+    }
+
+    #[test]
+    fn mixed_controls_emit_aria_mixed_states() {
+        let rect = crate::geom::rect(0.0, 0.0, 10.0, 10.0);
+        let mixed = |role| AccessNode { mixed: true, ..AccessNode::plain(1, role, "All".into(), rect, None) };
+        assert_eq!((role_of(&mixed(Role::CheckBox)), states_of(&mixed(Role::CheckBox))), ("checkbox", vec![("aria-checked", "mixed".into())]));
+        assert_eq!((role_of(&mixed(Role::MenuItem)), states_of(&mixed(Role::MenuItem))), ("menuitemcheckbox", vec![("aria-checked", "mixed".into())]));
+        assert_eq!((role_of(&mixed(Role::Button)), states_of(&mixed(Role::Button))), ("button", vec![("aria-pressed", "mixed".into())]));
+        // Switch, radio and menuitemradio remain strictly boolean per WAI-ARIA 1.2.
+        assert_eq!(states_of(&mixed(Role::Switch)), [("aria-checked", "false".into())]);
     }
 }

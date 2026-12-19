@@ -149,6 +149,17 @@ impl Role {
     }
 }
 
+/// A checkable element's tri-state value: off, on, or mixed (indeterminate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckState {
+    /// Unchecked.
+    Off,
+    /// Checked.
+    On,
+    /// Partially checked or mixed (indeterminate).
+    Mixed,
+}
+
 /// One element of the window, as told to a screen reader.
 #[derive(Clone, Debug)]
 pub struct AccessNode {
@@ -167,6 +178,9 @@ pub struct AccessNode {
     /// Whether it is on, selected or expanded, for roles that can be. (For a tree: whether
     /// multiple selection is allowed.)
     pub on: Option<bool>,
+    /// Whether a check box, toggle button or checkable menu item is in a mixed (indeterminate)
+    /// state.
+    pub mixed: bool,
     /// For a tree item with children: whether they show. (None for one without.)
     pub expanded: Option<bool>,
     /// For a tree item, its depth, 1 at the top. For a document heading, its level, 1 for the
@@ -267,7 +281,7 @@ impl PartialEq for AccessNode {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
             && self.role == other.role
-            && [self.focused, self.enabled, self.visible] == [other.focused, other.enabled, other.visible]
+            && [self.focused, self.enabled, self.visible, self.mixed] == [other.focused, other.enabled, other.visible, other.mixed]
             && [self.level, self.at, self.text_box] == [other.level, other.at, other.text_box]
             && self.step == other.step
             && [self.on, self.expanded, self.sorted] == [other.on, other.expanded, other.sorted]
@@ -304,6 +318,7 @@ pub(crate) struct Note {
     at: u32,
     role: Role,
     on: Option<bool>,
+    mixed: bool,
     /// For a tree item: whether its children show, and its depth.
     expanded: Option<bool>,
     level: u32,
@@ -335,6 +350,7 @@ impl Note {
             at,
             role,
             on: None,
+            mixed: false,
             expanded: None,
             level: 0,
             joined: false,
@@ -368,6 +384,7 @@ impl AccessNode {
             shortcut: String::new(),
             description: String::new(),
             on: None,
+            mixed: false,
             expanded: None,
             level: 0,
             value_range: None,
@@ -389,6 +406,13 @@ impl AccessNode {
             text_rect: Rect::default(),
             selected_rows: Vec::new(),
         }
+    }
+
+    /// A checkable element's tri-state value: [`CheckState::Mixed`] when [`mixed`](Self::mixed)
+    /// is true, else [`CheckState::On`] or [`CheckState::Off`] from [`on`](Self::on), or `None`
+    /// when neither applies.
+    pub fn check_state(&self) -> Option<CheckState> {
+        if self.mixed { Some(CheckState::Mixed) } else { self.on.map(|on| if on { CheckState::On } else { CheckState::Off }) }
     }
 
     /// Whether a reader reads its text by line and letter: a text box, plain text, a heading,
@@ -576,12 +600,12 @@ impl AccessNode {
         }
     }
     /// Whether what it opens shows: a combo box's list, a disclosure's content, a tree item's
-    /// children. None for something that opens nothing.
+    /// or expandable table row's children. None for something that opens nothing.
     #[cfg(windows)]
     pub(crate) fn unfolded(&self) -> Option<bool> {
         match self.role {
             Role::Fold | Role::ComboBox => Some(self.on == Some(true)),
-            Role::TreeItem => self.expanded,
+            Role::TreeItem | Role::TableRow => self.expanded,
             _ => None,
         }
     }
@@ -767,6 +791,10 @@ fn merged_note(notes: &[Note], at: u32) -> Option<Note> {
         (merged.role, merged.name, merged.value, merged.shortcut) = (later.role, or_was(later.name, merged.name), or_was(later.value, merged.value), or_was(later.shortcut, merged.shortcut));
         merged.description = or_was(later.description, merged.description);
         (merged.on, merged.expanded, merged.value_range) = (later.on.or(merged.on), later.expanded.or(merged.expanded), later.value_range.or(merged.value_range));
+        merged.mixed = later.mixed || (merged.mixed && later.on.is_none());
+        if later.mixed {
+            merged.on = None;
+        }
         (merged.position, merged.caret, merged.grid) = (later.position.or(merged.position), later.caret.or(merged.caret), later.grid.or(merged.grid));
         (merged.row, merged.sorted) = (later.row.or(merged.row), later.sorted.or(merged.sorted));
         merged.level = if later.level > 0 { later.level } else { merged.level };
@@ -1075,7 +1103,7 @@ impl<'a> NodeBuilder<'a> {
             set_str(&mut node.value, value);
             set_str(&mut node.shortcut, self.words_of(note.shortcut));
             set_str(&mut node.description, self.words_of(note.description));
-            (node.on, node.expanded, node.level) = (note.on, note.expanded, note.level);
+            (node.on, node.mixed, node.expanded, node.level) = (note.on, note.mixed, note.expanded, note.level);
             (node.value_range, node.step, node.grid, node.sorted, node.caret, node.enabled) = (note.value_range, note.step, note.grid, note.sorted, note.caret, note.enabled);
             node.misspelled = misspellings(self.spelling, role, id, value);
         }
@@ -1559,6 +1587,15 @@ impl Ui {
         let at = self.tree.specs.iter().rposition(|spec| spec.id == of.id).map(|at| at as u32);
         if let Some(note) = self.notes.iter_mut().rev().find(|note| Some(note.at) == at && note.role == Role::TextBox) {
             note.on = Some(open);
+        }
+    }
+    /// Adds to the last told element: it is in a mixed (indeterminate) state, neither checked
+    /// nor unchecked (a tri-state check box, toggle button or checkable menu item).
+    pub fn tell_mixed(&mut self) {
+        if let Some(note) = self.last_note_mut() {
+            (note.mixed, note.on) = (true, None);
+            #[cfg(windows)]
+            crate::uia::register_role(note.role, Some(false));
         }
     }
     /// Adds to the last told element: it is the `nth` of `count`, from 1. (A long list's row,
@@ -2352,5 +2389,26 @@ mod tests {
         let text = "a\u{1f600}b\u{e9}";
         assert_eq!([0, 1, 2, 3, 4].map(|letters| units_before(text, letters)), [0, 1, 3, 4, 5]);
         assert_eq!([0, 1, 2, 3, 4, 5, 9].map(|unit| letter_at_unit(text, unit)), [0, 1, 1, 2, 3, 4, 4]);
+    }
+
+    #[test]
+    fn tell_mixed_and_merged_notes_track_check_state() {
+        let mut trial = Trial::new((), |_, ui| {
+            let b = ui.button("Format");
+            ui.tell(&b, Role::Button, None, "");
+            ui.tell_mixed();
+            // A later note that only renames preserves mixed state.
+            ui.tell(&b, Role::Button, None, "Bold");
+            let c = ui.button("Reset");
+            ui.tell(&c, Role::CheckBox, Some(false), "Case");
+            ui.tell_mixed();
+            // A later note with an explicit `on` clears mixed state.
+            ui.tell(&c, Role::CheckBox, Some(true), "");
+        });
+        trial.run();
+        let bold = trial.find(Role::Button, "Bold");
+        assert_eq!((bold.on, bold.mixed, bold.check_state()), (None, true, Some(CheckState::Mixed)));
+        let case = trial.find(Role::CheckBox, "Case");
+        assert_eq!((case.on, case.mixed, case.check_state()), (Some(true), false, Some(CheckState::On)));
     }
 }

@@ -426,6 +426,7 @@ impl Frame {
 /// A custom shadow around or inside a box: colour, offset, blur reach, spread, and whether it
 /// sits inside the box (`inset`). Pass to [`El::shadow_with`](crate::El::shadow_with).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Shadow {
     /// Shadow colour, alpha included.
     pub color: Color,
@@ -458,6 +459,16 @@ impl Shadow {
     /// An inner shadow drawn inside the box's edges.
     pub fn inset(blur: f32, color: Color) -> Self {
         Shadow { color, offset: [0.0, 0.0], blur, spread: 0.0, inset: true }
+    }
+    /// Sets the horizontal and vertical shift from the box, in units.
+    pub const fn offset(mut self, x: f32, y: f32) -> Self {
+        self.offset = [x, y];
+        self
+    }
+    /// Sets the expansion (positive) or contraction (negative) in units before blurring.
+    pub const fn spread(mut self, spread: f32) -> Self {
+        self.spread = spread;
+        self
     }
     /// Conservative outer reach beyond the box's edges, in units (0 for an inset shadow).
     #[inline]

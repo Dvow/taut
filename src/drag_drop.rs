@@ -169,6 +169,18 @@ impl Ui {
         self.row().pad((8.0, 4.0)).fill(t.raised).border(t.line_strong, 1.0).radius(6.0).shadow(10.0).open();
         true
     }
+    /// Runs `body` inside [`drag_source`](Self::drag_source) while `from` is being dragged,
+    /// closing it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn drag_source_with<R>(&mut self, from: &Response, what: u64, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.drag_source(from, what) {
+            return None;
+        }
+        let out = body(self);
+        self.close();
+        Some(out)
+    }
 
     /// Lets a drag from box `from` leave the window for another program: dragged past the
     /// window's edge (or over a window lying on it), it is `what` to whatever is under the

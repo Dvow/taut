@@ -190,8 +190,9 @@ impl Ui {
 
     /// A stepper: a task's steps along a line. Done steps have a tick and can be clicked to go
     /// back; the current one is marked; later ones are muted. `step` is the current index;
-    /// going back sets it, and `changed` is set. (Short of room, names shrink, others' first.
-    /// Going forward is the app's own button.)
+    /// going back sets it, and `changed` is set. Automatically schedules a same-run
+    /// [`Ui::rerun`] when [`Response::changed`] is set. (Short of room, names shrink, others'
+    /// first. Going forward is the app's own button.)
     pub fn steps(&mut self, step: &mut usize, names: &[&str]) -> Response {
         let (t, at, enabled) = (self.theme, *step, self.enabled);
         let mut all = self.row().w(Length::Grow(1.0)).gap(8.0).open();
@@ -289,7 +290,8 @@ impl Ui {
     /// A tag input: Enter or a comma turns the text before it into a tag; a tag goes with its
     /// remove button, or Delete while focused. Backspace in the empty box focuses the last tag,
     /// and again removes it. `tags` are the tags, `text` what is being typed; `hint` is the
-    /// placeholder, and the screen reader name. `changed` is set when the tags change.
+    /// placeholder, and the screen reader name. `changed` is set when the tags change, and a
+    /// same-run [`Ui::rerun`] is scheduled automatically when [`Response::changed`] is set.
     /// (Duplicates are not added.)
     pub fn tag_input(&mut self, tags: &mut Vec<String>, text: &mut String, hint: &str) -> Response {
         let mut all = self.column().gap(6.0).open();
@@ -337,7 +339,8 @@ impl Ui {
 
     /// A star rating: `value` from 0 to `stars`, in steps of `step` (1 for whole stars, 0.5 for
     /// halves). Hover previews a click; clicking the current value resets to zero. Arrows step,
-    /// Home/End to none and all; screen readers get a slider. `changed` is set on change.
+    /// Home/End to none and all; screen readers get a slider. `changed` is set on change, and a
+    /// same-run [`Ui::rerun`] is scheduled automatically when [`Response::changed`] is set.
     pub fn rating(&mut self, value: &mut f32, stars: u8, step: f32) -> Response {
         let (t, was, most, step) = (self.theme, *value, stars as f32, step.clamp(0.05, 1.0));
         let mut state = self.interact(self.next_id());
@@ -390,7 +393,8 @@ impl Ui {
 
     /// Pagination: first and previous buttons, page numbers around the current one (first and
     /// last always, "…" for gaps), next and last buttons. `page` is the current page from 0 of
-    /// `count`; a click sets it, and `changed` is set. Short of room, fewer numbers show.
+    /// `count`; a click sets it, and `changed` is set. Automatically schedules a same-run
+    /// [`Ui::rerun`] when [`Response::changed`] is set. Short of room, fewer numbers show.
     /// Screen readers get the numbers as tabs.
     pub fn pagination(&mut self, page: &mut usize, count: usize) -> Response {
         let (t, words, last) = (self.theme, self.widget_words, count.saturating_sub(1));
@@ -500,7 +504,8 @@ impl Ui {
 
     /// A search box: a magnifier before the text and, while there is text, a clear button after
     /// it; Escape clears too (and, when empty, passes on to a dialog's Escape). `changed` is
-    /// set when the text changes, so the app searches again.
+    /// set when the text changes, so the app searches again, and a same-run [`Ui::rerun`] is
+    /// scheduled automatically when [`Response::changed`] is set.
     pub fn search(&mut self, text: &mut String, hint: &str) -> Response {
         let t = self.theme;
         self.el().flow(Flow::Stack).w(Length::Grow(1.0)).open();
@@ -561,6 +566,15 @@ impl Ui {
         self.tell(&state, Role::Group, None, "");
         state
     }
+    /// Runs `body` inside a [`card`](Self::card) and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn card_with(&mut self, body: impl FnOnce(&mut Self)) -> Response {
+        let response = self.card();
+        body(self);
+        self.close();
+        response
+    }
 
     /// Opens a banner across the page: `text` with an icon, coloured by `tone`, and a close
     /// button. The app's own buttons may follow inside (an action on the message); then
@@ -594,6 +608,15 @@ impl Ui {
         self.el().icon(mark, 16.0, ink).show();
         self.el().text(text, t.font, t.text).wrap().w(Length::Grow(1.0)).show();
         Response { clicked: cross.clicked, ..whole }
+    }
+    /// Runs `body` inside a [`banner`](Self::banner) and closes it automatically.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn banner_with(&mut self, tone: Severity, text: &str, body: impl FnOnce(&mut Self)) -> Response {
+        let response = self.banner(tone, text);
+        body(self);
+        self.close();
+        response
     }
 
     /// Keyboard keys, each in a small box: `"Ctrl+S"` shows Ctrl and S. (`"Ctrl++"` is Ctrl and

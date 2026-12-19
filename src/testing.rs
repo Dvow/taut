@@ -69,6 +69,15 @@ type Tells<A> = Box<dyn FnMut(&mut A, Duration)>;
 /// number.
 static FAILED: AtomicUsize = AtomicUsize::new(0);
 
+/// A tracked secondary window inside a [`Trial`].
+struct SecondTrial {
+    id: Id,
+    title: String,
+    screen: Surface,
+    pointer: Point,
+    pressed: Option<(Duration, Point)>,
+}
+
 /// An app in a headless window: its state, its interface, and the window's image. Steps are
 /// taken through its methods; the app state is read between them.
 pub struct Trial<A> {
@@ -87,12 +96,14 @@ pub struct Trial<A> {
     pointer: Point,
     /// When and where the left button last went down.
     pressed: Option<(Duration, Point)>,
+    /// Open secondary windows tracked alongside the main window.
+    windows: Vec<SecondTrial>,
 }
 
 impl<A> std::fmt::Debug for Trial<A> {
     /// Its interface, image and clock; not the app (which need not implement `Debug`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Trial").field("ui", &self.ui).field("screen", &self.screen).field("passes", &self.passes).field("now", &self.now).finish_non_exhaustive()
+        f.debug_struct("Trial").field("ui", &self.ui).field("screen", &self.screen).field("passes", &self.passes).field("now", &self.now).field("windows", &self.windows.len()).finish_non_exhaustive()
     }
 }
 
@@ -105,7 +116,7 @@ impl<A> Trial<A> {
         ui.set_screen_reader(true);
         ui.resize(Size { w: 640.0, h: 480.0 }, 1.0);
         let screen = Surface::draw(&mut ui, 64);
-        let mut trial = Trial { app, ui, screen, passes: 0, describe: Box::new(describe), clock: None, now: Duration::ZERO, pointer: pt(-1.0, -1.0), pressed: None };
+        let mut trial = Trial { app, ui, screen, passes: 0, describe: Box::new(describe), clock: None, now: Duration::ZERO, pointer: pt(-1.0, -1.0), pressed: None, windows: Vec::new() };
         trial.run();
         trial
     }
@@ -122,6 +133,34 @@ impl<A> Trial<A> {
     /// 1.5), and runs.
     pub fn resize(&mut self, width: f32, height: f32, scale: f32) {
         self.ui.resize(Size { w: width, h: height }, scale);
+        self.run();
+    }
+
+    /// Titles of the currently open secondary windows, in description order.
+    pub fn windows(&self) -> Vec<&str> {
+        self.windows.iter().map(|sec| sec.title.as_str()).collect()
+    }
+    /// Whether a secondary window with this title is currently open.
+    pub fn has_window(&self, title: &str) -> bool {
+        self.windows.iter().any(|sec| sec.title == title)
+    }
+    /// Returns a handle for inspecting and driving the open secondary window with this title.
+    /// Panics, listing currently open secondary windows, if none matches.
+    pub fn window(&mut self, title: &str) -> WindowTrial<'_, A> {
+        let Some(sec) = self.windows.iter().find(|sec| sec.title == title) else {
+            panic!("no open window called {title:?}; open windows: {:?}", self.windows());
+        };
+        let (id, title) = (sec.id, sec.title.clone());
+        WindowTrial { trial: self, id, title }
+    }
+    /// Whether the main window is currently blocked from user input by an open modal dialog
+    /// window ([`SecondWindow::dialog`](crate::SecondWindow::dialog)).
+    pub fn is_blocked(&self) -> bool {
+        self.ui.window_blocked(0)
+    }
+    /// Requests that the main window close (as if its close button was clicked) and runs.
+    pub fn request_close(&mut self) {
+        self.ui.request_close();
         self.run();
     }
 
@@ -143,11 +182,13 @@ impl<A> Trial<A> {
         if afresh.pixels != self.screen.pixels {
             let [left, top, right, bottom] = differs(self.screen.width, &self.screen.pixels, &afresh.pixels);
             let what = format!("drawing only what changed ({changed:?}) left the window different from drawing all of it, in pixels {left}..{right} across and {top}..{bottom} down");
-            self.fail(&what, ["stale-shown", "stale-afresh"], &afresh);
+            fail_surface(&self.screen, &what, ["stale-shown", "stale-afresh"], &afresh);
         }
+        self.sync_windows();
         // Run once more with nothing new: it must change nothing. Where it does, the app
         // changed its state after being described, and a window would show the stale image
         // until something else happened.
+        let (app, describe) = (&mut self.app, &mut self.describe);
         let again = self.ui.run(&mut |ui| describe(app, ui));
         if !again.is_empty() {
             let what = format!(
@@ -155,21 +196,50 @@ impl<A> Trial<A> {
                 self.passes
             );
             let after = Surface::draw(&mut self.ui, 64);
-            self.fail(&what, ["unsettled-shown", "unsettled-after"], &after);
+            fail_surface(&self.screen, &what, ["unsettled-shown", "unsettled-after"], &after);
         }
+        self.check_windows_settled();
         changed
     }
 
-    /// Fails, reporting `what` went wrong, with the image as shown and as it should be saved
-    /// under these names for inspection.
-    fn fail(&self, what: &str, names: [&str; 2], other: &Surface) -> ! {
-        // (Named by process and their own number: two tests failing at once, in one process or
-        // two, do not overwrite each other's images.)
-        let (folder, number) = (std::env::temp_dir().join("taut-trial"), FAILED.fetch_add(1, Ordering::Relaxed));
-        let [shown, should] = names.map(|name| folder.join(format!("{}-{number}-{name}.png", std::process::id())));
-        let saved = std::fs::create_dir_all(&folder).and(std::fs::write(&shown, self.screen.to_png())).and(std::fs::write(&should, other.to_png()));
-        let pictures = saved.map_or_else(|why| format!("(the pictures could not be saved: {why})"), |_| format!("as shown: {}, as it should be: {}", shown.display(), should.display()));
-        panic!("{what}; {pictures}");
+    /// Synchronizes tracked secondary window surfaces with live secondary windows, checking
+    /// partial-vs-full redraw parity on every already-open secondary window.
+    fn sync_windows(&mut self) {
+        let live: Vec<(Id, String)> = self.ui.windows().map(|(id, title, _)| (id, title.to_string())).collect();
+        self.windows.retain(|sec| live.iter().any(|(id, _)| *id == sec.id));
+        for (id, title) in live {
+            self.sync_one_window(id, title);
+        }
+    }
+
+    fn sync_one_window(&mut self, id: Id, title: String) {
+        let Trial { ui, windows, .. } = self;
+        if let Some(sec) = windows.iter_mut().find(|w| w.id == id) {
+            sec.title = title;
+            let (w_changed, afresh) = ui.in_window(id, |ui| redraw_and_fresh(&mut sec.screen, ui)).expect("live second window exists");
+            if afresh.pixels != sec.screen.pixels {
+                let [left, top, right, bottom] = differs(sec.screen.width, &sec.screen.pixels, &afresh.pixels);
+                let what = format!("drawing only what changed ({w_changed:?}) left window {:?} different from drawing all of it, in pixels {left}..{right} across and {top}..{bottom} down", sec.title);
+                fail_surface(&sec.screen, &what, ["stale-shown", "stale-afresh"], &afresh);
+            }
+            return;
+        }
+        let screen = ui.in_window(id, draw_initial).expect("live second window exists");
+        windows.push(SecondTrial { id, title, screen, pointer: pt(-1.0, -1.0), pressed: None });
+    }
+
+    /// Verifies no secondary window changed during the no-op stability pass.
+    fn check_windows_settled(&mut self) {
+        let Trial { ui, windows, passes, .. } = self;
+        for sec in windows.iter() {
+            let Some(w_again) = ui.in_window(sec.id, Ui::changed).filter(|r| !r.is_empty()) else { continue };
+            let what = format!(
+                "window {:?} changed in {w_again:?} when it was run again with nothing new: what the app keeps was changed after the part that shows it was described, so a window would show it as it was until something else happens. Say `ui.rerun()` where it changes. (The app was described {} times in that run; a run describes it eight times at most.)",
+                sec.title, *passes
+            );
+            let after = ui.in_window(sec.id, |ui| Surface::draw(ui, 64)).expect("live second window exists");
+            fail_surface(&sec.screen, &what, ["unsettled-shown", "unsettled-after"], &after);
+        }
     }
 
     /// Lets so much time pass with nothing done: the interface runs whenever it asked to be
@@ -191,16 +261,107 @@ impl<A> Trial<A> {
     /// An event the window receives, one hand step after the last: the interface runs if it
     /// says anything changed. (The other methods are built from these.)
     pub fn event(&mut self, event: Event) {
+        self.event_in(None, event);
+    }
+
+    /// Delivers `event` to the main window (`None`) or secondary window `Some(id)`, dropping user
+    /// input cleanly while that window is blocked by a modal dialog.
+    fn event_in(&mut self, target: Option<Id>, event: Event) {
         self.wait(STEP);
-        if self.ui.event(event) {
+        if is_user_input(&event) && self.ui.window_blocked(target.unwrap_or(0)) {
+            return;
+        }
+        let changed = match target {
+            None => self.ui.event(event),
+            Some(id) => self.ui.in_window(id, |ui| ui.event(event)).unwrap_or(false),
+        };
+        if changed {
             self.run();
         }
     }
 
+    fn pointer_of(&self, target: Option<Id>) -> Point {
+        match target {
+            None => self.pointer,
+            Some(id) => self.windows.iter().find(|w| w.id == id).map_or(pt(-1.0, -1.0), |w| w.pointer),
+        }
+    }
+    fn set_pointer(&mut self, target: Option<Id>, at: Point) {
+        let Some(id) = target else {
+            self.pointer = at;
+            return;
+        };
+        if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+            w.pointer = at;
+        }
+    }
+    fn pressed_of(&self, target: Option<Id>) -> Option<(Duration, Point)> {
+        match target {
+            None => self.pressed,
+            Some(id) => self.windows.iter().find(|w| w.id == id).and_then(|w| w.pressed),
+        }
+    }
+    fn set_pressed(&mut self, target: Option<Id>, value: Option<(Duration, Point)>) {
+        let Some(id) = target else {
+            self.pressed = value;
+            return;
+        };
+        if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+            w.pressed = value;
+        }
+    }
+
+    fn move_to_in(&mut self, target: Option<Id>, at: Point) {
+        self.set_pointer(target, at);
+        self.event_in(target, Event::Move(at));
+    }
+    fn click_with_in(&mut self, target: Option<Id>, at: Point, button: Button, mods: Mods) {
+        // (The press is two steps from now: after the move to `at`.)
+        let press = self.now + STEP * 2;
+        let soon = self.pressed_of(target).filter(|(when, last)| press < *when + DOUBLE_CLICK && (at.x - last.x).abs() < 4.0 && (at.y - last.y).abs() < 4.0);
+        if let Some((when, _)) = soon.filter(|_| button == Button::Left) {
+            self.wait(when + DOUBLE_CLICK - press);
+        }
+        self.move_to_in(target, at);
+        self.press_and_let_go_in(target, button, mods);
+    }
+    fn double_click_in(&mut self, target: Option<Id>, at: Point) {
+        self.click_with_in(target, at, Button::Left, Mods::NONE);
+        self.press_and_let_go_in(target, Button::Left, Mods::NONE);
+    }
+    fn press_and_let_go_in(&mut self, target: Option<Id>, button: Button, mods: Mods) {
+        let next = (button == Button::Left).then_some((self.now + STEP, self.pointer_of(target))).or_else(|| self.pressed_of(target));
+        self.set_pressed(target, next);
+        self.event_in(target, Event::Press(button, mods));
+        self.event_in(target, Event::Release(button));
+    }
+    fn drag_in(&mut self, target: Option<Id>, from: Point, to: Point) {
+        self.move_to_in(target, from);
+        self.set_pressed(target, Some((self.now + STEP, from)));
+        self.event_in(target, Event::Press(Button::Left, Mods::NONE));
+        for step in 1..=DRAG_MOVES {
+            let along = step as f32 / DRAG_MOVES as f32;
+            self.move_to_in(target, pt(from.x + (to.x - from.x) * along, from.y + (to.y - from.y) * along));
+        }
+        self.event_in(target, Event::Release(Button::Left));
+    }
+    fn wheel_in(&mut self, target: Option<Id>, at: Point, across: f32, down: f32) {
+        self.move_to_in(target, at);
+        self.event_in(target, Event::Wheel(across, down));
+    }
+    fn drop_files_in(&mut self, target: Option<Id>, at: Point, files: &[PathBuf]) {
+        self.event_in(target, Event::FilesHovered(true));
+        self.move_to_in(target, at);
+        self.event_in(target, Event::FilesDropped(files.to_vec()));
+    }
+    fn key_in(&mut self, target: Option<Id>, written: &str) {
+        let Some((key, mods)) = parse_keys(written) else { panic!("{written:?} names no key") };
+        self.event_in(target, Event::Key(key, mods));
+    }
+
     /// Moves the pointer to `at`, in units from the window's top-left.
     pub fn move_to(&mut self, at: Point) {
-        self.pointer = at;
-        self.event(Event::Move(at));
+        self.move_to_in(None, at);
     }
     /// A left click at `at`.
     pub fn click(&mut self, at: Point) {
@@ -214,59 +375,35 @@ impl<A> Trial<A> {
     /// select a range). Two consecutive clicks at one spot stay two clicks: the second waits
     /// until the first is too old for a double click.
     pub fn click_with(&mut self, at: Point, button: Button, mods: Mods) {
-        // (The press is two steps from now: after the move to `at`.)
-        let press = self.now + STEP * 2;
-        let soon = self.pressed.filter(|(when, last)| press < *when + DOUBLE_CLICK && (at.x - last.x).abs() < 4.0 && (at.y - last.y).abs() < 4.0);
-        if let Some((when, _)) = soon.filter(|_| button == Button::Left) {
-            self.wait(when + DOUBLE_CLICK - press);
-        }
-        self.move_to(at);
-        self.press_and_let_go(button, mods);
+        self.click_with_in(None, at, button, mods);
     }
     /// A left double click at `at`, as fast as a hand does it.
     pub fn double_click(&mut self, at: Point) {
-        self.click(at);
-        self.press_and_let_go(Button::Left, Mods::NONE);
-    }
-    fn press_and_let_go(&mut self, button: Button, mods: Mods) {
-        self.pressed = (button == Button::Left).then_some((self.now + STEP, self.pointer)).or(self.pressed);
-        self.event(Event::Press(button, mods));
-        self.event(Event::Release(button));
+        self.double_click_in(None, at);
     }
     /// The left button goes down at `from`, the pointer moves to `to` in a few steps, and the
     /// button is released there.
     pub fn drag(&mut self, from: Point, to: Point) {
-        self.move_to(from);
-        self.pressed = Some((self.now + STEP, from));
-        self.event(Event::Press(Button::Left, Mods::NONE));
-        for step in 1..=DRAG_MOVES {
-            let along = step as f32 / DRAG_MOVES as f32;
-            self.move_to(pt(from.x + (to.x - from.x) * along, from.y + (to.y - from.y) * along));
-        }
-        self.event(Event::Release(Button::Left));
+        self.drag_in(None, from, to);
     }
     /// Scrolls the wheel with the pointer at `at`: so many units across and down (a usual wheel
     /// notch is about 40 down).
     pub fn wheel(&mut self, at: Point, across: f32, down: f32) {
-        self.move_to(at);
-        self.event(Event::Wheel(across, down));
+        self.wheel_in(None, at, across, down);
     }
     /// Files from another program are dragged over the window and dropped at `at`.
     pub fn drop_files(&mut self, at: Point, files: &[PathBuf]) {
-        self.event(Event::FilesHovered(true));
-        self.move_to(at);
-        self.event(Event::FilesDropped(files.to_vec()));
+        self.drop_files_in(None, at, files);
     }
 
     /// Types text at the keyboard focus.
     pub fn type_text(&mut self, text: &str) {
-        self.event(Event::Text(text.into()));
+        self.event_in(None, Event::Text(text.into()));
     }
     /// Presses a key, as menus write it: "Enter", "Ctrl+S", "Shift+Tab", "F2", "Down". (A typed
     /// letter is text: [`type_text`](Self::type_text). Panics on text naming no key.)
     pub fn key(&mut self, written: &str) {
-        let Some((key, mods)) = parse_keys(written) else { panic!("{written:?} names no key") };
-        self.event(Event::Key(key, mods));
+        self.key_in(None, written);
     }
 
     /// Everything visible in the window, as screen readers are told now: each element's role,
@@ -284,70 +421,22 @@ impl<A> Trial<A> {
     /// The element of this role named `name` (by its text, or its part's name: a text box by
     /// its placeholder). Fails, listing everything there is, when none exists.
     pub fn find(&self, role: Role, name: &str) -> &AccessNode {
-        &self.visible_access_nodes()[self.place_of(role, name)]
-    }
-    /// The index in `visible_access_nodes` of the element of this role named `name`.
-    fn place_of(&self, role: Role, name: &str) -> usize {
-        let found = self.visible_access_nodes().iter().position(|node| node.role == role && node.name == name);
-        found.unwrap_or_else(|| panic!("nothing in the window is a {role:?} called {name:?}; what there is:\n{}", self.dump()))
+        find_in(&self.ui, "the window", role, name)
     }
     /// Whether an element of this role named `name` exists.
     pub fn has(&self, role: Role, name: &str) -> bool {
-        self.visible_access_nodes().iter().any(|node| node.role == role && node.name == name)
+        has_in(&self.ui, role, name)
     }
     /// Everything in the window, a line each: what a test reports when it finds nothing.
     pub fn dump(&self) -> String {
-        let line = |node: &AccessNode| {
-            let value = if node.value.is_empty() { String::new() } else { format!(" = {:?}", node.value) };
-            let on = node.on.map_or("", |on| if on { " (on)" } else { " (off)" });
-            format!("  {:?} {:?}{value}{on}", node.role, node.name)
-        };
-        self.visible_access_nodes().iter().map(line).collect::<Vec<_>>().join("\n")
+        dump_in(&self.ui)
     }
     /// Where a click on the element of this role named `name` lands: the centre of its visible
     /// part, where nothing covers it (a corner notice, a panel); else the uncovered point
     /// nearest the centre. Fails when no part is visible, or all of its visible part is
     /// covered, saying by what.
     pub fn center_of(&self, role: Role, name: &str) -> Point {
-        let node = &self.visible_access_nodes()[self.place_of(role, name)];
-        let seen = node.seen.intersect(rect(0.0, 0.0, self.ui.size().w, self.ui.size().h));
-        if seen.is_empty() {
-            panic!("the {role:?} called {name:?} is not in view: it lies at {:?}", node.rect);
-        }
-        // The candidate points, from the centre out: on a grid over its visible part, at most
-        // 33×33, never closer than a unit apart.
-        let middle = pt(seen.x + seen.w / 2.0, seen.y + seen.h / 2.0);
-        if self.over(node.at, middle).is_none() {
-            return middle;
-        }
-        let steps = [seen.w, seen.h].map(|side| (side as usize).clamp(1, 32));
-        let mut places: Vec<Point> =
-            (0..=steps[0]).flat_map(|x| (0..=steps[1]).map(move |y| (x, y))).map(|(x, y)| pt(seen.x + seen.w * x as f32 / steps[0] as f32, seen.y + seen.h * y as f32 / steps[1] as f32)).collect();
-        places.retain(|place| seen.contains(*place));
-        let far = |place: &Point| (place.x - middle.x).powi(2) + (place.y - middle.y).powi(2);
-        let free = places.iter().filter(|place| self.over(node.at, **place).is_none()).min_by(|a, b| far(a).total_cmp(&far(b)));
-        free.copied().unwrap_or_else(|| {
-            panic!("the {role:?} called {name:?} is covered where it shows, in {seen:?}: {} lies over it", self.over(node.at, middle).map_or(String::new(), |cover| self.named(cover)))
-        })
-    }
-    /// What takes a click at `at` that box `of` would not: the topmost pointer-sensing box
-    /// there that is neither the box, nor inside it, nor one of its ancestors. (Its id.)
-    fn over(&self, of: u32, at: Point) -> Option<Id> {
-        let (tree, top) = (&self.ui.tree, self.ui.visible_boxes.hits.iter().rev().find(|(_, seen)| seen.contains(at))?.0);
-        let mine = |box_at: usize| box_at >= of as usize && box_at < tree.specs[of as usize].end as usize || box_at < of as usize && tree.specs[box_at].end > of;
-        let found = tree.specs.iter().position(|spec| spec.id == top);
-        found.is_none_or(|box_at| !mine(box_at)).then_some(top)
-    }
-    /// A pointer-sensing box described by id, as a test reports it: the innermost screen reader
-    /// element it is or is inside; a scroll bar; or failing these, its id.
-    fn named(&self, id: Id) -> String {
-        let (tree, nodes) = (&self.ui.tree, self.access_nodes());
-        let Some(at) = tree.specs.iter().position(|spec| spec.id == id) else {
-            let bar = tree.specs.iter().find(|spec| [0, 1].iter().any(|axis| crate::paint::bar_id(spec.id, *axis) == id));
-            return bar.map_or(format!("a box that takes the pointer (id {id:x})"), |spec| format!("the scroll bar of the box {:x}", spec.id));
-        };
-        let around = nodes.iter().rev().find(|thing| thing.at as usize <= at && tree.specs[thing.at as usize].end as usize > at);
-        around.map_or(format!("a box that takes the pointer (id {id:x})"), |thing| format!("the {:?} called {:?}", thing.role, thing.name))
+        center_of_in(&self.ui, "the window", role, name)
     }
     /// Clicks the element of this role named `name`, at its visible centre, or as near as
     /// nothing covers (see `spot`).
@@ -365,36 +454,299 @@ impl<A> Trial<A> {
 
     /// Saves the window's current image as a PNG file, for inspection.
     pub fn save_png(&self, file: impl AsRef<Path>) {
-        let file = file.as_ref();
-        if let Some(folder) = file.parent() {
-            std::fs::create_dir_all(folder).unwrap_or_else(|why| panic!("{} could not be made: {why}", folder.display()));
-        }
-        std::fs::write(file, self.screen.to_png()).unwrap_or_else(|why| panic!("{} could not be written: {why}", file.display()));
+        save_png_surface(&self.screen, file.as_ref());
     }
     /// Compares the window's current image with the PNG at `file`, pixel for pixel. Where none
     /// exists yet, this one is saved there as the reference. Where they differ, this one is
     /// saved beside it (`name.differs.png`) and the test fails, reporting how many pixels
     /// differ and where. (To accept the new image, replace the old one with it.)
     pub fn looks_like(&self, file: impl AsRef<Path>) {
-        let file = file.as_ref();
-        let differing = file.with_extension("differs.png");
-        let Some((width, saved)) = std::fs::read(file).ok().and_then(|bytes| crate::png::decode(&bytes)) else {
-            return self.save_png(file);
-        };
-        let (_, now) = crate::png::decode(&self.screen.to_png()).expect("a picture of the library's own reads back");
-        if (width, saved.len()) == (self.screen.width, now.len()) && saved == now {
-            _ = std::fs::remove_file(&differing);
-            return;
-        }
-        self.save_png(&differing);
-        let size = |width: usize, pixels: &[u32]| format!("{width} by {}", pixels.len() / width.max(1));
-        if width != self.screen.width || saved.len() != now.len() {
-            panic!("the window is {}, the picture in {} {}; this one is in {}", size(self.screen.width, &now), file.display(), size(width, &saved), differing.display());
-        }
-        let count = saved.iter().zip(&now).filter(|(a, b)| a != b).count();
-        let [left, top, right, bottom] = differs(width, &saved, &now);
-        panic!("{count} pixels differ from {}, in {left}..{right} across and {top}..{bottom} down; this picture is in {}", file.display(), differing.display());
+        looks_like_surface(&self.screen, "the window", file.as_ref());
     }
+}
+
+/// A handle for inspecting and driving an open secondary window inside a [`Trial`].
+///
+/// Obtained via [`Trial::window`]. Action methods return `&mut Self` for fluent chaining:
+/// `trial.window("Settings").fill("Port", "8080").press(Role::Button, "OK");`.
+pub struct WindowTrial<'a, A> {
+    trial: &'a mut Trial<A>,
+    id: Id,
+    title: String,
+}
+
+impl<A> std::fmt::Debug for WindowTrial<'_, A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowTrial").field("id", &self.id).field("title", &self.title).field("open", &self.is_open()).finish_non_exhaustive()
+    }
+}
+
+impl<A> WindowTrial<'_, A> {
+    fn ui(&self) -> &Ui {
+        self.trial.ui.window_ui(self.id).unwrap_or_else(|| panic!("window {:?} is no longer open", self.title))
+    }
+    fn sec(&self) -> &SecondTrial {
+        self.trial.windows.iter().find(|sec| sec.id == self.id).unwrap_or_else(|| panic!("window {:?} is no longer open", self.title))
+    }
+    fn label(&self) -> String {
+        format!("window {:?}", self.title)
+    }
+
+    /// This secondary window's title.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+    /// Whether this secondary window is still open.
+    pub fn is_open(&self) -> bool {
+        self.trial.ui.window_ui(self.id).is_some()
+    }
+    /// Whether this secondary window is blocked from user input by a modal dialog opened after it.
+    pub fn is_blocked(&self) -> bool {
+        self.trial.ui.window_blocked(self.id)
+    }
+    /// This secondary window's current client size in units.
+    pub fn size(&self) -> Size {
+        self.ui().size()
+    }
+    /// This secondary window's current rendered image.
+    pub fn screen(&self) -> &Surface {
+        &self.sec().screen
+    }
+    /// Visible accessibility nodes inside this secondary window.
+    pub fn visible_access_nodes(&self) -> &[AccessNode] {
+        self.ui().visible_access_nodes()
+    }
+    /// All accessibility nodes (visible and offscreen) inside this secondary window.
+    pub fn access_nodes(&self) -> &[AccessNode] {
+        self.ui().access_nodes()
+    }
+    /// Finds the visible element of `role` named `name` inside this secondary window.
+    pub fn find(&self, role: Role, name: &str) -> &AccessNode {
+        find_in(self.ui(), &self.label(), role, name)
+    }
+    /// Whether a visible element of `role` named `name` exists inside this secondary window.
+    pub fn has(&self, role: Role, name: &str) -> bool {
+        has_in(self.ui(), role, name)
+    }
+    /// Lists every visible element inside this secondary window, one line each.
+    pub fn dump(&self) -> String {
+        dump_in(self.ui())
+    }
+    /// Uncovered click target for the element of `role` named `name` inside this secondary window.
+    pub fn center_of(&self, role: Role, name: &str) -> Point {
+        center_of_in(self.ui(), &self.label(), role, name)
+    }
+    /// Saves this secondary window's current image as a PNG file.
+    pub fn save_png(&self, file: impl AsRef<Path>) {
+        save_png_surface(self.screen(), file.as_ref());
+    }
+    /// Compares this secondary window's current image against the PNG at `file`.
+    pub fn looks_like(&self, file: impl AsRef<Path>) {
+        looks_like_surface(self.screen(), &self.label(), file.as_ref());
+    }
+
+    /// Resizes this secondary window to `width` × `height` units at `scale`, and runs.
+    pub fn resize(&mut self, width: f32, height: f32, scale: f32) -> &mut Self {
+        self.trial.ui.in_window(self.id, |ui| ui.resize(Size { w: width, h: height }, scale));
+        self.trial.run();
+        self
+    }
+    /// Requests that this secondary window close (as if its close button was clicked) and runs.
+    pub fn request_close(&mut self) -> &mut Self {
+        self.trial.ui.in_window(self.id, Ui::request_close);
+        self.trial.run();
+        self
+    }
+    /// Advances trial time by `time`, running any scheduled wakeups.
+    pub fn wait(&mut self, time: Duration) -> &mut Self {
+        self.trial.wait(time);
+        self
+    }
+    /// Delivers an input event to this secondary window.
+    pub fn event(&mut self, event: Event) -> &mut Self {
+        self.trial.event_in(Some(self.id), event);
+        self
+    }
+    /// Moves the pointer to `at` inside this secondary window.
+    pub fn move_to(&mut self, at: Point) -> &mut Self {
+        self.trial.move_to_in(Some(self.id), at);
+        self
+    }
+    /// Left-clicks at `at` inside this secondary window.
+    pub fn click(&mut self, at: Point) -> &mut Self {
+        self.trial.click_with_in(Some(self.id), at, Button::Left, Mods::NONE);
+        self
+    }
+    /// Right-clicks at `at` inside this secondary window.
+    pub fn right_click(&mut self, at: Point) -> &mut Self {
+        self.trial.click_with_in(Some(self.id), at, Button::Right, Mods::NONE);
+        self
+    }
+    /// Clicks at `at` with `button` and `mods` inside this secondary window.
+    pub fn click_with(&mut self, at: Point, button: Button, mods: Mods) -> &mut Self {
+        self.trial.click_with_in(Some(self.id), at, button, mods);
+        self
+    }
+    /// Left double-clicks at `at` inside this secondary window.
+    pub fn double_click(&mut self, at: Point) -> &mut Self {
+        self.trial.double_click_in(Some(self.id), at);
+        self
+    }
+    /// Drags the left button from `from` to `to` inside this secondary window.
+    pub fn drag(&mut self, from: Point, to: Point) -> &mut Self {
+        self.trial.drag_in(Some(self.id), from, to);
+        self
+    }
+    /// Scrolls the mouse wheel at `at` inside this secondary window.
+    pub fn wheel(&mut self, at: Point, across: f32, down: f32) -> &mut Self {
+        self.trial.wheel_in(Some(self.id), at, across, down);
+        self
+    }
+    /// Drops `files` at `at` inside this secondary window.
+    pub fn drop_files(&mut self, at: Point, files: &[PathBuf]) -> &mut Self {
+        self.trial.drop_files_in(Some(self.id), at, files);
+        self
+    }
+    /// Types `text` into the focused widget of this secondary window.
+    pub fn type_text(&mut self, text: &str) -> &mut Self {
+        self.trial.event_in(Some(self.id), Event::Text(text.into()));
+        self
+    }
+    /// Presses a key (such as `"Enter"`, `"Ctrl+S"`, `"Tab"`) inside this secondary window.
+    pub fn key(&mut self, written: &str) -> &mut Self {
+        self.trial.key_in(Some(self.id), written);
+        self
+    }
+    /// Clicks the visible element of `role` named `name` inside this secondary window.
+    pub fn press(&mut self, role: Role, name: &str) -> &mut Self {
+        let at = self.center_of(role, name);
+        self.click(at)
+    }
+    /// Clicks the text box named `name`, selects all of it, and types `text` over it.
+    pub fn fill(&mut self, name: &str, text: &str) -> &mut Self {
+        self.press(Role::TextBox, name).key("Ctrl+A").type_text(text)
+    }
+    /// Runs `work` directly on this secondary window's [`Ui`]. Panics if the window is closed.
+    pub fn with_ui<R>(&mut self, work: impl FnOnce(&mut Ui) -> R) -> R {
+        self.trial.ui.in_window(self.id, work).unwrap_or_else(|| panic!("window {:?} is no longer open", self.title))
+    }
+}
+
+/// Whether `event` is user input blocked by a modal dialog (as opposed to window lifecycle news).
+fn is_user_input(event: &Event) -> bool {
+    !matches!(event, Event::Focused(_) | Event::Minimized(_) | Event::Leave)
+}
+
+fn draw_initial(ui: &mut Ui) -> Surface {
+    let _ = ui.changed();
+    let _ = ui.changes();
+    Surface::draw(ui, 64)
+}
+
+fn redraw_and_fresh(screen: &mut Surface, ui: &mut Ui) -> (Rect, Surface) {
+    let changed = ui.changed();
+    screen.redraw(ui, changed);
+    (changed, Surface::draw(ui, 64))
+}
+
+/// Fails, reporting `what` went wrong, with the shown and expected images saved for inspection.
+fn fail_surface(shown_surface: &Surface, what: &str, names: [&str; 2], other: &Surface) -> ! {
+    // (Named by process and their own number: two tests failing at once, in one process or
+    // two, do not overwrite each other's images.)
+    let (folder, number) = (std::env::temp_dir().join("taut-trial"), FAILED.fetch_add(1, Ordering::Relaxed));
+    let [shown, should] = names.map(|name| folder.join(format!("{}-{number}-{name}.png", std::process::id())));
+    let saved = std::fs::create_dir_all(&folder).and(std::fs::write(&shown, shown_surface.to_png())).and(std::fs::write(&should, other.to_png()));
+    let pictures = saved.map_or_else(|why| format!("(the pictures could not be saved: {why})"), |_| format!("as shown: {}, as it should be: {}", shown.display(), should.display()));
+    panic!("{what}; {pictures}");
+}
+
+fn find_in<'a>(ui: &'a Ui, label: &str, role: Role, name: &str) -> &'a AccessNode {
+    &ui.visible_access_nodes()[place_of_in(ui, label, role, name)]
+}
+
+fn place_of_in(ui: &Ui, label: &str, role: Role, name: &str) -> usize {
+    let found = ui.visible_access_nodes().iter().position(|node| node.role == role && node.name == name);
+    found.unwrap_or_else(|| panic!("nothing in {label} is a {role:?} called {name:?}; what there is:\n{}", dump_in(ui)))
+}
+
+fn has_in(ui: &Ui, role: Role, name: &str) -> bool {
+    ui.visible_access_nodes().iter().any(|node| node.role == role && node.name == name)
+}
+
+fn dump_in(ui: &Ui) -> String {
+    let line = |node: &AccessNode| {
+        let value = if node.value.is_empty() { String::new() } else { format!(" = {:?}", node.value) };
+        let on = if node.mixed { " (mixed)" } else { node.on.map_or("", |on| if on { " (on)" } else { " (off)" }) };
+        format!("  {:?} {:?}{value}{on}", node.role, node.name)
+    };
+    ui.visible_access_nodes().iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+fn center_of_in(ui: &Ui, label: &str, role: Role, name: &str) -> Point {
+    let node = &ui.visible_access_nodes()[place_of_in(ui, label, role, name)];
+    let seen = node.seen.intersect(rect(0.0, 0.0, ui.size().w, ui.size().h));
+    if seen.is_empty() {
+        panic!("the {role:?} called {name:?} is not in view: it lies at {:?}", node.rect);
+    }
+    // The candidate points, from the centre out: on a grid over its visible part, at most
+    // 33×33, never closer than a unit apart.
+    let middle = pt(seen.x + seen.w / 2.0, seen.y + seen.h / 2.0);
+    if over_in(ui, node.at, middle).is_none() {
+        return middle;
+    }
+    let steps = [seen.w, seen.h].map(|side| (side as usize).clamp(1, 32));
+    let mut places: Vec<Point> =
+        (0..=steps[0]).flat_map(|x| (0..=steps[1]).map(move |y| (x, y))).map(|(x, y)| pt(seen.x + seen.w * x as f32 / steps[0] as f32, seen.y + seen.h * y as f32 / steps[1] as f32)).collect();
+    places.retain(|place| seen.contains(*place));
+    let far = |place: &Point| (place.x - middle.x).powi(2) + (place.y - middle.y).powi(2);
+    let free = places.iter().filter(|place| over_in(ui, node.at, **place).is_none()).min_by(|a, b| far(a).total_cmp(&far(b)));
+    free.copied().unwrap_or_else(|| {
+        panic!("the {role:?} called {name:?} is covered where it shows, in {seen:?}: {} lies over it", over_in(ui, node.at, middle).map_or(String::new(), |cover| named_in(ui, cover)))
+    })
+}
+
+fn over_in(ui: &Ui, of: u32, at: Point) -> Option<Id> {
+    let (tree, top) = (&ui.tree, ui.visible_boxes.hits.iter().rev().find(|(_, seen)| seen.contains(at))?.0);
+    let mine = |box_at: usize| box_at >= of as usize && box_at < tree.specs[of as usize].end as usize || box_at < of as usize && tree.specs[box_at].end > of;
+    let found = tree.specs.iter().position(|spec| spec.id == top);
+    found.is_none_or(|box_at| !mine(box_at)).then_some(top)
+}
+
+fn named_in(ui: &Ui, id: Id) -> String {
+    let (tree, nodes) = (&ui.tree, ui.access_nodes());
+    let Some(at) = tree.specs.iter().position(|spec| spec.id == id) else {
+        let bar = tree.specs.iter().find(|spec| [0, 1].iter().any(|axis| crate::paint::bar_id(spec.id, *axis) == id));
+        return bar.map_or(format!("a box that takes the pointer (id {id:x})"), |spec| format!("the scroll bar of the box {:x}", spec.id));
+    };
+    let around = nodes.iter().rev().find(|thing| thing.at as usize <= at && tree.specs[thing.at as usize].end as usize > at);
+    around.map_or(format!("a box that takes the pointer (id {id:x})"), |thing| format!("the {:?} called {:?}", thing.role, thing.name))
+}
+
+fn save_png_surface(surface: &Surface, file: &Path) {
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder).unwrap_or_else(|why| panic!("{} could not be made: {why}", folder.display()));
+    }
+    std::fs::write(file, surface.to_png()).unwrap_or_else(|why| panic!("{} could not be written: {why}", file.display()));
+}
+
+fn looks_like_surface(surface: &Surface, label: &str, file: &Path) {
+    let differing = file.with_extension("differs.png");
+    let Some((width, saved)) = std::fs::read(file).ok().and_then(|bytes| crate::png::decode(&bytes)) else {
+        return save_png_surface(surface, file);
+    };
+    let (_, now) = crate::png::decode(&surface.to_png()).expect("a picture of the library's own reads back");
+    if (width, saved.len()) == (surface.width, now.len()) && saved == now {
+        _ = std::fs::remove_file(&differing);
+        return;
+    }
+    save_png_surface(surface, &differing);
+    let size = |width: usize, pixels: &[u32]| format!("{width} by {}", pixels.len() / width.max(1));
+    if width != surface.width || saved.len() != now.len() {
+        panic!("{label} is {}, the picture in {} {}; this one is in {}", size(surface.width, &now), file.display(), size(width, &saved), differing.display());
+    }
+    let count = saved.iter().zip(&now).filter(|(a, b)| a != b).count();
+    let [left, top, right, bottom] = differs(width, &saved, &now);
+    panic!("{count} pixels differ from {}, in {left}..{right} across and {top}..{bottom} down; this picture is in {}", file.display(), differing.display());
 }
 
 /// The bounding box of every differing pixel of two images `width` wide: left, top, right,
@@ -696,5 +1048,133 @@ mod tests {
         trial.wait(Duration::from_secs(2));
         trial.run();
         assert!(trial.has(Role::Text, "counted 2000"), "{}", trial.dump());
+    }
+
+    struct MultiApp {
+        main_clicks: u32,
+        port: String,
+        saved_port: String,
+        main_close_seen: bool,
+        settings: crate::second_window::SecondWindow,
+        confirm: crate::second_window::SecondWindow,
+    }
+
+    impl Default for MultiApp {
+        fn default() -> Self {
+            Self {
+                main_clicks: 0,
+                port: "3000".into(),
+                saved_port: String::new(),
+                main_close_seen: false,
+                settings: crate::second_window::SecondWindow::default(),
+                confirm: crate::second_window::SecondWindow { open: false, ..crate::second_window::SecondWindow::new(280.0, 140.0).dialog() },
+            }
+        }
+    }
+
+    fn multi_app(app: &mut MultiApp, ui: &mut Ui) {
+        if ui.close_requested() {
+            app.main_close_seen = true;
+            ui.cancel_close("keep open");
+        }
+        ui.column().pad(12.0).gap(8.0).open();
+        ui.label(&format!("clicks {}", app.main_clicks));
+        if ui.button("Main Action").clicked {
+            app.main_clicks += 1;
+        }
+        if ui.button("Open Settings").clicked {
+            app.settings.open = true;
+        }
+        if ui.button("Open Confirm").clicked {
+            app.confirm.open = true;
+        }
+        ui.close();
+
+        let (port, saved_port) = (&mut app.port, &mut app.saved_port);
+        ui.window_with(&mut app.settings, "Settings", |ui| {
+            ui.column().pad(12.0).gap(8.0).open();
+            ui.text_box(port, "Port");
+            if ui.button("OK").clicked {
+                *saved_port = port.clone();
+                ui.quit();
+            }
+            ui.close();
+        });
+
+        ui.window_with(&mut app.confirm, "Confirm", |ui| {
+            ui.column().pad(12.0).gap(8.0).open();
+            ui.label("Proceed?");
+            if ui.button("Accept").clicked {
+                ui.quit();
+            }
+            ui.close();
+        });
+    }
+
+    #[test]
+    fn secondary_windows_are_driven_verified_and_modal_blocked() {
+        let mut trial = Trial::new(MultiApp::default(), multi_app);
+        assert!(trial.windows().is_empty());
+        assert!(!trial.has_window("Settings"));
+        assert!(!trial.is_blocked());
+
+        // Missing secondary window panics with open window list.
+        let missing = catch_unwind(AssertUnwindSafe(|| {
+            let _ = trial.window("Settings");
+        }))
+        .unwrap_err();
+        assert!(missing.downcast_ref::<String>().unwrap().contains("no open window called \"Settings\""));
+
+        // Open Settings via main window button and drive it fluently.
+        trial.press(Role::Button, "Open Settings");
+        assert_eq!(trial.windows(), vec!["Settings"]);
+        assert!(trial.has_window("Settings"));
+        {
+            let mut win = trial.window("Settings");
+            assert_eq!(win.title(), "Settings");
+            assert!(win.is_open());
+            assert!(!win.is_blocked());
+            assert!(win.has(Role::TextBox, "Port"));
+            assert!(!format!("{win:?}").is_empty());
+            win.resize(360.0, 220.0, 1.0);
+            assert_eq!(win.size(), Size { w: 360.0, h: 220.0 });
+            let scale = win.with_ui(|ui| ui.scale());
+            assert_eq!(scale, 1.0);
+            win.fill("Port", "8080").press(Role::Button, "OK");
+            assert!(!win.is_open());
+        }
+        assert_eq!(trial.app.saved_port, "8080");
+        assert!(!trial.has_window("Settings"));
+
+        // Reopen Settings and close via request_close().
+        trial.press(Role::Button, "Open Settings");
+        assert!(trial.has_window("Settings"));
+        trial.window("Settings").request_close();
+        assert!(!trial.has_window("Settings"));
+
+        // Modal dialog blocks input to main window while allowing input to the dialog itself.
+        trial.press(Role::Button, "Open Confirm");
+        assert!(trial.is_blocked());
+        assert!(!trial.window("Confirm").is_blocked());
+        trial.press(Role::Button, "Main Action");
+        assert_eq!(trial.app.main_clicks, 0, "modal dialog must block main window clicks");
+        trial.window("Confirm").press(Role::Button, "Accept");
+        assert!(!trial.has_window("Confirm"));
+        assert!(!trial.is_blocked());
+        trial.press(Role::Button, "Main Action");
+        assert_eq!(trial.app.main_clicks, 1);
+
+        // Main window request_close().
+        trial.request_close();
+        assert!(trial.app.main_close_seen);
+    }
+
+    #[test]
+    #[should_panic(expected = "left window \"Settings\" different from drawing all of it")]
+    fn stale_secondary_window_surface_fails_the_step() {
+        let mut trial = Trial::new(MultiApp::default(), multi_app);
+        trial.press(Role::Button, "Open Settings");
+        trial.windows[0].screen.pixels[10] ^= 0x00ff_ffff;
+        trial.window("Settings").fill("Port", "9090");
     }
 }

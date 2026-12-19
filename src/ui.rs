@@ -197,6 +197,10 @@ pub struct Response {
     /// The left button went down on it and is still down.
     pub pressed: bool,
     /// It was clicked: the left button went down and came up on it.
+    ///
+    /// A click automatically schedules another description pass before painting, so changing app
+    /// state inside `if response.clicked { ... }` updates earlier widgets on the same frame
+    /// without calling [`Ui::rerun`].
     pub clicked: bool,
     /// The right button went down on it.
     pub right_clicked: bool,
@@ -205,6 +209,9 @@ pub struct Response {
     /// It has keyboard focus.
     pub focused: bool,
     /// The user changed its value: a text box's text, a check box's state.
+    ///
+    /// Built-in mutating widgets already schedule an automatic rerun before painting when they
+    /// change, so reacting to `response.changed` does not need a manual [`Ui::rerun`].
     pub changed: bool,
 }
 
@@ -674,6 +681,7 @@ struct MemoSnap {
     forward: bool,
     file_ask_set: bool,
     announced: usize,
+    recording_key: Id,
     #[cfg(feature = "hdr")]
     hdr_bright: usize,
 }
@@ -684,6 +692,23 @@ struct MemoSnap {
 /// A [`Ui`] stays on the thread that created it: it is neither `Send` nor `Sync`, as the system
 /// windows, fonts and clipboard it reaches belong to that thread. Long work goes to another
 /// thread, which wakes the window when done ([`Waker`](crate::Waker)).
+///
+/// # Method index
+///
+/// | Category | Key methods |
+/// |---|---|
+/// | Layout & boxes | [`el`](Self::el), [`row`](Self::row), [`column`](Self::column), [`wrapping_row`](Self::wrapping_row), [`grid`](Self::grid), [`spacer`](Self::spacer), [`close`](Self::close), [`scope`](Self::scope), [`memo`](Self::memo) |
+/// | Text & display | [`label`](Self::label), [`note`](Self::note), [`paragraph`](Self::paragraph), [`link`](Self::link), [`icon`](Self::icon), [`separator`](Self::separator), [`progress`](Self::progress), [`spinner`](Self::spinner), [`banner`](Self::banner), [`card`](Self::card), [`tag`](Self::tag) |
+/// | Buttons & toggles | [`button`](Self::button), [`primary_button`](Self::primary_button), [`button_with_icon`](Self::button_with_icon), [`icon_button`](Self::icon_button), [`toggle`](Self::toggle), [`checkbox`](Self::checkbox), [`checkbox_mixed`](Self::checkbox_mixed), [`switch`](Self::switch), [`radio`](Self::radio), [`segmented`](Self::segmented), [`split_button`](Self::split_button) |
+/// | Value inputs | [`slider`](Self::slider), [`range`](Self::range), [`drag_value`](Self::drag_value), [`number`](Self::number), [`number_in`](Self::number_in), [`hex`](Self::hex), [`hex_in`](Self::hex_in), [`hex_with`](Self::hex_with), [`keystroke_box`](Self::keystroke_box), [`combo`](Self::combo), [`color_picker`](Self::color_picker), [`date`](Self::date), [`time`](Self::time) |
+/// | Text & code editors | [`text_box`](Self::text_box), [`password_box`](Self::password_box), [`text_area`](Self::text_area), [`search`](Self::search), [`code_editor`](Self::code_editor), [`rich_editor`](Self::rich_editor), [`markdown`](Self::markdown) |
+/// | Navigation & structure | [`tabs`](Self::tabs), [`fold`](Self::fold), [`tree`](Self::tree), [`tree_with`](Self::tree_with), [`tree_view`](Self::tree_view), [`tree_view_with`](Self::tree_view_with), [`breadcrumbs`](Self::breadcrumbs), [`pagination`](Self::pagination), [`steps`](Self::steps), [`splitter`](Self::splitter) |
+/// | Data & large views | [`list`](Self::list), [`list_with`](Self::list_with), [`rows_with`](Self::rows_with), [`table`](Self::table), [`table_with`](Self::table_with), [`tree_table`](Self::tree_table), [`tree_table_with`](Self::tree_table_with), [`tile_grid`](Self::tile_grid), [`chart`](Self::chart), [`plot_lines`](Self::plot_lines), [`plot_bars`](Self::plot_bars), [`graph_with`](Self::graph_with), [`pan_zoom_with`](Self::pan_zoom_with) |
+/// | Creative controls | [`knob`](Self::knob), [`xy_pad`](Self::xy_pad), [`curve_editor`](Self::curve_editor), [`timeline`](Self::timeline) |
+/// | Menus, popups & overlays | [`menu_bar_with`](Self::menu_bar_with), [`menu_button_with`](Self::menu_button_with), [`menu_item`](Self::menu_item), [`menu_checkbox`](Self::menu_checkbox), [`context_menu_with`](Self::context_menu_with), [`tooltip`](Self::tooltip), [`popover_with`](Self::popover_with), [`popup_with`](Self::popup_with), [`dialog_with`](Self::dialog_with), [`notice`](Self::notice), [`command_palette`](Self::command_palette) |
+/// | Windows, panels & docks | [`window`](Self::window), [`window_with`](Self::window_with), [`frameless_window_with`](Self::frameless_window_with), [`panel_with`](Self::panel_with), [`dock_with`](Self::dock_with), [`docked_with`](Self::docked_with), [`tool_bar_with`](Self::tool_bar_with), [`file_dialog`](Self::file_dialog) |
+/// | Input, focus & reruns | [`interact`](Self::interact), [`press`](Self::press), [`key`](Self::key), [`keys`](Self::keys), [`typed`](Self::typed), [`focus`](Self::focus), [`set_focus`](Self::set_focus), [`set_enabled`](Self::set_enabled), [`with_enabled`](Self::with_enabled), [`rerun`](Self::rerun), [`wake_after`](Self::wake_after), [`animate`](Self::animate), [`spring`](Self::spring) |
+/// | Media, assets & host | [`add_picture_file`](Self::add_picture_file), [`add_drawing`](Self::add_drawing), [`add_animation`](Self::add_animation), [`add_mesh`](Self::add_mesh), [`set_fonts`](Self::set_fonts), [`channel`](Self::channel), [`copy`](Self::copy), [`clipboard`](Self::clipboard), [`set_title`](Self::set_title), [`quit`](Self::quit) |
 pub struct Ui {
     /// The colours and sizes everything is drawn with. Change any of it at any time.
     pub theme: Theme,
@@ -862,6 +887,8 @@ pub struct Ui {
     /// The focused box; whether to show the focus ring (focus came by key); whether it must
     /// still be scrolled into view.
     pub(crate) focus: Id,
+    /// The [`Ui::keystroke_box`] currently recording a keybinding, or `0` when none is.
+    pub(crate) recording_key: Id,
     pub(crate) focus_shown: bool,
     reveal: bool,
     /// A key counted once more in the next pass: an arrow that scrolled a box to find the next
@@ -1125,6 +1152,7 @@ impl Ui {
             grab: Point::default(),
             asked: Response::default(),
             focus: 0,
+            recording_key: 0,
             focus_shown: false,
             reveal: false,
             again_key: None,
@@ -1399,7 +1427,10 @@ impl Ui {
             Event::FilesDropped(files) => (self.files, self.files_over) = (files, false),
             Event::TextHovered(over) => self.crossing.text_over = over,
             Event::TextDropped(text) => (self.crossing.text, self.crossing.text_over) = (Some(text), false),
-            Event::ModifiersChanged(held) => return self.hold(held),
+            Event::ModifiersChanged(held) => {
+                let was = self.frame.held;
+                return self.hold(held) || (self.recording_key != 0 && held != was);
+            }
             Event::Zoom(by) => return self.zoomed(by),
             Event::Touch(touch) => return self.touched(touch),
             Event::Stylus(stylus) => return self.stylus_near(stylus),
@@ -1680,6 +1711,9 @@ impl Ui {
         self.lay_out_boxes();
         self.memo.update_rects(&self.tree);
         self.reach_keyboard();
+        if self.recording_key != 0 && self.focus != self.recording_key {
+            self.recording_key = 0;
+        }
         self.mark();
         self.ime_area = None;
         if self.typed_in.is_some() {
@@ -2574,6 +2608,16 @@ impl Ui {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
+    /// Runs `body` with the enabled state set to `enabled`, restoring the previous state when
+    /// `body` returns.
+    #[inline]
+    pub fn with_enabled<R>(&mut self, enabled: bool, body: impl FnOnce(&mut Self) -> R) -> R {
+        let was = self.enabled;
+        self.enabled = enabled;
+        let out = body(self);
+        self.enabled = was;
+        out
+    }
     /// Runs the interface on every pointer move, not only when it enters another box: for a box
     /// that shows something at the pointer (a chart's crosshair). Call it every run while
     /// wanted, usually while the box is `hovered`. Otherwise a move over nothing new costs
@@ -2581,7 +2625,19 @@ impl Ui {
     pub fn follow_pointer(&mut self) {
         self.moves_wanted = true;
     }
-    /// Asks for one more run: the app changed something the boxes so far do not show.
+    /// Asks for one more description pass before painting: the app changed state that boxes
+    /// described earlier in this pass do not yet reflect.
+    ///
+    /// **When you do *not* need `rerun()`:** clicks ([`Response::clicked`]), consumed keyboard
+    /// input ([`key`](Self::key), [`keys`](Self::keys), [`typed`](Self::typed)), and built-in
+    /// mutating widgets ([`checkbox`](Self::checkbox), [`slider`](Self::slider),
+    /// [`text_box`](Self::text_box), [`number`](Self::number), [`hex`](Self::hex),
+    /// [`keystroke_box`](Self::keystroke_box), etc.) already schedule a rerun automatically.
+    ///
+    /// **When you *do* need `rerun()`:** mutating app state mid-run in response to signals that do
+    /// not schedule a rerun on their own—such as [`Response::hovered`],
+    /// [`Response::right_clicked`], [`Response::pressed`], [`pointer`](Self::pointer), or messages
+    /// drained from a [`Channel`](crate::Channel) after earlier widgets already read that state.
     pub fn rerun(&mut self) {
         self.again = true;
     }
@@ -2739,6 +2795,7 @@ impl Ui {
             forward: self.forward,
             file_ask_set: self.file_ask.is_some(),
             announced: self.announced.len(),
+            recording_key: self.recording_key,
             #[cfg(feature = "hdr")]
             hdr_bright: self.light.bright.len(),
         }
@@ -3321,6 +3378,20 @@ impl Ui {
         true
     }
 
+    /// Runs `body` inside floating popup `id` while it is open, closing the popup layer
+    /// automatically when `body` returns. Returns `None` while the popup is closed.
+    #[inline]
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn popup_with<R>(&mut self, id: Id, body: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if !self.popup(id) {
+            return None;
+        }
+        self.join_next = false;
+        let out = body(self);
+        self.close();
+        Some(out)
+    }
+
     /// Starts a layer over the page and every earlier layer, placed as `anchor` says. One that
     /// `blocks` keeps pointer and keyboard from what is under it, and the result then says what
     /// the pointer does beside it. The next box opened is the floating content; closing it
@@ -3577,5 +3648,34 @@ mod tests {
         let scroll_offset = run_scroll(&mut ui);
         assert_eq!(scroll_offset, 200.0, "reduced_motion must snap immediately");
         assert_eq!(ui.wake_in(), None, "reduced_motion must schedule no glide wakeups");
+    }
+
+    #[test]
+    fn popup_with_and_with_enabled_scope_cleanly() {
+        let mut ui = test_ui(240.0, 160.0);
+        ui.set_screen_reader(true);
+        let mut inner_ran = false;
+        ui.run(&mut |ui| {
+            let pop = ui.id("pop");
+            let anchor = ui.button("Open").rect;
+            ui.open_popup(pop, anchor);
+            let out = ui.popup_with(pop, |ui| {
+                ui.column().open();
+                ui.label("Inside popup");
+                ui.close();
+                42
+            });
+            assert_eq!(out, Some(42));
+            inner_ran = true;
+            let disabled_state = ui.with_enabled(false, |ui| {
+                assert!(!ui.enabled);
+                ui.button("Disabled")
+            });
+            assert!(ui.enabled);
+            assert_ne!(disabled_state.id, 0);
+        });
+        assert!(inner_ran);
+        assert!(ui.visible_access_nodes().iter().any(|n| n.name == "Inside popup"));
+        assert!(ui.visible_access_nodes().iter().any(|n| n.name == "Disabled" && !n.enabled));
     }
 }
