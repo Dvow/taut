@@ -14,8 +14,10 @@ use std::sync::{Arc, Condvar, Mutex};
 /// A 4×4 matrix: a point (with w = 1) is multiplied row by row.
 pub(crate) type Matrix = [[f32; 4]; 4];
 
-/// Below this many triangles and edges, waking other cores is not worth it.
+/// Below this many triangles and edges, waking other cores is not worth it on small surfaces.
 const ALONE: usize = 6000;
+/// Lower per-piece parallel threshold when rendering onto large high-DPI surfaces.
+const ALONE_LARGE: usize = 1024;
 /// The minimum rows per band: bands are what cores share out.
 const BAND: usize = 16;
 /// Beyond this distance in pixels, a corner is clipped to the guard band first: past it, an
@@ -358,6 +360,7 @@ struct Frame<'a> {
     shown: SendPtr<Corner>,
     sorted: SendPtr<Sorted>,
     workers: usize,
+    piece_alone: usize,
     pixels: SendPtr<u32>,
     depth: SendPtr<f32>,
     size: [usize; 2],
@@ -387,7 +390,9 @@ impl Target {
             return;
         }
         let work: usize = pieces.iter().map(|piece| piece.triangles.len() + piece.lines.len()).sum();
-        let workers = if work < ALONE { 1 } else { workers.max(1) };
+        let piece_alone = if width * height >= 500_000 { ALONE_LARGE } else { ALONE };
+        let any_parallel = pieces.iter().any(|piece| piece.triangles.len() + piece.lines.len() >= piece_alone);
+        let workers = if !any_parallel && work < piece_alone && width * height < 500_000 { 1 } else { workers.max(1) };
         let points = pieces.iter().map(|piece| piece.points.len()).max().unwrap_or(0);
         self.shown.resize(points.max(self.shown.len()), [0.0; 4]);
         self.sorted.resize_with(workers.max(self.sorted.len()), Default::default);
@@ -398,13 +403,14 @@ impl Target {
         // Power-of-two band height keeps each band in L2 cache and turns band division into a shift.
         let shift = (height / 64).max(BAND).ilog2();
         let bands = height.div_ceil(1usize << shift);
-        let first_alone = pieces.first().is_some_and(|piece| piece.triangles.len() + piece.lines.len() < ALONE && workers > 1);
+        let first_alone = pieces.first().is_some_and(|piece| piece.triangles.len() + piece.lines.len() < piece_alone && workers > 1);
         let clear_in_first = !pieces.is_empty() && !first_alone;
         let frame = Frame {
             pieces,
             shown: SendPtr(self.shown.as_mut_ptr()),
             sorted: SendPtr(self.sorted.as_mut_ptr()),
             workers,
+            piece_alone,
             pixels: SendPtr(self.pixels.as_mut_ptr()),
             depth: SendPtr(self.depth.as_mut_ptr()),
             size: [width, height],
@@ -430,14 +436,19 @@ impl Frame<'_> {
             self.step.wait();
         }
         let last = self.pieces.len().saturating_sub(1);
+        let mut prev_alone = false;
         for (number, piece) in self.pieces.iter().enumerate() {
-            let alone = piece.triangles.len() + piece.lines.len() < ALONE || self.workers == 1;
+            let alone = piece.triangles.len() + piece.lines.len() < self.piece_alone || self.workers == 1;
+            if !alone && prev_alone {
+                self.step.wait();
+            }
             if !alone || worker == 0 {
                 self.draw_piece(number, piece, worker, alone, self.clear_in_first && number == 0);
             }
-            if number < last {
+            if !alone && number < last {
                 self.step.wait();
             }
+            prev_alone = alone;
         }
     }
 

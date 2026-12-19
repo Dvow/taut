@@ -8,9 +8,9 @@
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 use taut::{
-    Align, Backdrop, Camera, CellEditor, CellValue, Chart, ChartView, CodeEditor, Color, Column, Date, Dock, Drawing, Field, FileDialog, Flow, Font, Graph, Inspector, Key, Length, Markdown, Mesh,
-    MeshInstance, Mods, Node, PanZoom, Panel, Paper, Path, Pen, Picture, PrintJob, PrintOutcome, RichDoc, Role, SecondWindow, Selection, Series, Severity, Shadow, Span, Spring, Syntax, Table, Theme,
-    Time, TimelineTrack, TreeItem, TreeView, Ui, Window, geom::rect,
+    Align, Camera, CellEditor, CellValue, Chart, ChartView, CodeEditor, Color, Column, Date, Dock, Drawing, Field, FileDialog, Flow, Font, Graph, Inspector, Key, Length, Markdown, Mesh, MeshInstance,
+    Mods, Node, PanZoom, Panel, Paper, Path, Pen, Picture, PrintJob, PrintOutcome, RichDoc, Role, SecondWindow, Selection, Series, Severity, Shadow, Span, Spring, Syntax, Table, Theme, Time,
+    TimelineTrack, TreeItem, TreeView, Ui, Window, geom::rect,
 };
 
 #[derive(Clone, Copy)]
@@ -68,11 +68,11 @@ const PALETTES: [Palette; 4] = [
     },
 ];
 
-const TABS: [&str; 8] = ["3D & Springs", "Charts & 10k", "Node Graph", "Code & Inspect", "Widgets & PDF", "Vector & SVG", "Studio Lab", "Workspace"];
+const TABS: [&str; 8] = ["3D", "Charts", "Nodes", "Code", "Widgets", "Vector", "Lab", "Dock"];
 const SCULPTURES: [&str; 4] = ["Torus Knot", "DNA Helix", "Crystal Star", "Holo Cube"];
-const GRID: usize = 38;
-const KNOT_SEGS: usize = 108;
-const KNOT_SIDES: usize = 20;
+const GRID: usize = 28;
+const KNOT_SEGS: usize = 76;
+const KNOT_SIDES: usize = 16;
 const TABLE_ROWS: usize = 10_000;
 
 const SAMPLE_RUST: &str = r#"use taut::{Color, Spring, Window};
@@ -206,7 +206,9 @@ struct Showcase {
     applied_palette: usize,
     custom_accent: Option<Color>,
     tab: usize,
+    last_tab: usize,
     sculpture: usize,
+    mesh_dirty: bool,
     zen: bool,
     paused: bool,
     tags_on: bool,
@@ -321,7 +323,9 @@ impl Showcase {
             applied_palette: usize::MAX,
             custom_accent: None,
             tab: 0,
+            last_tab: usize::MAX,
             sculpture: 0,
+            mesh_dirty: true,
             zen: false,
             paused: false,
             tags_on: true,
@@ -389,7 +393,7 @@ impl Showcase {
             tree: TreeView::default(),
             split_w: 175.0,
             pan_zoom: PanZoom::default(),
-            drag_bucket: vec!["Dropped shaders appear here"],
+            drag_bucket: Vec::new(),
             liss_fx: 3.0,
             liss_fy: 4.0,
             strokes: Vec::new(),
@@ -750,7 +754,8 @@ fn build_holo_cube() -> TexturedMesh {
         let base = pts.len() as u32;
         pts.extend([a, b, c, d]);
         uvs.extend([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
-        tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+        // Clockwise in screen space (y down) so all 6 faces show outward with `.one_sided()`.
+        tris.extend([[base, base + 2, base + 1], [base, base + 3, base + 2]]);
     }
     TexturedMesh { pts, tris, uvs }
 }
@@ -832,8 +837,9 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
             let (_, _, s_cols) = build_crystal(4, pal);
             ui.color_mesh(meshes.shard, s_cols);
             let (tw, tpx) = build_holo_texture(pal);
-            meshes.holo_tex = ui.add_picture(tw, tpx);
+            ui.set_picture(meshes.holo_tex, tw, tpx);
             app.applied_palette = app.palette;
+            app.mesh_dirty = true;
         }
         return;
     }
@@ -979,15 +985,17 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     ensure_meshes(app, ui);
     step_simulation(app, ui);
     ui.poll_gamepad();
-    ui.wake_after(Duration::from_millis(8));
+    let animating = !app.paused || !app.sparks.is_empty() || !app.ripples.is_empty() || !app.trail.is_empty() || app.burst_energy > 0.001;
+    if animating {
+        ui.wake_after(Duration::from_millis(16));
+    }
 
     if ui.key(Key::Char('k'), Mods::CTRL) {
         app.cmd_open = !app.cmd_open;
     }
 
-    // Global hotkeys (only when no text/code box or command palette is focused).
-    let typing = app.cmd_open || app.about_open || app.tab == 3 || app.tab == 4 || app.tab == 6;
-    if !typing {
+    // Global hotkeys only when no text/code/table-cell/dialog input holds keyboard focus.
+    if !app.cmd_open && !app.about_open && !ui.wants_keyboard() {
         if ui.key(Key::Space, Mods::NONE) {
             app.paused = !app.paused;
         }
@@ -1014,21 +1022,29 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     let center_mat = transform_3x4([0.0, bob, 0.0], [time * 0.55, time * 0.80, time * 0.34], 1.0 + app.burst_energy * 0.12);
     let amp = if app.cfg.waves_on { app.cfg.wave_height } else { 0.05 };
 
+    let update_meshes = !app.paused || app.burst_energy > 0.001 || app.mesh_dirty;
+    app.mesh_dirty = false;
     let (terrain_m, center_m, holo_tex, ring_m, crystal_m, core_m, shard_m, emblem, total_tris) = {
         let m = app.meshes.as_mut().unwrap();
-        fill_terrain(&mut m.terrain_pts, &mut m.terrain_cols, time, amp, app.burst_energy, app.burst_radius, pal);
-        ui.set_mesh(m.terrain, m.terrain_pts.clone(), m.terrain_tris.clone());
-        ui.color_mesh(m.terrain, m.terrain_cols.clone());
+        if update_meshes {
+            fill_terrain(&mut m.terrain_pts, &mut m.terrain_cols, time, amp, app.burst_energy, app.burst_radius, pal);
+            ui.set_mesh(m.terrain, m.terrain_pts.clone(), m.terrain_tris.clone());
+            ui.color_mesh(m.terrain, m.terrain_cols.clone());
+        }
 
         let chosen = match app.sculpture {
             0 => {
-                shade_chrome(&m.knot_geom, &mut m.knot_cols, &center_mat, eye, [light1, light2], time, pal);
-                ui.color_mesh(m.knot, m.knot_cols.clone());
+                if update_meshes {
+                    shade_chrome(&m.knot_geom, &mut m.knot_cols, &center_mat, eye, [light1, light2], time, pal);
+                    ui.color_mesh(m.knot, m.knot_cols.clone());
+                }
                 m.knot
             }
             1 => {
-                shade_chrome(&m.helix_geom, &mut m.helix_cols, &center_mat, eye, [light1, light2], time, pal);
-                ui.color_mesh(m.helix, m.helix_cols.clone());
+                if update_meshes {
+                    shade_chrome(&m.helix_geom, &mut m.helix_cols, &center_mat, eye, [light1, light2], time, pal);
+                    ui.color_mesh(m.helix, m.helix_cols.clone());
+                }
                 m.helix
             }
             2 => m.star,
@@ -1038,7 +1054,8 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     };
 
     let mut instances: Vec<MeshInstance> = Vec::with_capacity(30);
-    instances.push(terrain_m.filled(Color::WHITE).outlined(pal.wire.with_alpha(if app.cfg.wireframe { 0.30 } else { 0.10 })));
+    let terrain_inst = if app.cfg.wireframe { terrain_m.filled(Color::WHITE).outlined(pal.wire.with_alpha(0.32)) } else { terrain_m.filled(Color::WHITE) };
+    instances.push(terrain_inst);
 
     let mut center_inst = match app.sculpture {
         0 | 1 => center_m.filled(Color::WHITE).transform(center_mat).unlit().one_sided(),
@@ -1144,10 +1161,19 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
 
     // Layer 1..4 isolated inside `ui.scope` so dynamic FX/tags NEVER shift HUD button IDs!
     let (w, h) = (app.viewport_w, app.viewport_h);
-    ui.scope("bokeh", |ui| draw_ambient_bokeh(ui, app, w, h, px_norm, py_norm, pal));
-    ui.scope("ribbons", |ui| draw_energy_ribbons(ui, w, h, time, app.burst_energy, pal));
+    let open_view = app.tab == 0 || app.zen;
+    ui.scope("bokeh", |ui| {
+        if open_view {
+            draw_ambient_bokeh(ui, app, w, h, px_norm, py_norm, pal);
+        }
+    });
+    ui.scope("ribbons", |ui| {
+        if open_view {
+            draw_energy_ribbons(ui, w, h, time, app.burst_energy, pal);
+        }
+    });
     ui.scope("tags", |ui| {
-        if app.tags_on && (app.tab == 0 || app.zen) {
+        if app.tags_on && open_view {
             draw_3d_tags(ui, &camera, scene_box.rect, &orb_positions, time, pal);
         }
     });
@@ -1203,8 +1229,7 @@ fn draw_energy_ribbons(ui: &mut Ui, w: f32, h: f32, time: f32, burst: f32, pal: 
             path.cubic_to(x0 + dx / 3.0, y0 + dy0 * (du / 3.0), x1 - dx / 3.0, y1 - dy1 * (du / 3.0), x1, y1);
             (y0, dy0) = (y1, dy1);
         }
-        ui.el().place(Align::Start).offset(0.0, band_y).size(w, band_h).outline(&path, 4.5, col.with_alpha(0.11)).show();
-        ui.el().place(Align::Start).offset(0.0, band_y).size(w, band_h).outline(&path, 1.4, col.with_alpha(0.52)).show();
+        ui.el().place(Align::Start).offset(0.0, band_y).size(w, band_h).outline(&path, 1.8, col.with_alpha(0.55)).show();
     }
 }
 
@@ -1337,15 +1362,15 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
     // === TOP GLASS COMMAND BAR (concentric 12px outer / 8px inner radii, uniform modern height) ===
     ui.row().w(Length::Grow(1.0)).place((Align::Start, Align::Start)).pad((16.0, 12.0)).gap(10.0).align(Align::Start, Align::Center).open();
 
-    // Brand + Live Telemetry Bar
+    // Brand + Menu + Compact Telemetry Bar (fits comfortably at >= 1000px width)
     ui.row()
-        .pad((12.0, 6.0))
-        .gap(10.0)
+        .pad((10.0, 5.0))
+        .gap(8.0)
         .align(Align::Start, Align::Center)
         .radius(12.0)
         .shadow(14.0)
         .backdrop_blur(blur)
-        .fill(pal.panel.with_alpha(0.60))
+        .fill(pal.panel.with_alpha(0.62))
         .border(Color::rgba(255, 255, 255, 32), 1.0)
         .open();
 
@@ -1380,9 +1405,8 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
         }
         ui.close();
     }
-    stat_pill(ui, &format!("{:.0} fps", app.fps_smooth), pal.primary);
-    stat_pill(ui, &format!("{:.1} ms", app.frame_ms_smooth), pal.secondary);
-    stat_pill(ui, &format!("{:.1}k tris", total_tris as f32 / 1000.0), pal.tertiary);
+    stat_pill(ui, &format!("{:.0} fps · {:.1}ms", app.fps_smooth, app.frame_ms_smooth), pal.primary);
+    let _ = total_tris;
     ui.close();
 
     // Studio Room Switcher
@@ -1464,6 +1488,23 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
 
     // === ACTIVE STUDIO ROOM ===
     if zen_vis > 0.04 {
+        if app.last_tab != app.tab {
+            app.last_tab = app.tab;
+            if app.tab == 2 && app.graph.nodes.len() >= 3 {
+                let wired = |dst_port: usize| app.graph.wires.iter().any(|w| w.to == (3, dst_port));
+                if wired(0) {
+                    app.graph.nodes[0].data = app.cfg.speed;
+                }
+                if wired(1) {
+                    app.graph.nodes[1].data = app.cfg.wave_height;
+                }
+                if wired(2) {
+                    app.graph.nodes[2].data = app.cfg.blur;
+                }
+            } else if app.tab == 4 {
+                app.w_switch = app.cfg.blur > 0.0;
+            }
+        }
         let slide_y = (1.0 - zen_vis) * 28.0;
         ui.scope("studio_room", |ui| match app.tab {
             0 => room_3d_and_springs(ui, app, pal, room_blur, slide_y, zen_vis),
@@ -1511,6 +1552,7 @@ fn room_3d_and_springs(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32,
         ui.close();
         if b.clicked {
             app.sculpture = idx;
+            app.mesh_dirty = true;
             app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 36, true);
         }
     }
@@ -1588,23 +1630,23 @@ fn room_charts_and_table(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f3
         .opacity(vis.clamp(0.0, 1.0))
         .open();
 
-    // Left: Streaming & interactive zoom/pan charts + sparklines
-    glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).scroll().open();
+    // Left: Streaming & interactive zoom/pan charts + sparklines (no scroll so wheel zooms chart cleanly)
+    glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).open();
     ui.row().align(Align::Spread, Align::Center).with(|ui| {
         ui.text("LIVE STREAMING CHARTS (WHEEL ZOOM / DRAG PAN)", t.small_font.bold(), pal.primary);
     });
     let series = [Series::area("Signal A", &app.history_a).color(pal.primary).smooth(), Series::line("Signal B", &app.history_b).color(pal.secondary).smooth()];
     let avail_w = (ui.available_size().w).max(240.0);
-    ui.chart_view(&mut app.chart_view, &Chart::of(&series), avail_w, 170.0);
+    ui.chart_view(&mut app.chart_view, &Chart::of(&series), avail_w, 165.0);
     ui.row().gap(10.0).with(|ui| {
-        ui.plot_lines(&app.history_a, (avail_w * 0.5 - 8.0).max(110.0), 40.0);
-        ui.plot_bars(&app.history_b, (avail_w * 0.5 - 8.0).max(110.0), 40.0);
+        ui.plot_lines(&app.history_a, (avail_w * 0.5 - 8.0).max(110.0), 36.0);
+        ui.plot_bars(&app.history_b, (avail_w * 0.5 - 8.0).max(110.0), 36.0);
     });
     ui.separator();
     ui.text("CLUSTER MIX (RING CHART)", t.small_font.bold(), pal.secondary);
     let share = [38.0, 27.0, 19.0, 16.0];
     let ring = [Series::ring("Load", &share)];
-    ui.chart(&Chart::of(&ring).categories(&["us-east", "eu-west", "ap-south", "other"]), avail_w, 120.0);
+    ui.chart(&Chart::of(&ring).categories(&["us-east", "eu-west", "ap-south", "other"]), avail_w, 112.0);
     ui.close();
 
     // Right: 10,000-row virtualized sortable & editable table over live 3D!
@@ -1680,13 +1722,6 @@ fn room_node_graph(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, sli
     ui.text("LIVE 3D NODE GRAPH", t.small_font.bold(), pal.primary);
     ui.text("Drag nodes, rewire ports, or edit values — they drive the 3D scene behind this glass!", t.small_font, Color::rgba(255, 255, 255, 165));
     ui.close();
-
-    // Sync cfg -> graph nodes on entry, then let node edits drive live cfg!
-    if app.graph.nodes.len() >= 3 {
-        app.graph.nodes[0].data = app.cfg.speed;
-        app.graph.nodes[1].data = app.cfg.wave_height;
-        app.graph.nodes[2].data = app.cfg.blur;
-    }
     while let Some(n) = ui.graph(&mut app.graph, "3D FX Graph") {
         match n {
             0 => _ = ui.number_in(&mut app.graph.nodes[n].data, 0.0..=3.0, 0.1, "x"),
@@ -1758,11 +1793,12 @@ fn room_widgets_and_pdf(ui: &mut Ui, app: &mut Showcase, pal: Palette, holo_tex:
     glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).scroll().open();
     ui.text("TACTILE & FORM WIDGETS", t.small_font.bold(), pal.primary);
     ui.row().gap(14.0).align(Align::Start, Align::Center).open();
-    ui.switch(&mut app.w_switch, "Frosted glass");
+    if ui.switch(&mut app.w_switch, "Frosted glass").changed {
+        app.cfg.blur = if app.w_switch { 14.0 } else { 0.0 };
+    }
     ui.checkbox(&mut app.w_check, "Glow trails");
-    ui.segmented(&mut app.w_seg, &["Fast", "Balanced", "Ultra"]);
     ui.close();
-    app.cfg.blur = if app.w_switch { app.cfg.blur.max(12.0) } else { 0.0 };
+    ui.segmented(&mut app.w_seg, &["Fast", "Balanced", "Ultra"]);
 
     ui.row().gap(12.0).open();
     ui.radio(&mut app.w_radio, 0, "Snappy");
@@ -1835,6 +1871,8 @@ fn room_widgets_and_pdf(ui: &mut Ui, app: &mut Showcase, pal: Palette, holo_tex:
         app.custom_accent = Some(app.w_tint);
         app.applied_palette = usize::MAX;
     }
+    ui.close();
+    ui.row().gap(10.0).open();
     ui.date(&mut app.w_date);
     ui.time(&mut app.w_time, false);
     ui.close();
@@ -2074,6 +2112,12 @@ fn room_workspace(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, slid
                 if ui.button("File Dialog").clicked {
                     app.file_dialog.pick(".");
                 }
+                if !app.dock.closed.is_empty() && ui.button("Reopen Closed Tabs").clicked {
+                    let closed: Vec<String> = app.dock.closed.clone();
+                    for name in closed {
+                        app.dock.set_open(&name, true);
+                    }
+                }
                 if ui.button("Ctrl+K Palette").clicked {
                     app.cmd_open = true;
                 }
@@ -2114,10 +2158,12 @@ fn room_workspace(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, slid
                 ];
                 for (r, title, sub, accent) in blocks {
                     if ui.in_view(r) {
-                        ui.column().offset(r.x, r.y).size(r.w, r.h).pad(10.0).gap(4.0).radius(10.0).fill(pal.panel.with_alpha(0.92)).border(accent.with_alpha(0.8), 1.5).with(|ui| {
-                            ui.text(title, t.small_font.bold(), Color::WHITE);
-                            ui.text(sub, t.small_font, accent);
-                        });
+                        ui.column().place(Align::Start).offset(r.x, r.y).size(r.w, r.h).pad(10.0).gap(4.0).radius(10.0).fill(pal.panel.with_alpha(0.92)).border(accent.with_alpha(0.8), 1.5).with(
+                            |ui| {
+                                ui.text(title, t.small_font.bold(), Color::WHITE);
+                                ui.text(sub, t.small_font, accent);
+                            },
+                        );
                     }
                 }
                 ui.close();
@@ -2146,7 +2192,15 @@ fn room_workspace(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, slid
                         .fill(if dragging { pal.primary.with_alpha(0.16) } else { pal.bg.with_alpha(0.45) })
                         .border(if dragging { pal.primary } else { Color::rgba(255, 255, 255, 32) }, 1.5)
                         .open();
-                    ui.text("DROP PIPELINE ZONE", t.small_font.bold(), pal.secondary);
+                    ui.row().align(Align::Spread, Align::Center).with(|ui| {
+                        ui.text("DROP PIPELINE ZONE", t.small_font.bold(), pal.secondary);
+                        if !app.drag_bucket.is_empty() && ui.button("Clear").clicked {
+                            app.drag_bucket.clear();
+                        }
+                    });
+                    if app.drag_bucket.is_empty() {
+                        ui.note("Drag any shader from the left and release it here.");
+                    }
                     for entry in &app.drag_bucket {
                         ui.label(entry);
                     }
@@ -2264,75 +2318,83 @@ fn draw_global_overlays(ui: &mut Ui, app: &mut Showcase, pal: Palette) {
 
 fn room_studio_lab(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, slide_y: f32, vis: f32) {
     let t = ui.theme;
-    ui.row().grow().pad((18.0, 70.0, 18.0, 18.0)).gap(14.0).offset(0.0, slide_y).opacity(vis.clamp(0.0, 1.0)).with(|ui| {
-        // Left column: Creative controls + Timeline + WYSIWYG Rich Editor
-        glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).scroll().with(|ui| {
-            ui.row().align(Align::Spread, Align::Center).with(|ui| {
-                ui.text("CREATIVE CONTROLS & WYSIWYG", t.small_font.bold(), pal.primary);
-                ui.text("Press F12 for live DevTools", t.small_font, Color::rgba(255, 255, 255, 130));
-            });
-            ui.row().gap(14.0).align(Align::Start, Align::Center).with(|ui| {
-                ui.column().gap(4.0).align(Align::Center, Align::Center).with(|ui| {
-                    ui.knob(&mut app.lab_knob, -1.0..=1.0, 0.35);
-                    ui.text(&format!("Tilt {:.0}°", app.lab_knob * 24.0), t.small_font, Color::rgba(255, 255, 255, 175));
+    ui.row()
+        .place((Align::Center, Align::End))
+        .offset(0.0, -18.0 + slide_y)
+        .w(Length::Px((app.viewport_w - 48.0).clamp(680.0, 1180.0)))
+        .h(Length::Px((app.viewport_h - 135.0).clamp(380.0, 580.0)))
+        .gap(14.0)
+        .opacity(vis.clamp(0.0, 1.0))
+        .with(|ui| {
+            // Left column: Creative controls + Timeline + WYSIWYG Rich Editor
+            glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).scroll().with(|ui| {
+                ui.row().align(Align::Spread, Align::Center).with(|ui| {
+                    ui.text("CREATIVE CONTROLS & WYSIWYG", t.small_font.bold(), pal.primary);
+                    ui.text("Press F12 for live DevTools", t.small_font, Color::rgba(255, 255, 255, 130));
                 });
-                ui.xy_pad(&mut app.lab_xy, 92.0);
-                ui.curve_editor(&mut app.lab_curve, 220.0, 92.0);
-            });
-            ui.timeline(&mut app.lab_playhead, 4.0, &mut app.lab_tracks, 108.0);
-            ui.rich_toolbar(&mut app.lab_doc);
-            ui.rich_editor(&mut app.lab_doc, 130.0);
-        });
-
-        // Right column: Per-corner radii / border_sides / shadow_with / 2D transform + Reorder + 50k Tile Grid
-        glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).with(|ui| {
-            ui.row().align(Align::Spread, Align::Center).with(|ui| {
-                ui.text("STYLING, REORDER & 50K TILE GRID", t.small_font.bold(), pal.secondary);
-                if ui.button(if app.lab_inset_shadow { "Shadow: Inset" } else { "Shadow: Glow" }).clicked {
-                    app.lab_inset_shadow = !app.lab_inset_shadow;
-                }
-            });
-            let sh = if app.lab_inset_shadow { Shadow::inset(12.0, pal.primary.with_alpha(0.65)) } else { Shadow::glow(14.0, pal.primary.with_alpha(0.50)) };
-            ui.row().w(Length::Grow(1.0)).h(Length::Px(74.0)).align(Align::Center, Align::Center).with(|ui| {
-                ui.row()
-                    .size(220.0, 48.0)
-                    .pad(10.0)
-                    .align(Align::Center, Align::Center)
-                    .radii((18.0, 4.0, 18.0, 4.0))
-                    .fill(pal.panel.with_alpha(0.88))
-                    .border_sides(pal.primary, (4.0, 1.0, 1.0, 1.0))
-                    .shadow_with(sh)
-                    .scale(0.92 + app.lab_xy[1] * 0.16)
-                    .rotate(app.lab_knob * 18.0)
-                    .with(|ui| {
-                        ui.text("radii · border_sides · transform", t.small_font.bold(), Color::WHITE);
+                let curve_w = (ui.available_size().w - 196.0).clamp(150.0, 280.0);
+                ui.row().gap(12.0).align(Align::Start, Align::Center).with(|ui| {
+                    ui.column().gap(4.0).align(Align::Center, Align::Center).with(|ui| {
+                        ui.knob(&mut app.lab_knob, -1.0..=1.0, 0.35);
+                        ui.text(&format!("Tilt {:.0}°", app.lab_knob * 24.0), t.small_font, Color::rgba(255, 255, 255, 175));
                     });
-            });
-
-            ui.reorder_list(&mut app.lab_order, 30.0, 5.0, |ui, idx, name, lifted| {
-                let bg = if lifted { pal.primary.with_alpha(0.32) } else { pal.bg.with_alpha(0.55) };
-                ui.row().grow().pad((10.0, 4.0)).gap(8.0).align(Align::Start, Align::Center).radius(7.0).fill(bg).border(Color::rgba(255, 255, 255, 26), 1.0).with(|ui| {
-                    ui.text(&format!("≡  {}.", idx + 1), t.small_font, pal.primary);
-                    ui.text(name, t.small_font.bold(), Color::WHITE);
+                    ui.xy_pad(&mut app.lab_xy, 92.0);
+                    ui.curve_editor(&mut app.lab_curve, curve_w, 92.0);
                 });
+                ui.timeline(&mut app.lab_playhead, 4.0, &mut app.lab_tracks, 108.0);
+                ui.rich_toolbar(&mut app.lab_doc);
+                ui.rich_editor(&mut app.lab_doc, 130.0);
             });
 
-            ui.text("50,000 Virtualized Responsive Tiles (scroll!)", t.small_font.bold(), pal.tertiary);
-            ui.column().grow().scroll().radius(8.0).fill(pal.bg.with_alpha(0.45)).pad(6.0).with(|ui| {
-                ui.tile_grid(50_000, 96.0, 46.0, 6.0, |ui, idx, w| {
-                    let accent = [pal.primary, pal.secondary, pal.tertiary][idx % 3];
-                    ui.row().size(w, 46.0).pad((8.0, 6.0)).align(Align::Start, Align::Center).radius(7.0).fill(pal.panel.with_alpha(0.72)).border_sides(accent, (3.0, 0.0, 0.0, 0.0)).with(|ui| {
-                        ui.text(&format!("#{idx:05}"), t.small_font.bold(), Color::WHITE);
+            // Right column: Per-corner radii / border_sides / shadow_with / 2D transform + Reorder + 50k Tile Grid
+            glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).with(|ui| {
+                ui.row().align(Align::Spread, Align::Center).with(|ui| {
+                    ui.text("STYLING, REORDER & 50K TILE GRID", t.small_font.bold(), pal.secondary);
+                    if ui.button(if app.lab_inset_shadow { "Shadow: Inset" } else { "Shadow: Glow" }).clicked {
+                        app.lab_inset_shadow = !app.lab_inset_shadow;
+                    }
+                });
+                let sh = if app.lab_inset_shadow { Shadow::inset(12.0, pal.primary.with_alpha(0.65)) } else { Shadow::glow(14.0, pal.primary.with_alpha(0.50)) };
+                ui.row().w(Length::Grow(1.0)).h(Length::Px(74.0)).align(Align::Center, Align::Center).with(|ui| {
+                    ui.row()
+                        .size(220.0, 48.0)
+                        .pad(10.0)
+                        .align(Align::Center, Align::Center)
+                        .radii((18.0, 4.0, 18.0, 4.0))
+                        .fill(pal.panel.with_alpha(0.88))
+                        .border_sides(pal.primary, (4.0, 1.0, 1.0, 1.0))
+                        .shadow_with(sh)
+                        .scale(0.92 + app.lab_xy[1] * 0.16)
+                        .rotate(app.lab_knob * 18.0)
+                        .with(|ui| {
+                            ui.text("radii · border_sides · transform", t.small_font.bold(), Color::WHITE);
+                        });
+                });
+
+                ui.reorder_list(&mut app.lab_order, 30.0, 5.0, |ui, idx, name, lifted| {
+                    let bg = if lifted { pal.primary.with_alpha(0.32) } else { pal.bg.with_alpha(0.55) };
+                    ui.row().grow().pad((10.0, 4.0)).gap(8.0).align(Align::Start, Align::Center).radius(7.0).fill(bg).border(Color::rgba(255, 255, 255, 26), 1.0).with(|ui| {
+                        ui.text(&format!("≡  {}.", idx + 1), t.small_font, pal.primary);
+                        ui.text(name, t.small_font.bold(), Color::WHITE);
+                    });
+                });
+
+                ui.text("50,000 Virtualized Responsive Tiles (scroll!)", t.small_font.bold(), pal.tertiary);
+                ui.column().grow().scroll().radius(8.0).fill(pal.bg.with_alpha(0.45)).pad(6.0).with(|ui| {
+                    ui.tile_grid(50_000, 96.0, 46.0, 6.0, |ui, idx, w| {
+                        let accent = [pal.primary, pal.secondary, pal.tertiary][idx % 3];
+                        ui.row().size(w, 46.0).pad((8.0, 6.0)).align(Align::Start, Align::Center).radius(7.0).fill(pal.panel.with_alpha(0.72)).border_sides(accent, (3.0, 0.0, 0.0, 0.0)).with(|ui| {
+                            ui.text(&format!("#{idx:05}"), t.small_font.bold(), Color::WHITE);
+                        });
                     });
                 });
             });
         });
-    });
 }
 
 fn main() {
     let mut app = Showcase::new();
-    let window = Window { title: "taut Studio — All-in-One Live Showcase", width: 1320.0, height: 820.0, backdrop: Backdrop::Mica, ..Default::default() };
+    let window = Window { title: "taut Studio — All-in-One Live Showcase", width: 1320.0, height: 820.0, ..Default::default() };
     taut::run(window, move |ui| describe(&mut app, ui));
 }
 
@@ -2387,6 +2449,43 @@ mod tests {
             let changed = ui.run(&mut |ui| describe(&mut app, ui));
             surface.redraw(&mut ui, changed);
             let _ = Surface::draw(&mut ui, 64);
+        }
+        // Verify Holo Cube actually renders textured pixels at screen center (not backface-culled!).
+        app.tab = 0;
+        app.zen = true;
+        app.sculpture = 3;
+        app.mesh_dirty = true;
+        ui.set_time(Duration::from_millis(600));
+        let changed = ui.run(&mut |ui| describe(&mut app, ui));
+        surface.redraw(&mut ui, changed);
+        let bg = app.active_palette().bg.0;
+        let center_non_bg = (360..460usize).flat_map(|y| (610..710usize).map(move |x| (x, y))).filter(|&(x, y)| surface.pixels[y * 1320 + x] != bg).count();
+        assert!(center_non_bg > 1500, "Holo Cube center should be visible, got {center_non_bg} non-bg pixels");
+        app.zen = false;
+
+        // Verify Widgets tab never clobbers a custom blur slider value on entry.
+        app.cfg.blur = 4.0;
+        app.tab = 4;
+        ui.set_time(Duration::from_millis(640));
+        let _ = ui.run(&mut |ui| describe(&mut app, ui));
+        assert!((app.cfg.blur - 4.0).abs() < 1e-3, "Widgets tab clobbered blur to {}", app.cfg.blur);
+
+        // Verify Node Graph preserves unwired node values instead of zeroing them out.
+        app.graph.nodes[0].data = 1.75;
+        app.graph.wires.retain(|w| w.to != (3, 0));
+        app.tab = 2;
+        for f in 0..3u64 {
+            ui.set_time(Duration::from_millis(680 + f * 16));
+            let _ = ui.run(&mut |ui| describe(&mut app, ui));
+        }
+        assert!((app.graph.nodes[0].data - 1.75).abs() < 1e-3, "Unwired node data wiped: {}", app.graph.nodes[0].data);
+        assert_eq!(app.cfg.speed, 0.0);
+
+        // Verify top-bar Burst button fits cleanly inside 1320px (zero horizontal overflow).
+        app.tab = 0;
+        let nodes = ui.access_nodes();
+        if let Some(burst) = nodes.iter().find(|n| n.name == "Burst") {
+            assert!(burst.rect.right() <= 1320.0, "Top bar overflowed 1320px: Burst right = {}", burst.rect.right());
         }
     }
 }

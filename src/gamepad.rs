@@ -42,7 +42,8 @@ struct GamepadState {
     held: u16,
     repeat_dir: Option<GamepadButton>,
     repeat_at: Duration,
-    connected: bool,
+    next_probe: Duration,
+    slot: Option<u32>,
 }
 
 impl Ui {
@@ -69,29 +70,38 @@ impl Ui {
 
     /// Polls connected game controllers (Windows XInput loaded dynamically at runtime; graceful
     /// no-op elsewhere) and routes pressed buttons into [`gamepad_button`](Self::gamepad_button).
+    ///
+    /// Disconnected slots are probed on a slow cadence (every 2 s) so Windows HID enumeration
+    /// never stalls high-FPS frames when no controller is attached.
     pub fn poll_gamepad(&mut self) {
         let now = self.now;
-        let sample = poll_native();
         let any = self.gamepad_state.get_or_insert_with(|| Box::new(GamepadState::default()));
         let Some(state) = any.downcast_mut::<GamepadState>() else { return };
-        let Some(mask) = sample else {
-            (state.held, state.repeat_dir, state.connected) = (0, None, false);
-            self.wake_after(Duration::from_millis(250));
+        if now < state.next_probe {
+            return;
+        }
+        let sample = poll_native(state.slot);
+        let Some((slot, mask)) = sample else {
+            (state.held, state.repeat_dir, state.slot) = (0, None, None);
+            state.next_probe = now + Duration::from_secs(2);
             return;
         };
-        state.connected = true;
+        state.slot = Some(slot);
+        state.next_probe = now + Duration::from_millis(16);
         let pressed = mask & !state.held;
         state.held = mask;
-        let mut fire = Vec::new();
+        let (mut fire, mut count) = ([GamepadButton::Up; 13], 0usize);
         for (bit, btn) in BUTTON_MAP {
             if pressed & bit != 0 {
-                fire.push(btn);
+                fire[count] = btn;
+                count += 1;
             }
         }
         let held_dir = DIR_MAP.iter().find_map(|&(bit, btn)| (mask & bit != 0).then_some(btn));
         match (held_dir, state.repeat_dir) {
             (Some(dir), Some(was)) if dir == was && now >= state.repeat_at => {
-                fire.push(dir);
+                fire[count] = dir;
+                count += 1;
                 state.repeat_at = now + Duration::from_millis(110);
             }
             (Some(dir), was) if was != Some(dir) => {
@@ -101,10 +111,10 @@ impl Ui {
             (None, _) => state.repeat_dir = None,
             _ => {}
         }
-        for btn in fire {
+        for &btn in &fire[..count] {
             self.gamepad_button(btn);
         }
-        self.wake_after(Duration::from_millis(33));
+        self.wake_after(Duration::from_millis(16));
     }
 }
 
@@ -155,7 +165,7 @@ fn load_xinput() -> Option<unsafe extern "system" fn(u32, *mut u8) -> u32> {
 }
 
 #[cfg(windows)]
-fn poll_native() -> Option<u16> {
+fn poll_native(active: Option<u32>) -> Option<(u32, u16)> {
     use std::sync::OnceLock;
 
     #[repr(C)]
@@ -180,7 +190,8 @@ fn poll_native() -> Option<u16> {
     let get_state = (*FN.get_or_init(load_xinput))?;
 
     const DEADZONE: i16 = 9_000;
-    for pad in 0..4u32 {
+    let range = active.map_or(0..4u32, |s| s..s + 1);
+    for pad in range {
         let mut state = XInputState::default();
         if unsafe { get_state(pad, (&raw mut state).cast()) } == 0 {
             let mut mask = state.gamepad.buttons;
@@ -198,14 +209,14 @@ fn poll_native() -> Option<u16> {
             } else {
                 0
             };
-            return Some(mask);
+            return Some((pad, mask));
         }
     }
     None
 }
 
 #[cfg(not(windows))]
-fn poll_native() -> Option<u16> {
+fn poll_native(_active: Option<u32>) -> Option<(u32, u16)> {
     None
 }
 

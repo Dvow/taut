@@ -366,8 +366,9 @@ impl Ui {
         let lane_h = ((height.max(80.0) - ruler_h) / tracks.len().max(1) as f32).clamp(22.0, 34.0);
         let total_h = ruler_h + lane_h * tracks.len().max(1) as f32;
 
-        let lane_w = (self.available_size().w - header_w).max(120.0);
+        let avail_w = (self.available_size().w - header_w).max(120.0);
         let resp = self.el().flow(Flow::Stack).w(Length::Grow(1.0)).h(Length::Px(total_h)).radius(8.0).fill(t.panel).border(t.line_strong, 1.0).clip().sense().focusable().open();
+        let lane_w = if resp.rect.w > header_w + 20.0 { resp.rect.w - header_w } else { avail_w };
 
         // Track rows + header column.
         self.column().grow().open();
@@ -419,9 +420,13 @@ impl Ui {
         self.close();
 
         self.el().flow(Flow::Stack).grow().h(Length::Px(lane_h)).open();
+        let (mut outer, mut inner) = (Path::new(), Path::new());
+        outer.move_to(6.0, 0.0).line_to(12.0, 6.0).line_to(6.0, 12.0).line_to(0.0, 6.0).close();
+        inner.move_to(6.0, 1.4).line_to(10.6, 6.0).line_to(6.0, 10.6).line_to(1.4, 6.0).close();
         for &kt in &track.keys {
             let x = (kt / dur).clamp(0.0, 1.0) * lane_w;
-            self.el().place(Align::Start).offset(x - 4.5, lane_h * 0.5 - 4.5).size(9.0, 9.0).radius(2.0).fill(track.color).border(Color::WHITE, 1.0).rotate(45.0).show();
+            self.el().place(Align::Start).offset(x - 6.0, lane_h * 0.5 - 6.0).size(12.0, 12.0).shape(&outer, Color::WHITE).show();
+            self.el().place(Align::Start).offset(x - 6.0, lane_h * 0.5 - 6.0).size(12.0, 12.0).shape(&inner, track.color).show();
         }
         self.close();
         self.close();
