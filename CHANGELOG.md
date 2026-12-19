@@ -3,6 +3,18 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.5.0 (2026-12-18)
+
+- **Faster CPU 2D & 3D rendering:** bit-exact radial gradients and flat-interior outer shadows,
+  16-pixel affine perspective-correct sub-span textured 3D rasterization across all CPU cores with
+  `floor()` UV wrapping, and shared-mesh specular/lighting without per-instance allocations.
+- **Showcase 3D games & performance:** added *Void Runner* (3D arcade) and *Aether Realm* (3D
+  open-world adventure with baked world geometry, sky dome, combat and boss arena) to `showcase`,
+  fixed back-face winding on closed 3D meshes under `.one_sided()`, and optimized all 10 tabs.
+- **Fixed:** case-insensitive `Event::KeyUp` cleanup in `Ui`, explicit `unsafe` blocks around
+  macOS `NSVisualEffectView` FFI calls for Rust 2024, and reading the final web video frame on
+  `ended` in Safari.
+
 ## 0.4.0 (2026-12-18)
 
 - **Closure-scoped containers:** `El::with(|ui| …)` opens a box, runs its body and closes it,

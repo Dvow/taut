@@ -87,7 +87,7 @@ files handed to the page are read with `taut::web::picked`. What differs there:
 
 Features (off by default) cover what the calls can't reveal: `right-to-left`, `brahmic`,
 `shaping`, `touch`, `emoji`, `fallback-fonts`, `cff`, `woff2`, `hinting`, `color-profiles`,
-`rare-jpeg` (`taut = { version = "0.4", features = ["emoji"] }`). Costs: `docs/costs-and-speed.md`.
+`rare-jpeg` (`taut = { version = "0.5", features = ["emoji"] }`). Costs: `docs/costs-and-speed.md`.
 
 ## Three rules
 
