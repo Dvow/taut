@@ -951,6 +951,9 @@ unsafe fn class_alloc(class: Obj) -> Obj {
 }
 
 /// Places an `NSVisualEffectView` behind `view` as `window`'s content view for macOS vibrancy.
+///
+/// # Safety
+/// `window` is a valid `NSWindow` and `view` is a valid `NSView` owned by the caller.
 #[cold]
 unsafe fn attach_vibrancy(window: Obj, view: Obj, frame: NSRect, backdrop: crate::platform::Backdrop) {
     let material: isize = match backdrop {
@@ -960,15 +963,18 @@ unsafe fn attach_vibrancy(window: Obj, view: Obj, frame: NSRect, backdrop: crate
         crate::platform::Backdrop::Acrylic => 13,
         crate::platform::Backdrop::None => return,
     };
-    let effect: Obj = send(class_alloc(class(c"NSVisualEffectView")), c"initWithFrame:", (frame,));
-    send::<()>(effect, c"setMaterial:", (material,));
-    send::<()>(effect, c"setBlendingMode:", (0isize,));
-    send::<()>(effect, c"setState:", (1isize,));
-    send::<()>(effect, c"setAutoresizingMask:", (18usize,));
-    send::<()>(view, c"setAutoresizingMask:", (18usize,));
-    send::<()>(effect, c"addSubview:", (view,));
-    send::<()>(window, c"setContentView:", (effect,));
-    send::<()>(effect, c"release", ());
+    // SAFETY: as the caller promises; `effect` is released after `window` retains it.
+    unsafe {
+        let effect: Obj = send(class_alloc(class(c"NSVisualEffectView")), c"initWithFrame:", (frame,));
+        send::<()>(effect, c"setMaterial:", (material,));
+        send::<()>(effect, c"setBlendingMode:", (0isize,));
+        send::<()>(effect, c"setState:", (1isize,));
+        send::<()>(effect, c"setAutoresizingMask:", (18usize,));
+        send::<()>(view, c"setAutoresizingMask:", (18usize,));
+        send::<()>(effect, c"addSubview:", (view,));
+        send::<()>(window, c"setContentView:", (effect,));
+        send::<()>(effect, c"release", ());
+    }
 }
 
 /// A view's layer, which shows its pixels: at its top left, unscaled, never drawn by AppKit; a
