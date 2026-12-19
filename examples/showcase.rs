@@ -188,7 +188,12 @@ struct Meshes {
     bolt: Mesh,
     track: Mesh,
     unit_box: Mesh,
-    foliage: Mesh,
+    sphere: Mesh,
+    capsule: Mesh,
+    sword: Mesh,
+    slash_arc: Mesh,
+    shadow_disc: Mesh,
+    stone_tex: Picture,
     world_terrain: Mesh,
     emblem: Drawing,
     terrain_tris: Vec<[u32; 3]>,
@@ -324,6 +329,8 @@ struct WorldNpc {
 }
 
 struct WorldEnemy {
+    name: &'static str,
+    is_boss: bool,
     x: f32,
     z: f32,
     home_x: f32,
@@ -333,6 +340,8 @@ struct WorldEnemy {
     hp: u8,
     max_hp: u8,
     hit_flash: f32,
+    telegraph: f32,
+    lunge_cd: f32,
     respawn: f32,
     vx: f32,
     vz: f32,
@@ -351,7 +360,26 @@ struct WorldPlatform {
     w: f32,
     d: f32,
     top_y: f32,
+    textured: bool,
     color: Color,
+}
+
+struct EnergyWave {
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vz: f32,
+    yaw: f32,
+    life: f32,
+}
+
+struct FloatingText {
+    pos: [f32; 3],
+    text: String,
+    color: Color,
+    age: f32,
+    life: f32,
 }
 
 struct AetherWorld {
@@ -364,102 +392,177 @@ struct AetherWorld {
     yaw: f32,
     walk_phase: f32,
     grounded: bool,
+    coyote: f32,
+    jumps_left: u8,
+    roll_timer: f32,
+    roll_cd: f32,
     cam_yaw: f32,
     cam_pitch: f32,
     cam_dist: f32,
+    cam_pos: [f32; 3],
+    cam_shake: f32,
     cam_dragged: bool,
     hp: u8,
     max_hp: u8,
+    level: u8,
     stamina: f32,
     xp: u32,
     invuln: f32,
+    hitstop: f32,
     slash_timer: f32,
     slash_cd: f32,
+    combo_step: u8,
+    combo_window: f32,
+    wave_cd: f32,
     heal_accum: f32,
     time: f32,
+    boss_defeated: bool,
     talk_npc: Option<usize>,
     near_npc: Option<usize>,
     npcs: Vec<WorldNpc>,
     enemies: Vec<WorldEnemy>,
     shards: Vec<WorldShard>,
     platforms: Vec<WorldPlatform>,
+    jump_pads: Vec<[f32; 3]>,
     trees: Vec<([f32; 2], f32, bool)>,
+    waves: Vec<EnergyWave>,
+    popups: Vec<FloatingText>,
 }
 
 impl AetherWorld {
     fn new() -> Self {
+        let east_h = world_height(18.0, -9.5);
+        let north_h = world_height(-4.0, -24.0);
         let platforms = vec![
-            // Central shrine dais (two stepped tiers)
-            WorldPlatform { x: 0.0, z: 0.0, w: 9.2, d: 9.2, top_y: 0.55, color: Color::rgb(0x3a4664) },
-            WorldPlatform { x: 0.0, z: 0.0, w: 5.2, d: 5.2, top_y: 1.15, color: Color::rgb(0x4a597c) },
-            // Stepping stones up to the Eastern Crystal Ruin
-            WorldPlatform { x: 14.0, z: -6.0, w: 3.4, d: 3.4, top_y: world_height(14.0, -6.0) + 1.1, color: Color::rgb(0x52607e) },
-            WorldPlatform { x: 18.0, z: -9.5, w: 4.8, d: 4.8, top_y: world_height(18.0, -9.5) + 2.1, color: Color::rgb(0x5e6e90) },
-            // Northern Hilltop Watchtower plinth
-            WorldPlatform { x: -4.0, z: -24.0, w: 6.4, d: 6.4, top_y: world_height(-4.0, -24.0) + 1.35, color: Color::rgb(0x4b5875) },
-            // Southern Pond wooden pier
-            WorldPlatform { x: 2.0, z: 16.5, w: 3.6, d: 7.2, top_y: 0.25, color: Color::rgb(0x7c5838) },
+            // Central shrine dais (two wide stone-textured tiers + stairs)
+            WorldPlatform { x: 0.0, z: 0.0, w: 9.6, d: 9.6, top_y: 0.52, textured: true, color: Color::WHITE },
+            WorldPlatform { x: 0.0, z: 0.0, w: 5.6, d: 5.6, top_y: 1.08, textured: true, color: Color::WHITE },
+            // Stepping stones & elevated Eastern Crystal Ruin
+            WorldPlatform { x: 14.0, z: -6.0, w: 3.6, d: 3.6, top_y: world_height(14.0, -6.0) + 1.15, textured: true, color: Color::WHITE },
+            WorldPlatform { x: 18.0, z: -9.5, w: 5.4, d: 5.4, top_y: east_h + 2.25, textured: true, color: Color::WHITE },
+            // Floating Sky Island above the valley (reached via jump pad!)
+            WorldPlatform { x: 8.5, z: -16.5, w: 5.8, d: 5.8, top_y: 6.4, textured: true, color: Color::rgb(0xc7d8ff) },
+            // Northern Boss Watchtower Arena plinth
+            WorldPlatform { x: -4.0, z: -24.0, w: 10.5, d: 10.5, top_y: north_h + 1.1, textured: true, color: Color::WHITE },
+            // Southern Pond timber pier
+            WorldPlatform { x: 2.0, z: 16.5, w: 3.8, d: 7.4, top_y: 0.28, textured: false, color: Color::rgb(0x8c5e3c) },
+        ];
+        let jump_pads = vec![
+            [11.2, world_height(11.2, -3.5) + 0.08, -3.5],
+            [18.0, east_h + 2.33, -9.5],
+            [-9.5, world_height(-9.5, -18.5) + 0.08, -18.5],
         ];
         let npcs = vec![
             WorldNpc {
                 name: "Elder Lyra",
                 role: "Shrine Keeper",
-                x: -2.8,
-                z: -2.2,
-                home_x: -2.8,
-                home_z: -2.2,
+                x: -3.0,
+                z: -2.4,
+                home_x: -3.0,
+                home_z: -2.4,
                 yaw: 0.6,
                 walk_phase: 0.0,
                 patrol_r: 0.0,
-                body_color: Color::rgb(0x3b82f6),
+                body_color: Color::rgb(0x2563eb),
                 accent: Color::rgb(0xfde047),
-                line_before: "Welcome, traveler! Seven Aether Shards lie across the hills, ruins, and pond pier. Collect them all to awaken the Shrine!",
-                line_after: "Magnificent! All 7 Aether Shards resonate in harmony. The Shrine's light is restored across the realm!",
+                line_before: "Welcome, Knight! Gather the 7 Aether Shards across the valley, ruins, and floating Sky Island — then challenge the Aether Warden on the northern ridge!",
+                line_after: "All 7 Aether Shards sing in unison! Your blade glows with full resonance — the realm is safe!",
             },
             WorldNpc {
                 name: "Forge-Bot K9",
                 role: "Blade Smith",
-                x: 8.5,
-                z: 4.2,
-                home_x: 8.5,
-                home_z: 4.2,
+                x: 8.2,
+                z: 4.5,
+                home_x: 8.2,
+                home_z: 4.5,
                 yaw: -1.2,
                 walk_phase: 0.0,
-                patrol_r: 1.8,
-                body_color: Color::rgb(0x14b8a6),
+                patrol_r: 2.0,
+                body_color: Color::rgb(0x0d9488),
                 accent: Color::rgb(0x38bdf8),
-                line_before: "Left-Click or press F to unleash your Energy Blade against Crimson Sentinels. Stand on the Central Shrine to restore Hearts!",
-                line_after: "Sensors at 100%! Every Aether Shard is online — your blade cuts clean through any sentinel in the valley.",
+                line_before: "Tap Click / F for a 3-hit sword combo! Press R (or Right-Click) to hurl a crescent Aether Wave, Shift to dodge-roll, and double-tap Space to double jump!",
+                line_after: "Combat telemetry peak! Your Energy Blade is operating at maximum resonance!",
             },
             WorldNpc {
                 name: "Scout Vex",
                 role: "Ridge Ranger",
-                x: -11.5,
-                z: -13.0,
-                home_x: -11.5,
-                home_z: -13.0,
+                x: -11.0,
+                z: -11.5,
+                home_x: -11.0,
+                home_z: -11.5,
                 yaw: 2.1,
                 walk_phase: 0.0,
-                patrol_r: 4.2,
-                body_color: Color::rgb(0x22c55e),
-                accent: Color::rgb(0xa7f3d0),
-                line_before: "Try jumping onto the stepping stones at the Eastern Ruins — there's a shard perched high on the upper platform!",
-                line_after: "Nice footwork! You explored every corner of the ridge and cleared the valley.",
+                patrol_r: 4.4,
+                body_color: Color::rgb(0x16a34a),
+                accent: Color::rgb(0x86efac),
+                line_before: "Step onto the glowing cyan Jump Pads to vault onto the Eastern Ruins and the Floating Sky Island! Watch out for the Warden's red `!` telegraph before it lunges!",
+                line_after: "What a climb! Not many travelers reach the Sky Island and best the northern ridge.",
             },
         ];
         let enemies = vec![
-            WorldEnemy { x: 16.0, z: -2.0, home_x: 16.0, home_z: -2.0, yaw: 0.0, walk_phase: 0.0, hp: 3, max_hp: 3, hit_flash: 0.0, respawn: 0.0, vx: 0.0, vz: 0.0 },
-            WorldEnemy { x: -16.5, z: -8.0, home_x: -16.5, home_z: -8.0, yaw: 1.5, walk_phase: 1.2, hp: 3, max_hp: 3, hit_flash: 0.0, respawn: 0.0, vx: 0.0, vz: 0.0 },
-            WorldEnemy { x: -2.0, z: -18.5, home_x: -2.0, home_z: -18.5, yaw: 3.1, walk_phase: 2.4, hp: 3, max_hp: 3, hit_flash: 0.0, respawn: 0.0, vx: 0.0, vz: 0.0 },
+            WorldEnemy {
+                name: "Crimson Sentinel",
+                is_boss: false,
+                x: 15.5,
+                z: -1.5,
+                home_x: 15.5,
+                home_z: -1.5,
+                yaw: 0.0,
+                walk_phase: 0.0,
+                hp: 4,
+                max_hp: 4,
+                hit_flash: 0.0,
+                telegraph: 0.0,
+                lunge_cd: 1.5,
+                respawn: 0.0,
+                vx: 0.0,
+                vz: 0.0,
+            },
+            WorldEnemy {
+                name: "Crimson Sentinel",
+                is_boss: false,
+                x: -16.5,
+                z: -6.0,
+                home_x: -16.5,
+                home_z: -6.0,
+                yaw: 1.5,
+                walk_phase: 1.2,
+                hp: 4,
+                max_hp: 4,
+                hit_flash: 0.0,
+                telegraph: 0.0,
+                lunge_cd: 2.0,
+                respawn: 0.0,
+                vx: 0.0,
+                vz: 0.0,
+            },
+            WorldEnemy {
+                name: "Aether Warden",
+                is_boss: true,
+                x: -4.0,
+                z: -24.0,
+                home_x: -4.0,
+                home_z: -24.0,
+                yaw: 0.0,
+                walk_phase: 0.0,
+                hp: 14,
+                max_hp: 14,
+                hit_flash: 0.0,
+                telegraph: 0.0,
+                lunge_cd: 2.2,
+                respawn: 0.0,
+                vx: 0.0,
+                vz: 0.0,
+            },
         ];
         let shards = vec![
-            WorldShard { x: 0.0, z: 0.0, y_bonus: 2.4, collected: false },
-            WorldShard { x: 18.0, z: -9.5, y_bonus: 3.2, collected: false },
+            WorldShard { x: 0.0, z: 0.0, y_bonus: 2.2, collected: false },
+            WorldShard { x: 18.0, z: -9.5, y_bonus: 3.4, collected: false },
+            WorldShard { x: 8.5, z: -16.5, y_bonus: 7.7 - world_height(8.5, -16.5), collected: false },
             WorldShard { x: -4.0, z: -24.0, y_bonus: 2.5, collected: false },
-            WorldShard { x: 2.0, z: 19.2, y_bonus: 1.3, collected: false },
-            WorldShard { x: -19.0, z: 8.5, y_bonus: 1.4, collected: false },
-            WorldShard { x: 19.5, z: 13.0, y_bonus: 1.4, collected: false },
-            WorldShard { x: -17.5, z: -19.5, y_bonus: 1.5, collected: false },
+            WorldShard { x: 2.0, z: 19.3, y_bonus: 1.35, collected: false },
+            WorldShard { x: -19.0, z: 8.5, y_bonus: 1.45, collected: false },
+            WorldShard { x: 19.5, z: 13.0, y_bonus: 1.45, collected: false },
         ];
         let trees = vec![
             ([-11.0, 6.0], 1.15, false),
@@ -467,9 +570,9 @@ impl AetherWorld {
             ([-22.0, 4.0], 1.25, false),
             ([-24.0, -5.0], 1.4, false),
             ([-18.0, -16.0], 1.2, true),
-            ([-12.0, -25.0], 1.3, false),
-            ([6.0, -25.0], 1.35, true),
-            ([14.0, -20.0], 1.2, false),
+            ([-12.5, -25.0], 1.3, false),
+            ([6.5, -25.5], 1.35, true),
+            ([14.5, -20.5], 1.2, false),
             ([23.0, -14.0], 1.4, false),
             ([24.0, -2.0], 1.15, true),
             ([22.0, 9.0], 1.3, false),
@@ -479,38 +582,71 @@ impl AetherWorld {
             ([-14.5, 19.5], 1.1, true),
             ([-25.0, 15.0], 1.45, false),
             ([26.0, 18.0], 1.3, false),
-            ([4.0, -13.0], 1.05, true),
+            ([4.2, -12.5], 1.05, true),
         ];
         Self {
             px: 0.0,
             py: 1.15,
-            pz: 5.5,
+            pz: 5.8,
             vx: 0.0,
             vy: 0.0,
             vz: 0.0,
             yaw: std::f32::consts::PI,
             walk_phase: 0.0,
             grounded: true,
+            coyote: 0.12,
+            jumps_left: 2,
+            roll_timer: 0.0,
+            roll_cd: 0.0,
             cam_yaw: 0.0,
-            cam_pitch: 0.36,
-            cam_dist: 13.5,
+            cam_pitch: 0.34,
+            cam_dist: 13.0,
+            cam_pos: [0.0, 6.4, 18.0],
+            cam_shake: 0.0,
             cam_dragged: false,
             hp: 5,
             max_hp: 5,
+            level: 1,
             stamina: 1.0,
             xp: 0,
             invuln: 0.0,
+            hitstop: 0.0,
             slash_timer: 0.0,
             slash_cd: 0.0,
+            combo_step: 0,
+            combo_window: 0.0,
+            wave_cd: 0.0,
             heal_accum: 0.0,
             time: 0.0,
+            boss_defeated: false,
             talk_npc: None,
             near_npc: None,
             npcs,
             enemies,
             shards,
             platforms,
+            jump_pads,
             trees,
+            waves: Vec::with_capacity(8),
+            popups: Vec::with_capacity(16),
+        }
+    }
+
+    fn spawn_popup(&mut self, pos: [f32; 3], text: impl Into<String>, color: Color) {
+        if self.popups.len() >= 18 {
+            self.popups.remove(0);
+        }
+        self.popups.push(FloatingText { pos, text: text.into(), color, age: 0.0, life: 1.15 });
+    }
+
+    fn add_xp(&mut self, amount: u32, pos: [f32; 3]) {
+        self.xp += amount;
+        let next_lvl = (1 + self.xp / 500).min(9) as u8;
+        if next_lvl > self.level {
+            self.level = next_lvl;
+            self.max_hp = (5 + (self.level - 1).min(3)).min(8);
+            self.hp = self.max_hp;
+            self.spawn_popup([pos[0], pos[1] + 0.9, pos[2]], format!("LEVEL {}!", self.level), Color::rgb(0xfde047));
         }
     }
 
@@ -521,8 +657,8 @@ impl AetherWorld {
     fn ground_at(&self, x: f32, z: f32, feet_y: f32) -> f32 {
         let mut h = world_height(x, z);
         for p in &self.platforms {
-            let on_xz = (x - p.x).abs() <= p.w * 0.5 + 0.35 && (z - p.z).abs() <= p.d * 0.5 + 0.35;
-            if on_xz && feet_y >= p.top_y - 0.85 && p.top_y > h {
+            let on_xz = (x - p.x).abs() <= p.w * 0.5 + 0.42 && (z - p.z).abs() <= p.d * 0.5 + 0.42;
+            if on_xz && feet_y >= p.top_y - 0.95 && p.top_y > h {
                 h = p.top_y;
             }
         }
@@ -530,18 +666,20 @@ impl AetherWorld {
     }
 
     fn zone_name(&self) -> &'static str {
-        if self.px.hypot(self.pz) < 8.0 {
+        if self.py > 5.2 {
+            "Floating Sky Island"
+        } else if self.px.hypot(self.pz) < 8.0 {
             "Central Shrine (Healing)"
         } else if self.pz > 12.0 && self.px.abs() < 11.0 {
             "Azure Pond Pier"
         } else if self.px > 10.0 && self.pz < 0.0 {
             "Eastern Crystal Ruins"
         } else if self.pz < -15.0 {
-            "Northern Watchtower Ridge"
+            "Warden's Watchtower"
         } else if self.px < -10.0 {
             "Whispering Pines"
         } else {
-            "Emerald Valley"
+            "Sunlit Valley"
         }
     }
 }
@@ -1227,7 +1365,7 @@ fn build_highway(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
     (pts, tris, cols)
 }
 
-fn build_unit_box() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+fn build_unit_box() -> TexturedMesh {
     let s = 0.5f32;
     let faces: [[[f32; 3]; 4]; 6] = [
         [[-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s]],
@@ -1237,59 +1375,249 @@ fn build_unit_box() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
         [[-s, s, s], [s, s, s], [s, s, -s], [-s, s, -s]],
         [[-s, -s, -s], [s, -s, -s], [s, -s, s], [-s, -s, s]],
     ];
-    let (mut pts, mut tris) = (Vec::with_capacity(24), Vec::with_capacity(12));
+    let (mut pts, mut tris, mut uvs) = (Vec::with_capacity(24), Vec::with_capacity(12), Vec::with_capacity(24));
     for [a, b, c, d] in faces {
         let base = pts.len() as u32;
         pts.extend([a, b, c, d]);
+        uvs.extend([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
         tris.extend([[base, base + 2, base + 1], [base, base + 3, base + 2]]);
+    }
+    TexturedMesh { pts, tris, uvs }
+}
+
+fn build_stone_texture() -> (usize, Vec<u32>) {
+    let n = 128usize;
+    let mut px = vec![0u32; n * n];
+    for y in 0..n {
+        let row = y / 32;
+        let ly = y % 32;
+        for x in 0..n {
+            let sx = (x + if row % 2 == 1 { 32 } else { 0 }) % n;
+            let lx = sx % 64;
+            let mortar = ly < 3 || lx < 3;
+            let bevel_hi = (ly == 3 || ly == 4 || lx == 3 || lx == 4) && !mortar;
+            let bevel_lo = (ly >= 30 || lx >= 62) && !mortar;
+            let h = ((x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263)) >> 20) & 31;
+            let grain = (h as f32 / 31.0 - 0.5) * 0.14;
+            let brick_tint = (((sx / 64 + row * 3) % 5) as f32) * 0.03;
+            let mut base = Color::rgb(0x64708a).lerp(Color::rgb(0x7c8aa6), (0.35 + brick_tint + grain).clamp(0.0, 1.0));
+            if mortar {
+                base = Color::rgb(0x2c364b).lerp(Color::rgb(0x2d5a47), if (x + y) % 7 < 2 { 0.45 } else { 0.1 });
+            } else if bevel_hi {
+                base = base.lerp(Color::rgb(0xdbe7ff), 0.28);
+            } else if bevel_lo {
+                base = base.lerp(Color::rgb(0x1f283b), 0.32);
+            }
+            px[y * n + x] = base.0;
+        }
+    }
+    (n, px)
+}
+
+fn build_shaded_sphere(stacks: usize, slices: usize) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let (mut pts, mut tris) = (Vec::with_capacity((stacks + 1) * slices), Vec::with_capacity(stacks * slices * 2));
+    for i in 0..=stacks {
+        let phi = (i as f32 / stacks as f32) * std::f32::consts::PI;
+        let (sp, cp) = phi.sin_cos();
+        for j in 0..slices {
+            let theta = (j as f32 / slices as f32) * TAU;
+            let (st, ct) = theta.sin_cos();
+            pts.push([sp * ct * 0.5, cp * 0.5, sp * st * 0.5]);
+        }
+    }
+    for i in 0..stacks {
+        for j in 0..slices {
+            let nj = (j + 1) % slices;
+            let (a, b, c, d) = ((i * slices + j) as u32, ((i + 1) * slices + j) as u32, ((i + 1) * slices + nj) as u32, (i * slices + nj) as u32);
+            if i > 0 {
+                tris.push([a, d, b]);
+            }
+            if i + 1 < stacks {
+                tris.push([b, d, c]);
+            }
+        }
     }
     (pts, tris)
 }
 
-fn build_foliage_cone() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
-    let sides = 8usize;
-    let (mut pts, mut tris) = (Vec::with_capacity(sides + 2), Vec::with_capacity(sides * 2));
-    pts.push([0.0, 1.0, 0.0]);
+fn build_capsule(slices: usize) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    // Unit-height smooth rounded capsule along Y (`-0.5..=0.5`, radius `0.5`).
+    let rings: [(f32, f32); 7] = [(-0.5, 0.0), (-0.43, 0.34), (-0.30, 0.50), (0.0, 0.50), (0.30, 0.50), (0.43, 0.34), (0.5, 0.0)];
+    let (mut pts, mut tris) = (Vec::with_capacity(rings.len() * slices), Vec::with_capacity(rings.len() * slices * 2));
+    for (y, r) in rings {
+        for j in 0..slices {
+            let a = (j as f32 / slices as f32) * TAU;
+            pts.push([a.cos() * r, y, a.sin() * r]);
+        }
+    }
+    for i in 0..(rings.len() - 1) {
+        for j in 0..slices {
+            let nj = (j + 1) % slices;
+            let (a, b, c, d) = ((i * slices + j) as u32, ((i + 1) * slices + j) as u32, ((i + 1) * slices + nj) as u32, (i * slices + nj) as u32);
+            tris.extend([[a, b, d], [b, c, d]]);
+        }
+    }
+    (pts, tris)
+}
+
+fn build_fantasy_sword() -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
+    // Sculpted energy broadsword pointing up +Y from grip origin `y = 0`.
+    let pts = vec![
+        // Pommel & hilt
+        [0.0, -0.26, 0.0],  // 0: pommel tip
+        [-0.08, 0.02, 0.0], // 1: grip L
+        [0.08, 0.02, 0.0],  // 2: grip R
+        [0.0, 0.02, 0.08],  // 3: grip F
+        [0.0, 0.02, -0.08], // 4: grip B
+        // Crossguard
+        [-0.36, 0.06, 0.0], // 5: guard L
+        [0.36, 0.06, 0.0],  // 6: guard R
+        [0.0, 0.14, 0.12],  // 7: guard top F
+        [0.0, 0.14, -0.12], // 8: guard top B
+        // Tapered crystal blade
+        [-0.14, 0.14, 0.0], // 9: blade base L
+        [0.14, 0.14, 0.0],  // 10: blade base R
+        [0.0, 0.92, 0.09],  // 11: mid ridge F
+        [0.0, 0.92, -0.09], // 12: mid ridge B
+        [-0.11, 1.25, 0.0], // 13: blade shoulder L
+        [0.11, 1.25, 0.0],  // 14: blade shoulder R
+        [0.0, 1.65, 0.0],   // 15: blade tip
+    ];
+    let (gold, core, glow) = (Color::rgb(0xf59e0b), Color::rgb(0x38bdf8), Color::rgb(0xe0f2fe));
+    let cols = vec![gold, Color::rgb(0x334155), Color::rgb(0x334155), Color::rgb(0x475569), Color::rgb(0x475569), gold, gold, Color::rgb(0xfde68a), Color::rgb(0xfde68a), core, core, glow, glow, glow, glow, Color::WHITE];
+    let tris = vec![
+        // Hilt
+        [0, 1, 3],
+        [0, 3, 2],
+        [0, 2, 4],
+        [0, 4, 1],
+        // Crossguard
+        [5, 7, 6],
+        [6, 8, 5],
+        [5, 3, 7],
+        [6, 7, 3],
+        [5, 8, 4],
+        [6, 4, 8],
+        // Blade front
+        [9, 13, 11],
+        [10, 11, 14],
+        [9, 11, 10],
+        [13, 15, 11],
+        [11, 15, 14],
+        // Blade back
+        [9, 12, 13],
+        [10, 14, 12],
+        [9, 10, 12],
+        [13, 12, 15],
+        [12, 14, 15],
+    ];
+    (pts, tris, cols)
+}
+
+fn build_slash_arc() -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
+    // Curved horizontal glowing energy crescent spanning 150 degrees around +Z.
+    let segs = 12usize;
+    let (mut pts, mut cols, mut tris) = (Vec::with_capacity((segs + 1) * 2), Vec::with_capacity((segs + 1) * 2), Vec::with_capacity(segs * 2));
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32;
+        let a = (u - 0.5) * 2.55;
+        let (sa, ca) = a.sin_cos();
+        let width = 0.25 + (u * std::f32::consts::PI).sin() * 0.95;
+        let (r_in, r_out) = (1.35, 1.35 + width);
+        pts.push([sa * r_in, 0.0, ca * r_in]);
+        pts.push([sa * r_out, 0.05, ca * r_out]);
+        let lead = u.powf(0.7);
+        cols.push(Color::rgb(0x00c2ff).lerp(Color::rgb(0x7c5cff), 1.0 - lead));
+        cols.push(Color::rgb(0x38f2ff).lerp(Color::WHITE, lead));
+    }
+    for i in 0..segs {
+        let b = (i * 2) as u32;
+        tris.extend([[b, b + 1, b + 2], [b + 1, b + 3, b + 2]]);
+    }
+    (pts, tris, cols)
+}
+
+fn build_shadow_disc() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let sides = 10usize;
+    let (mut pts, mut tris) = (Vec::with_capacity(sides + 1), Vec::with_capacity(sides));
     pts.push([0.0, 0.0, 0.0]);
     for i in 0..sides {
         let a = (i as f32 / sides as f32) * TAU;
         pts.push([a.cos() * 0.5, 0.0, a.sin() * 0.5]);
     }
     for i in 0..sides {
-        let (a, b) = (2 + i as u32, 2 + ((i + 1) % sides) as u32);
+        let (a, b) = (1 + i as u32, 1 + ((i + 1) % sides) as u32);
         tris.push([0, a, b]);
-        tris.push([1, b, a]);
     }
     (pts, tris)
 }
 
 fn build_world_terrain() -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
-    let n = 34usize;
-    let half = 40.0f32;
+    // 42×42 rolling biome terrain with exact smooth analytical vertex normals + golden-hour sun
+    // + twilight-indigo sky ambient + warm atmospheric horizon mist (rendered `.unlit()` for
+    // silky smooth Gouraud shading with zero faceted triangle artifacts!).
+    let n = 42usize;
+    let half = 42.0f32;
     let step = (half * 2.0) / (n - 1) as f32;
+    let eps = 0.65f32;
+    let sun = norm3([0.58, 0.68, -0.45]);
+    let sky_tint = Color::rgb(0x324376);
+    let sun_tint = Color::rgb(0xffeed0);
+    let mist = Color::rgb(0x4c4177);
+    let (grass_shade, grass_sun, meadow_gold, cliff, sand, path_col, water_deep, water_shallow) = (
+        Color::rgb(0x1f6b57),
+        Color::rgb(0x49b66e),
+        Color::rgb(0x88c963),
+        Color::rgb(0x69748c),
+        Color::rgb(0xdcc28c),
+        Color::rgb(0x9a8f7c),
+        Color::rgb(0x0c4a6e),
+        Color::rgb(0x22d3ee),
+    );
     let (mut pts, mut cols, mut tris) = (Vec::with_capacity(n * n), Vec::with_capacity(n * n), Vec::with_capacity((n - 1) * (n - 1) * 2));
-    let (grass_lo, grass_hi, rock, sand, water, path_col) = (Color::rgb(0x1f4e3d), Color::rgb(0x2f7a52), Color::rgb(0x4b5568), Color::rgb(0x8a7d52), Color::rgb(0x0ea5e9), Color::rgb(0x525c73));
     for gz in 0..n {
         let z = -half + gz as f32 * step;
         for gx in 0..n {
             let x = -half + gx as f32 * step;
             let h = world_height(x, z);
-            let y = h.max(-0.22); // Flatten pond surface cleanly at y = -0.22
+            let is_water = h < -0.20;
+            let y = h.max(-0.22);
             pts.push([x, y, z]);
-            let r = x.hypot(z);
-            let edge_fade = (1.0 - ((r - 30.0) / 14.0).clamp(0.0, 1.0)).powf(1.2);
-            let col = if h < -0.20 {
-                water.lerp(Color::rgb(0x0369a1), ((-h - 0.2) * 0.8).clamp(0.0, 1.0))
-            } else if h < 0.05 && (x - 2.0).hypot(z - 18.5) < 9.5 {
-                sand
-            } else if r < 8.5 {
-                path_col.lerp(grass_lo, ((r - 5.2) / 3.3).clamp(0.0, 1.0))
-            } else if h > 2.3 {
-                grass_hi.lerp(rock, ((h - 2.3) / 1.8).clamp(0.0, 1.0))
+
+            let normal = if is_water {
+                [0.0, 1.0, 0.0]
             } else {
-                grass_lo.lerp(grass_hi, ((h + 0.5) / 2.6).clamp(0.0, 1.0))
+                norm3([world_height(x - eps, z) - world_height(x + eps, z), 2.0 * eps, world_height(x, z - eps) - world_height(x, z + eps)])
             };
-            cols.push(Color::rgb(0x0b1020).lerp(col, 0.28 + 0.72 * edge_fade));
+            let ndl = dot3(normal, sun).clamp(0.0, 1.0);
+            let slope = 1.0 - normal[1].clamp(0.0, 1.0);
+            let r = x.hypot(z);
+            let pond_d = (x - 2.0).hypot(z - 18.5);
+            let meadow_patch = ((x * 0.17).sin() * (z * 0.15).cos() * 0.5 + 0.5).clamp(0.0, 1.0);
+
+            let albedo = if is_water {
+                let depth = ((-h - 0.20) * 1.1).clamp(0.0, 1.0);
+                water_shallow.lerp(water_deep, depth)
+            } else if pond_d < 9.6 && h < 0.18 {
+                sand
+            } else if r < 8.4 || ((x - 2.0).abs() < 1.8 && z > 3.5 && z < 15.0) {
+                path_col.lerp(grass_sun, ((r - 6.0) / 3.0).clamp(0.0, 1.0) * 0.45)
+            } else if slope > 0.16 || h > 2.8 {
+                grass_shade.lerp(cliff, ((slope * 3.8).max((h - 2.5) * 0.45)).clamp(0.0, 1.0))
+            } else {
+                grass_shade.lerp(grass_sun, (h * 0.35 + 0.35).clamp(0.0, 1.0)).lerp(meadow_gold, meadow_patch * 0.32)
+            };
+
+            // Hemisphere sky-fill + warm directional sun + horizon sunset mist
+            let lit = if is_water {
+                albedo.lerp(Color::rgb(0xfcd34d), 0.14 + meadow_patch * 0.14)
+            } else {
+                let shaded = albedo.lerp(sky_tint, 0.42);
+                let sunlit = albedo.lerp(sun_tint, 0.22);
+                shaded.lerp(sunlit, 0.22 + ndl * 0.78)
+            };
+            let fog = ((r - 27.0) / 17.0).clamp(0.0, 1.0).powf(1.35);
+            cols.push(lit.lerp(mist, fog * 0.78));
         }
     }
     for gz in 0..(n - 1) {
@@ -1425,10 +1753,23 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
     let track = ui.add_mesh(h_pts, h_tris);
     ui.color_mesh(track, h_cols);
 
-    let (ub_pts, ub_tris) = build_unit_box();
-    let unit_box = ui.add_mesh(ub_pts, ub_tris);
-    let (fl_pts, fl_tris) = build_foliage_cone();
-    let foliage = ui.add_mesh(fl_pts, fl_tris);
+    let ub = build_unit_box();
+    let unit_box = ui.add_mesh(ub.pts, ub.tris);
+    ui.set_mesh_uvs(unit_box, ub.uvs);
+    let (sp_pts, sp_tris) = build_shaded_sphere(7, 12);
+    let sphere = ui.add_mesh(sp_pts, sp_tris);
+    let (cp_pts, cp_tris) = build_capsule(10);
+    let capsule = ui.add_mesh(cp_pts, cp_tris);
+    let (sw_pts, sw_tris, sw_cols) = build_fantasy_sword();
+    let sword = ui.add_mesh(sw_pts, sw_tris);
+    ui.color_mesh(sword, sw_cols);
+    let (sl_pts, sl_tris, sl_cols) = build_slash_arc();
+    let slash_arc = ui.add_mesh(sl_pts, sl_tris);
+    ui.color_mesh(slash_arc, sl_cols);
+    let (sd_pts, sd_tris) = build_shadow_disc();
+    let shadow_disc = ui.add_mesh(sd_pts, sd_tris);
+    let (sw_w, sw_px) = build_stone_texture();
+    let stone_tex = ui.add_picture(sw_w, sw_px);
     let (wt_pts, wt_tris, wt_cols) = build_world_terrain();
     let world_terrain = ui.add_mesh(wt_pts, wt_tris);
     ui.color_mesh(world_terrain, wt_cols);
@@ -1450,7 +1791,12 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
         bolt,
         track,
         unit_box,
-        foliage,
+        sphere,
+        capsule,
+        sword,
+        slash_arc,
+        shadow_disc,
+        stone_tex,
         world_terrain,
         emblem,
         terrain_tris,
