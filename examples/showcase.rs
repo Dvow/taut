@@ -447,11 +447,7 @@ impl AetherWorld {
             // Southern Pond timber pier
             WorldPlatform { x: 2.0, z: 16.5, w: 3.8, d: 7.4, top_y: 0.28, textured: false, color: Color::rgb(0x8c5e3c) },
         ];
-        let jump_pads = vec![
-            [11.2, world_height(11.2, -3.5) + 0.08, -3.5],
-            [18.0, east_h + 2.33, -9.5],
-            [-9.5, world_height(-9.5, -18.5) + 0.08, -18.5],
-        ];
+        let jump_pads = vec![[11.2, world_height(11.2, -3.5) + 0.08, -3.5], [18.0, east_h + 2.33, -9.5], [-9.5, world_height(-9.5, -18.5) + 0.08, -18.5]];
         let npcs = vec![
             WorldNpc {
                 name: "Elder Lyra",
@@ -655,14 +651,7 @@ impl AetherWorld {
     }
 
     fn ground_at(&self, x: f32, z: f32, feet_y: f32) -> f32 {
-        let mut h = world_height(x, z);
-        for p in &self.platforms {
-            let on_xz = (x - p.x).abs() <= p.w * 0.5 + 0.42 && (z - p.z).abs() <= p.d * 0.5 + 0.42;
-            if on_xz && feet_y >= p.top_y - 0.95 && p.top_y > h {
-                h = p.top_y;
-            }
-        }
-        h
+        ground_on_platforms(&self.platforms, x, z, feet_y)
     }
 
     fn zone_name(&self) -> &'static str {
@@ -682,6 +671,17 @@ impl AetherWorld {
             "Sunlit Valley"
         }
     }
+}
+
+fn ground_on_platforms(platforms: &[WorldPlatform], x: f32, z: f32, feet_y: f32) -> f32 {
+    let mut h = world_height(x, z);
+    for p in platforms {
+        let on_xz = (x - p.x).abs() <= p.w * 0.5 + 0.42 && (z - p.z).abs() <= p.d * 0.5 + 0.42;
+        if on_xz && feet_y >= p.top_y - 0.95 && p.top_y > h {
+            h = p.top_y;
+        }
+    }
+    h
 }
 
 fn world_height(x: f32, z: f32) -> f32 {
@@ -1430,10 +1430,10 @@ fn build_shaded_sphere(stacks: usize, slices: usize) -> (Vec<[f32; 3]>, Vec<[u32
             let nj = (j + 1) % slices;
             let (a, b, c, d) = ((i * slices + j) as u32, ((i + 1) * slices + j) as u32, ((i + 1) * slices + nj) as u32, (i * slices + nj) as u32);
             if i > 0 {
-                tris.push([a, d, b]);
+                tris.push([a, b, d]);
             }
             if i + 1 < stacks {
-                tris.push([b, d, c]);
+                tris.push([b, c, d]);
             }
         }
     }
@@ -1454,7 +1454,7 @@ fn build_capsule(slices: usize) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
         for j in 0..slices {
             let nj = (j + 1) % slices;
             let (a, b, c, d) = ((i * slices + j) as u32, ((i + 1) * slices + j) as u32, ((i + 1) * slices + nj) as u32, (i * slices + nj) as u32);
-            tris.extend([[a, b, d], [b, c, d]]);
+            tris.extend([[a, d, b], [b, d, c]]);
         }
     }
     (pts, tris)
@@ -1484,7 +1484,24 @@ fn build_fantasy_sword() -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
         [0.0, 1.65, 0.0],   // 15: blade tip
     ];
     let (gold, core, glow) = (Color::rgb(0xf59e0b), Color::rgb(0x38bdf8), Color::rgb(0xe0f2fe));
-    let cols = vec![gold, Color::rgb(0x334155), Color::rgb(0x334155), Color::rgb(0x475569), Color::rgb(0x475569), gold, gold, Color::rgb(0xfde68a), Color::rgb(0xfde68a), core, core, glow, glow, glow, glow, Color::WHITE];
+    let cols = vec![
+        gold,
+        Color::rgb(0x334155),
+        Color::rgb(0x334155),
+        Color::rgb(0x475569),
+        Color::rgb(0x475569),
+        gold,
+        gold,
+        Color::rgb(0xfde68a),
+        Color::rgb(0xfde68a),
+        core,
+        core,
+        glow,
+        glow,
+        glow,
+        glow,
+        Color::WHITE,
+    ];
     let tris = vec![
         // Hilt
         [0, 1, 3],
@@ -1564,16 +1581,8 @@ fn build_world_terrain() -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
     let sky_tint = Color::rgb(0x324376);
     let sun_tint = Color::rgb(0xffeed0);
     let mist = Color::rgb(0x4c4177);
-    let (grass_shade, grass_sun, meadow_gold, cliff, sand, path_col, water_deep, water_shallow) = (
-        Color::rgb(0x1f6b57),
-        Color::rgb(0x49b66e),
-        Color::rgb(0x88c963),
-        Color::rgb(0x69748c),
-        Color::rgb(0xdcc28c),
-        Color::rgb(0x9a8f7c),
-        Color::rgb(0x0c4a6e),
-        Color::rgb(0x22d3ee),
-    );
+    let (grass_shade, grass_sun, meadow_gold, cliff, sand, path_col, water_deep, water_shallow) =
+        (Color::rgb(0x1f6b57), Color::rgb(0x49b66e), Color::rgb(0x88c963), Color::rgb(0x69748c), Color::rgb(0xdcc28c), Color::rgb(0x9a8f7c), Color::rgb(0x0c4a6e), Color::rgb(0x22d3ee));
     let (mut pts, mut cols, mut tris) = (Vec::with_capacity(n * n), Vec::with_capacity(n * n), Vec::with_capacity((n - 1) * (n - 1) * 2));
     for gz in 0..n {
         let z = -half + gz as f32 * step;
@@ -1584,11 +1593,7 @@ fn build_world_terrain() -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
             let y = h.max(-0.22);
             pts.push([x, y, z]);
 
-            let normal = if is_water {
-                [0.0, 1.0, 0.0]
-            } else {
-                norm3([world_height(x - eps, z) - world_height(x + eps, z), 2.0 * eps, world_height(x, z - eps) - world_height(x, z + eps)])
-            };
+            let normal = if is_water { [0.0, 1.0, 0.0] } else { norm3([world_height(x - eps, z) - world_height(x + eps, z), 2.0 * eps, world_height(x, z - eps) - world_height(x, z + eps)]) };
             let ndl = dot3(normal, sun).clamp(0.0, 1.0);
             let slope = 1.0 - normal[1].clamp(0.0, 1.0);
             let r = x.hypot(z);
@@ -3610,84 +3615,182 @@ struct CharPose {
     x: f32,
     y: f32,
     z: f32,
+    ground_y: f32,
     yaw: f32,
     walk_phase: f32,
     speed_norm: f32,
     airborne: bool,
+    roll_t: f32,
     scale: f32,
     slash_t: f32,
+    combo_step: u8,
     body: Color,
     accent: Color,
     head: Color,
     has_sword: bool,
     has_cape: bool,
+    has_crown: bool,
+    has_staff: bool,
 }
 
-fn push_character(instances: &mut Vec<MeshInstance>, box_m: Mesh, p: &CharPose) {
+fn push_character(instances: &mut Vec<MeshInstance>, m: &Meshes, p: &CharPose) {
     let (sy, cy) = p.yaw.sin_cos();
     let s = p.scale;
-    // Transform local character offset `(lx, ly, lz)` (where +Z is character forward) into world coords.
+    // Ground contact shadow disc (shrinks slightly as character jumps higher)
+    let alt = (p.y - p.ground_y).max(0.0);
+    let sh_r = ((1.45 - alt * 0.14).clamp(0.45, 1.45)) * s;
+    let sh_m = transform_3x4_s([p.x, p.ground_y + 0.04, p.z], [0.0, 0.0, 0.0], [sh_r, 1.0, sh_r]);
+    instances.push(m.shadow_disc.filled(Color::rgba(8, 12, 24, 155)).transform(sh_m).unlit());
+
     let to_world = |lx: f32, ly: f32, lz: f32| -> [f32; 3] { [p.x + (lx * cy + lz * sy) * s, p.y + ly * s, p.z + (-lx * sy + lz * cy) * s] };
-    let stride = if p.airborne { 0.45 } else { p.walk_phase.sin() * 0.72 * p.speed_norm };
-    let bob = if p.airborne { 0.06 } else { (p.walk_phase * 2.0).sin().abs() * 0.08 * p.speed_norm };
+    let roll_pitch = if p.roll_t > 0.0 { (1.0 - p.roll_t) * TAU } else { 0.0 };
+    let stride = if p.airborne { 0.48 } else { p.walk_phase.sin() * 0.72 * p.speed_norm };
+    let bob = if p.airborne { 0.05 } else { (p.walk_phase * 2.0).sin().abs() * 0.08 * p.speed_norm };
+    let leg_col = p.body.lerp(Color::rgb(0x0f172a), 0.36);
 
-    // Legs (pivoted near hips so feet swing cleanly above ground)
-    for (side, swing) in [(-0.22f32, stride), (0.22f32, -stride)] {
-        let leg_y = 0.42 + bob * 0.3;
-        let leg_z = swing.sin() * 0.16;
-        let m = transform_3x4_s(to_world(side, leg_y, leg_z), [swing, p.yaw, 0.0], [0.28 * s, 0.78 * s, 0.30 * s]);
-        instances.push(box_m.filled(p.body.lerp(Color::rgb(0x111827), 0.35)).transform(m).one_sided());
+    // Sculpted rounded capsule legs + knee boots
+    for (side, swing) in [(-0.20f32, stride), (0.20f32, -stride)] {
+        let leg_m = transform_3x4_s(to_world(side, 0.44 + bob * 0.3, swing.sin() * 0.16), [swing + roll_pitch, p.yaw, 0.0], [0.27 * s, 0.84 * s, 0.27 * s]);
+        instances.push(m.capsule.filled(leg_col).specular(0.35, 18.0).transform(leg_m).one_sided());
+        let boot_m = transform_3x4_s(to_world(side, 0.12 + bob * 0.2, swing.sin() * 0.24 + 0.06), [0.0, p.yaw, 0.0], [0.30 * s, 0.20 * s, 0.38 * s]);
+        instances.push(m.sphere.filled(Color::rgb(0x1e293b)).transform(boot_m).one_sided());
     }
 
-    // Torso
-    let torso_m = transform_3x4_s(to_world(0.0, 1.18 + bob, 0.0), [0.08 * p.speed_norm, p.yaw, 0.0], [0.68 * s, 0.82 * s, 0.42 * s]);
-    instances.push(box_m.filled(p.body).specular(0.65, 28.0).transform(torso_m).one_sided());
+    // Tapered armored capsule torso + glowing core badge + waist belt
+    let lean = 0.10 * p.speed_norm + roll_pitch;
+    let torso_m = transform_3x4_s(to_world(0.0, 1.16 + bob, 0.0), [lean, p.yaw, 0.0], [0.70 * s, 0.92 * s, 0.48 * s]);
+    instances.push(m.capsule.filled(p.body).specular(0.75, 36.0).transform(torso_m).one_sided());
+    let belt_m = transform_3x4_s(to_world(0.0, 0.84 + bob, 0.0), [lean, p.yaw, 0.0], [0.74 * s, 0.16 * s, 0.52 * s]);
+    instances.push(m.capsule.filled(Color::rgb(0x334155)).transform(belt_m).one_sided());
+    let gem_m = transform_3x4_s(to_world(0.0, 1.24 + bob, 0.24), [lean, p.yaw, 0.0], [0.22 * s, 0.22 * s, 0.12 * s]);
+    instances.push(m.sphere.filled(p.accent).transform(gem_m).unlit().one_sided());
 
-    // Chest emblem / trim
-    let trim_m = transform_3x4_s(to_world(0.0, 1.24 + bob, 0.22), [0.08 * p.speed_norm, p.yaw, 0.0], [0.36 * s, 0.24 * s, 0.06 * s]);
-    instances.push(box_m.filled(p.accent).transform(trim_m).unlit().one_sided());
-
-    // Head + glowing eyes/visor
-    let head_m = transform_3x4_s(to_world(0.0, 1.88 + bob, 0.02), [0.0, p.yaw, 0.0], [0.54 * s, 0.54 * s, 0.52 * s]);
-    instances.push(box_m.filled(p.head).specular(0.5, 24.0).transform(head_m).one_sided());
-    let visor_m = transform_3x4_s(to_world(0.0, 1.90 + bob, 0.27), [0.0, p.yaw, 0.0], [0.42 * s, 0.14 * s, 0.06 * s]);
-    instances.push(box_m.filled(p.accent).transform(visor_m).unlit().one_sided());
-
-    // Flowing Cape
-    if p.has_cape {
-        let flap = 0.22 + p.speed_norm * 0.45 + (p.walk_phase * 1.5).sin() * 0.08;
-        let cape_m = transform_3x4_s(to_world(0.0, 1.06 + bob, -0.28 - flap * 0.25), [-flap, p.yaw, 0.0], [0.56 * s, 0.78 * s, 0.08 * s]);
-        instances.push(box_m.filled(p.accent.lerp(p.body, 0.35)).transform(cape_m).one_sided());
+    // Rounded spherical shoulder pauldrons
+    for side in [-0.46f32, 0.46f32] {
+        let pm = transform_3x4_s(to_world(side, 1.46 + bob, 0.0), [0.0, p.yaw, 0.0], [0.34 * s, 0.30 * s, 0.34 * s]);
+        instances.push(m.sphere.filled(p.body.lerp(p.accent, 0.32)).specular(0.85, 42.0).transform(pm).one_sided());
     }
 
-    // Left Arm (opposite phase to left leg)
-    let l_arm = -stride * 0.85;
-    let la_m = transform_3x4_s(to_world(-0.48, 1.18 + bob, l_arm.sin() * 0.14), [l_arm, p.yaw, 0.08], [0.22 * s, 0.70 * s, 0.24 * s]);
-    instances.push(box_m.filled(p.body.lerp(p.head, 0.22)).transform(la_m).one_sided());
-
-    // Right Arm (+ Energy Blade with live slash sweep!)
-    let slash_active = p.slash_t > 0.0;
-    let r_arm = if slash_active { -1.25 } else { stride * 0.85 };
-    let slash_yaw = if slash_active { p.yaw + (0.5 - p.slash_t) * 3.0 } else { p.yaw };
-    let ra_m = transform_3x4_s(to_world(0.48, 1.18 + bob, r_arm.sin() * 0.14), [r_arm, slash_yaw, -0.08], [0.22 * s, 0.70 * s, 0.24 * s]);
-    instances.push(box_m.filled(p.body.lerp(p.head, 0.22)).transform(ra_m).one_sided());
-
-    if p.has_sword {
-        let (sw_x, sw_y, sw_z, sw_rx, sw_ry) = if slash_active {
-            let a = (0.5 - p.slash_t) * 2.8;
-            (a.sin() * 1.15, 1.24 + bob, 0.75 + a.cos() * 0.85, std::f32::consts::FRAC_PI_2, p.yaw + a)
-        } else {
-            (0.54, 1.05 + bob, 0.42, 0.65 + r_arm * 0.6, p.yaw)
-        };
-        let blade_m = transform_3x4_s(to_world(sw_x, sw_y, sw_z), [sw_rx, sw_ry, 0.0], [0.10 * s, 1.35 * s, 0.14 * s]);
-        instances.push(box_m.filled(p.accent).outlined(Color::WHITE.with_alpha(0.75)).transform(blade_m).unlit());
-        if slash_active {
-            // Glowing wide energy slash trail
-            let arc_a = (0.5 - p.slash_t) * 2.8;
-            let trail_m = transform_3x4_s(to_world(arc_a.sin() * 1.5, 1.22 + bob, 0.85 + arc_a.cos() * 1.0), [0.0, p.yaw + arc_a, 0.0], [1.65 * s, 0.14 * s, 0.35 * s]);
-            instances.push(box_m.filled(Color::WHITE).transform(trail_m).unlit());
+    // Smooth rounded head + helmet dome + glowing visor/eyes + boss crown
+    let head_m = transform_3x4_s(to_world(0.0, 1.88 + bob, 0.02), [roll_pitch * 0.5, p.yaw, 0.0], [0.58 * s, 0.58 * s, 0.56 * s]);
+    instances.push(m.sphere.filled(p.head).specular(0.55, 28.0).transform(head_m).one_sided());
+    let helm_m = transform_3x4_s(to_world(0.0, 2.00 + bob, -0.02), [-0.15, p.yaw, 0.0], [0.64 * s, 0.38 * s, 0.62 * s]);
+    instances.push(m.sphere.filled(p.body.lerp(Color::WHITE, 0.15)).specular(0.85, 44.0).transform(helm_m).one_sided());
+    let visor_m = transform_3x4_s(to_world(0.0, 1.88 + bob, 0.27), [0.0, p.yaw, 0.0], [0.36 * s, 0.13 * s, 0.10 * s]);
+    instances.push(m.capsule.filled(p.accent).transform(visor_m).unlit().one_sided());
+    if p.has_crown {
+        for side in [-0.26f32, 0.0, 0.26] {
+            let h = if side == 0.0 { 0.44 } else { 0.34 };
+            let horn_m = transform_3x4_s(to_world(side, 2.26 + bob, 0.04), [0.0, p.yaw, -side * 0.9], [0.16 * s, h * s, 0.16 * s]);
+            instances.push(m.crystal.filled(Color::rgb(0xfacc15)).specular(0.95, 56.0).transform(horn_m).one_sided());
         }
     }
+
+    // Flowing two-segment cape / scarf
+    if p.has_cape {
+        let flap = 0.24 + p.speed_norm * 0.48 + (p.walk_phase * 1.6).sin() * 0.10;
+        let cape1 = transform_3x4_s(to_world(0.0, 1.24 + bob, -0.26 - flap * 0.16), [-flap, p.yaw, 0.0], [0.56 * s, 0.56 * s, 0.10 * s]);
+        let cape2 = transform_3x4_s(to_world(0.0, 0.80 + bob, -0.40 - flap * 0.38), [-flap * 1.35, p.yaw, 0.0], [0.62 * s, 0.54 * s, 0.08 * s]);
+        let ccol = p.accent.lerp(p.body, 0.42);
+        instances.push(m.unit_box.filled(ccol).transform(cape1).one_sided());
+        instances.push(m.unit_box.filled(ccol.lerp(p.accent, 0.35)).transform(cape2).one_sided());
+    }
+
+    // Smooth capsule arms
+    let l_arm = -stride * 0.85;
+    let la_m = transform_3x4_s(to_world(-0.50, 1.12 + bob, l_arm.sin() * 0.16), [l_arm + roll_pitch, p.yaw, 0.12], [0.22 * s, 0.72 * s, 0.22 * s]);
+    instances.push(m.capsule.filled(p.body.lerp(p.head, 0.2)).specular(0.5, 22.0).transform(la_m).one_sided());
+
+    if p.has_staff {
+        let staff_m = transform_3x4_s(to_world(-0.58, 1.20 + bob, 0.22), [0.12, p.yaw, 0.0], [0.10 * s, 2.2 * s, 0.10 * s]);
+        instances.push(m.capsule.filled(Color::rgb(0x8c5e3c)).transform(staff_m).one_sided());
+        let orb_m = transform_3x4_s(to_world(-0.58, 2.38 + bob, 0.34), [0.0, p.yaw, 0.0], [0.34 * s, 0.34 * s, 0.34 * s]);
+        instances.push(m.sphere.filled(p.accent).transform(orb_m).unlit().one_sided());
+    }
+
+    let slash_active = p.slash_t > 0.0;
+    let dir = if p.combo_step % 2 == 1 { -1.0f32 } else { 1.0f32 };
+    let r_arm = if slash_active { -1.35 } else { stride * 0.85 };
+    let slash_yaw = if slash_active { p.yaw + (0.5 - p.slash_t) * 2.9 * dir } else { p.yaw };
+    let ra_m = transform_3x4_s(to_world(0.50, 1.12 + bob, r_arm.sin() * 0.16), [r_arm + roll_pitch, slash_yaw, -0.12], [0.22 * s, 0.72 * s, 0.22 * s]);
+    instances.push(m.capsule.filled(p.body.lerp(p.head, 0.2)).specular(0.5, 22.0).transform(ra_m).one_sided());
+
+    // Sculpted Fantasy Crystal Broadsword + Sweeping 3D Glowing Crescent Slash Arc!
+    if p.has_sword {
+        let (sw_pos, sw_rot) = if slash_active {
+            let a = (0.5 - p.slash_t) * 2.7 * dir;
+            let heavy = p.combo_step == 2;
+            let rx = if heavy { 0.35 + (1.0 - p.slash_t) * 2.1 } else { std::f32::consts::FRAC_PI_2 };
+            (to_world(a.sin() * 0.85 + 0.25 * dir, 1.24 + bob, 0.45 + a.cos() * 0.55), [rx, p.yaw + a, 0.0])
+        } else {
+            (to_world(0.56, 0.96 + bob, 0.28), [0.85 + r_arm * 0.55, p.yaw, -0.15])
+        };
+        let blade_s = if p.combo_step == 2 && slash_active { 1.28 * s } else { 1.0 * s };
+        let sword_m = transform_3x4_s(sw_pos, sw_rot, [blade_s, blade_s, blade_s]);
+        instances.push(m.sword.filled(Color::WHITE).specular(0.98, 64.0).transform(sword_m));
+        if slash_active {
+            let arc_s = if p.combo_step == 2 { 1.45 * s } else { 1.12 * s };
+            let tilt = if p.combo_step == 2 { 0.32 } else { 0.12 * dir };
+            let arc_m = transform_3x4_s(to_world(0.0, 1.26 + bob, 0.25), [tilt, p.yaw + (0.5 - p.slash_t) * 0.85 * dir, 0.0], [arc_s, arc_s, arc_s]);
+            instances.push(m.slash_arc.filled(Color::WHITE).transform(arc_m).unlit());
+        }
+    }
+}
+
+fn draw_world_sky(ui: &mut Ui, w: f32, h: f32, cam_yaw: f32, time: f32) {
+    // Lush golden-hour twilight sky gradient behind the transparent 3D viewport
+    ui.el().grow().gradient_along(90.0, &[(0.0, Color::rgb(0x0c1433)), (0.34, Color::rgb(0x1f2d61)), (0.62, Color::rgb(0x523f7a)), (0.82, Color::rgb(0xc86d63)), (1.0, Color::rgb(0xf4a261))]).show();
+
+    // Orbiting sun position in screen space (tracks camera yaw smoothly!)
+    let rel = ((-cam_yaw - 0.85 + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI) / std::f32::consts::PI;
+    let sun_x = w * (0.5 + rel * 0.85);
+    let sun_y = h * 0.26;
+    if sun_x > -240.0 && sun_x < w + 240.0 {
+        let halo = 320.0;
+        ui.el()
+            .place(Align::Start)
+            .offset(sun_x - halo * 0.5, sun_y - halo * 0.5)
+            .size(halo, halo)
+            .gradient_around(&[(0.0, Color::rgba(255, 245, 200, 185)), (0.28, Color::rgba(255, 190, 120, 90)), (0.65, Color::rgba(244, 130, 100, 26)), (1.0, Color::NONE)])
+            .show();
+        ui.el().place(Align::Start).offset(sun_x - 28.0, sun_y - 28.0).size(56.0, 56.0).radius(28.0).fill(Color::rgb(0xfff6d6)).show();
+    }
+
+    // Soft drifting sunlit clouds across upper sky
+    for i in 0..5 {
+        let fi = i as f32;
+        let cx = ((fi * 310.0 + time * (7.0 + fi * 1.5) - cam_yaw * 180.0).rem_euclid(w + 260.0)) - 130.0;
+        let cy = h * (0.11 + (i % 3) as f32 * 0.085);
+        let cw = 135.0 + (i % 2) as f32 * 55.0;
+        ui.el()
+            .place(Align::Start)
+            .offset(cx, cy)
+            .size(cw, 26.0)
+            .radius(13.0)
+            .gradient_along(0.0, &[(0.0, Color::rgba(255, 224, 198, 42)), (0.5, Color::rgba(255, 240, 225, 68)), (1.0, Color::rgba(255, 200, 175, 24))])
+            .show();
+    }
+}
+
+fn trigger_hero_slash(w: &mut AetherWorld) {
+    w.combo_step = if w.combo_window > 0.0 { (w.combo_step + 1) % 3 } else { 0 };
+    w.slash_timer = if w.combo_step == 2 { 0.30 } else { 0.22 };
+    w.slash_cd = if w.combo_step == 2 { 0.40 } else { 0.24 };
+    w.combo_window = 0.72;
+    let (sx, cz) = w.yaw.sin_cos();
+    let lunge = if w.combo_step == 2 { 6.5 } else { 3.5 };
+    w.vx += sx * lunge;
+    w.vz += cz * lunge;
+}
+
+fn fire_aether_wave(w: &mut AetherWorld) {
+    if w.wave_cd > 0.0 || w.stamina < 0.22 {
+        return;
+    }
+    w.wave_cd = 0.55;
+    w.stamina = (w.stamina - 0.22).max(0.0);
+    let (sx, cz) = w.yaw.sin_cos();
+    w.waves.push(EnergyWave { x: w.px + sx * 1.1, y: w.py + 1.15, z: w.pz + cz * 1.1, vx: sx * 26.0, vz: cz * 26.0, yaw: w.yaw, life: 0.95 });
 }
 
 fn describe_world_view(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) {
@@ -3698,34 +3801,38 @@ fn describe_world_view(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) {
     let view_r = rect(0.0, 0.0, app.viewport_w, app.viewport_h);
     for (pos3, big) in frame.bursts {
         if let Some(p) = frame.camera.project(pos3, view_r) {
-            app.spawn_burst(p.x, p.y, if big { 36 } else { 18 }, big);
+            app.spawn_burst(p.x, p.y, if big { 38 } else { 18 }, big);
         }
     }
 
     ui.el().flow(Flow::Stack).grow().clip().open();
-    let sky = pal.bg.lerp(Color::rgb(0x162447), 0.55);
-    let scene_box = ui.el().grow().fill(sky).sense().scene(&frame.camera, &frame.instances).show();
+    // Layer 0: Atmospheric golden-hour sunset sky gradient + sun + clouds
+    ui.scope("world_sky", |ui| draw_world_sky(ui, app.viewport_w, app.viewport_h, app.world.cam_yaw, app.world.time));
+    // Layer 1: Transparent 3D Open World composited right over the sky!
+    let scene_box = ui.el().grow().sense().scene(&frame.camera, &frame.instances).show();
     if scene_box.rect.w > 1.0 && scene_box.rect.h > 1.0 {
         (app.viewport_w, app.viewport_h) = (scene_box.rect.w, scene_box.rect.h);
     }
     if let Some((delta, start)) = ui.drag_delta(&scene_box, [app.world.cam_yaw, app.world.cam_pitch, 0.0, 0.0]) {
-        app.world.cam_yaw = start[0] - delta.x * 0.008;
-        app.world.cam_pitch = (start[1] + delta.y * 0.006).clamp(0.10, 1.08);
+        app.world.cam_yaw = start[0] - delta.x * 0.0075;
+        app.world.cam_pitch = (start[1] + delta.y * 0.0055).clamp(0.10, 1.05);
         if delta.x.hypot(delta.y) > 5.0 {
             app.world.cam_dragged = true;
         }
     }
     if let Some([_, dy]) = ui.wheel_delta(&scene_box) {
-        app.world.cam_dist = (app.world.cam_dist - dy * 0.025).clamp(6.5, 25.0);
+        app.world.cam_dist = (app.world.cam_dist - dy * 0.024).clamp(6.5, 24.0);
     }
     if scene_box.clicked {
         if !app.world.cam_dragged && app.world.talk_npc.is_none() && app.world.slash_cd <= 0.0 {
-            app.world.slash_timer = 0.24;
-            app.world.slash_cd = 0.34;
+            trigger_hero_slash(&mut app.world);
         }
         app.world.cam_dragged = false;
     } else if !scene_box.pressed {
         app.world.cam_dragged = false;
+    }
+    if scene_box.right_clicked && app.world.talk_npc.is_none() {
+        fire_aether_wave(&mut app.world);
     }
 
     ui.scope("world_tags", |ui| draw_world_labels(ui, app, &frame.camera, scene_box.rect, pal));
@@ -3736,23 +3843,42 @@ fn describe_world_view(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) {
     ui.devtools_toggle(&mut app.devtools);
 }
 
-fn step_and_build_world(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) -> GameFrame {
+fn step_and_build_world(app: &mut Showcase, ui: &mut Ui, pal: Palette, raw_dt: f32) -> GameFrame {
     let mut bursts: Vec<([f32; 3], bool)> = Vec::new();
     let w = &mut app.world;
+    let dt = if w.hitstop > 0.0 {
+        w.hitstop = (w.hitstop - raw_dt).max(0.0);
+        raw_dt * 0.12
+    } else {
+        raw_dt
+    };
     w.time += dt;
     w.invuln = (w.invuln - dt).max(0.0);
     w.slash_cd = (w.slash_cd - dt).max(0.0);
+    w.combo_window = (w.combo_window - dt).max(0.0);
+    w.wave_cd = (w.wave_cd - dt).max(0.0);
+    w.roll_cd = (w.roll_cd - dt).max(0.0);
+    w.roll_timer = (w.roll_timer - dt).max(0.0);
+    w.cam_shake = (w.cam_shake - raw_dt * 3.8).max(0.0);
     let was_slashing = w.slash_timer > 0.0;
     w.slash_timer = (w.slash_timer - dt).max(0.0);
 
-    // Camera keyboard rotate (Q / E when not near NPC)
+    // Floating combat popups
+    for pop in &mut w.popups {
+        pop.age += raw_dt;
+        pop.pos[1] += raw_dt * 1.45;
+    }
+    w.popups.retain(|p| p.age < p.life);
+
     if !app.cmd_open && !app.about_open {
         if ui.key_held(Key::Char('q')) || ui.key_held(Key::Char('Q')) {
             w.cam_yaw += dt * 1.9;
         }
         if (ui.key(Key::Char('f'), Mods::NONE) || ui.key(Key::Char('F'), Mods::NONE)) && w.slash_cd <= 0.0 {
-            w.slash_timer = 0.24;
-            w.slash_cd = 0.34;
+            trigger_hero_slash(w);
+        }
+        if ui.key(Key::Char('r'), Mods::NONE) || ui.key(Key::Char('R'), Mods::NONE) {
+            fire_aether_wave(w);
         }
         if ui.key(Key::Char('e'), Mods::NONE) || ui.key(Key::Char('E'), Mods::NONE) {
             if w.talk_npc.is_some() {
@@ -3766,7 +3892,7 @@ fn step_and_build_world(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) 
         }
     }
 
-    // Player camera-relative movement (WASD / Arrow keys + Shift sprint + Space jump)
+    // Movement (camera-relative WASD / Arrows + Dodge-Roll Dash + Coyote Time + Double Jump!)
     let (mut fwd, mut right) = (0.0f32, 0.0f32);
     if !app.cmd_open && !app.about_open {
         if ui.key_held(Key::Char('w')) || ui.key_held(Key::Char('W')) || ui.key_held(Key::Up) {
@@ -3782,46 +3908,72 @@ fn step_and_build_world(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) 
             right -= 1.0;
         }
     }
-    let sprinting = ui.mods().shift && (fwd != 0.0 || right != 0.0) && w.stamina > 0.05;
-    if sprinting {
-        w.stamina = (w.stamina - dt * 0.32).max(0.0);
-    } else {
-        w.stamina = (w.stamina + dt * 0.24).min(1.0);
-    }
+    let shift = ui.mods().shift;
     let move_len = fwd.hypot(right);
-    if move_len > 0.01 {
-        let (nf, nr) = (fwd / move_len, right / move_len);
-        let (sy, cy) = w.cam_yaw.sin_cos();
-        // Camera sits at `(+sin(cam_yaw), +cos(cam_yaw))`, so camera forward is `(-sin, -cos)`.
-        let (dx, dz) = (-sy * nf + cy * nr, -cy * nf - sy * nr);
-        let max_spd = if sprinting { 12.2 } else { 7.6 };
-        w.vx += (dx * max_spd - w.vx) * (dt * 12.0).min(1.0);
-        w.vz += (dz * max_spd - w.vz) * (dt * 12.0).min(1.0);
-        let target_yaw = dx.atan2(dz);
-        let mut diff = (target_yaw - w.yaw + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI;
-        diff = diff.clamp(-dt * 14.0, dt * 14.0);
-        w.yaw += diff;
-        if w.talk_npc.is_some() {
-            w.talk_npc = None;
-        }
-    } else {
-        let damp = (1.0 - dt * 11.0).max(0.0);
-        (w.vx, w.vz) = (w.vx * damp, w.vz * damp);
+    if shift && w.roll_cd <= 0.0 && w.stamina >= 0.28 && move_len > 0.01 {
+        w.roll_timer = 0.34;
+        w.roll_cd = 0.72;
+        w.invuln = w.invuln.max(0.38);
+        w.stamina = (w.stamina - 0.28).max(0.0);
+        let (sx, cz) = w.yaw.sin_cos();
+        (w.vx, w.vz) = (sx * 16.5, cz * 16.5);
+        bursts.push(([w.px, w.py + 0.4, w.pz], false));
+    }
+    let sprinting = shift && move_len > 0.01 && w.stamina > 0.05 && w.roll_timer <= 0.0;
+    if sprinting {
+        w.stamina = (w.stamina - dt * 0.26).max(0.0);
+    } else if w.roll_timer <= 0.0 {
+        w.stamina = (w.stamina + dt * 0.28).min(1.0);
     }
 
-    if !app.cmd_open && !app.about_open && w.grounded && ui.key(Key::Space, Mods::NONE) {
-        w.vy = 10.6;
-        w.grounded = false;
-        bursts.push(([w.px, w.py + 0.1, w.pz], false));
+    if w.roll_timer <= 0.0 {
+        if move_len > 0.01 {
+            let (nf, nr) = (fwd / move_len, right / move_len);
+            let (sy, cy) = w.cam_yaw.sin_cos();
+            let (dx, dz) = (-sy * nf + cy * nr, -cy * nf - sy * nr);
+            let max_spd = if sprinting { 12.6 } else { 8.0 };
+            w.vx += (dx * max_spd - w.vx) * (dt * 12.0).min(1.0);
+            w.vz += (dz * max_spd - w.vz) * (dt * 12.0).min(1.0);
+            let target_yaw = dx.atan2(dz);
+            let diff = ((target_yaw - w.yaw + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI).clamp(-dt * 15.0, dt * 15.0);
+            w.yaw += diff;
+            if w.talk_npc.is_some() {
+                w.talk_npc = None;
+            }
+        } else {
+            let damp = (1.0 - dt * 11.0).max(0.0);
+            (w.vx, w.vz) = (w.vx * damp, w.vz * damp);
+        }
     }
-    w.vy -= 26.0 * dt;
-    w.px = (w.px + w.vx * dt).clamp(-35.0, 35.0);
-    w.pz = (w.pz + w.vz * dt).clamp(-35.0, 35.0);
+
+    if w.grounded {
+        w.coyote = 0.12;
+        w.jumps_left = 2;
+    } else {
+        w.coyote = (w.coyote - dt).max(0.0);
+    }
+    if !app.cmd_open && !app.about_open && ui.key(Key::Space, Mods::NONE) {
+        if w.coyote > 0.0 {
+            w.vy = 10.8;
+            w.grounded = false;
+            w.coyote = 0.0;
+            w.jumps_left = 1;
+            bursts.push(([w.px, w.py + 0.1, w.pz], false));
+        } else if w.jumps_left > 0 {
+            w.vy = 10.2;
+            w.jumps_left -= 1;
+            bursts.push(([w.px, w.py + 0.2, w.pz], true));
+        }
+    }
+
+    w.vy -= 26.5 * dt;
+    w.px = (w.px + w.vx * dt).clamp(-36.0, 36.0);
+    w.pz = (w.pz + w.vz * dt).clamp(-36.0, 36.0);
     w.py += w.vy * dt;
 
     let ground = w.ground_at(w.px, w.pz, w.py);
     if w.py <= ground {
-        if !w.grounded && w.vy < -6.0 {
+        if !w.grounded && w.vy < -7.0 {
             bursts.push(([w.px, ground + 0.1, w.pz], false));
         }
         w.py = ground;
@@ -3831,42 +3983,57 @@ fn step_and_build_world(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) 
         w.grounded = false;
     }
 
-    let horiz_spd = w.vx.hypot(w.vz);
-    if w.grounded && horiz_spd > 0.2 {
-        w.walk_phase += dt * (2.6 + horiz_spd * 0.95);
+    // Bouncy Aether Jump Pads!
+    let mut launched_pad = None;
+    for &[jx, jy, jz] in &w.jump_pads {
+        if (w.px - jx).hypot(w.pz - jz) < 1.65 && (w.py - jy).abs() < 1.05 && w.vy <= 4.0 {
+            launched_pad = Some([jx, jy, jz]);
+            break;
+        }
+    }
+    if let Some(pos) = launched_pad {
+        w.vy = 16.5;
+        w.grounded = false;
+        w.jumps_left = 1;
+        bursts.push((pos, true));
+        w.spawn_popup([pos[0], pos[1] + 1.2, pos[2]], "AETHER LAUNCH!", Color::rgb(0x38bdf8));
     }
 
-    // Healing aura on Central Shrine
+    let horiz_spd = w.vx.hypot(w.vz);
+    if w.grounded && horiz_spd > 0.2 {
+        w.walk_phase += dt * (2.8 + horiz_spd * 0.95);
+    }
+
+    // Central Shrine Healing Aura
     if w.px.hypot(w.pz) < 6.0 && w.hp < w.max_hp {
         w.heal_accum += dt;
-        if w.heal_accum >= 1.2 {
+        if w.heal_accum >= 1.1 {
             w.heal_accum = 0.0;
             w.hp = (w.hp + 1).min(w.max_hp);
             bursts.push(([w.px, w.py + 1.3, w.pz], false));
+            w.spawn_popup([w.px, w.py + 2.2, w.pz], "HEAL +1", Color::rgb(0x4ade80));
         }
     } else {
         w.heal_accum = 0.0;
     }
 
-    // Update NPCs (patrols + turn toward player when nearby)
-    let mut nearest_npc = None;
-    let mut nearest_d = 4.4f32;
+    // Update NPCs
+    let (mut nearest_npc, mut nearest_d) = (None, 4.6f32);
     for (idx, npc) in w.npcs.iter_mut().enumerate() {
         let d_player = (npc.x - w.px).hypot(npc.z - w.pz);
         if d_player < nearest_d {
-            nearest_d = d_player;
-            nearest_npc = Some(idx);
+            (nearest_d, nearest_npc) = (d_player, Some(idx));
         }
-        if d_player < 5.0 {
+        if d_player < 5.2 {
             npc.yaw = (w.px - npc.x).atan2(w.pz - npc.z);
         } else if npc.patrol_r > 0.1 {
             let a = w.time * 0.55 + idx as f32 * 2.0;
             let (tx, tz) = (npc.home_x + a.cos() * npc.patrol_r, npc.home_z + a.sin() * npc.patrol_r);
             let (dx, dz) = (tx - npc.x, tz - npc.z);
             let step = dx.hypot(dz).max(1e-4);
-            let move_d = (dt * 2.2).min(step);
-            npc.x += dx / step * move_d;
-            npc.z += dz / step * move_d;
+            let md = (dt * 2.3).min(step);
+            npc.x += dx / step * md;
+            npc.z += dz / step * md;
             npc.yaw = dx.atan2(dz);
             npc.walk_phase += dt * 5.2;
         }
@@ -3874,222 +4041,369 @@ fn step_and_build_world(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) 
     w.near_npc = nearest_npc;
 
     // Collect floating Aether Shards
+    let mut gained_xp: Vec<(u32, [f32; 3], String, Color)> = Vec::new();
     for shard in &mut w.shards {
         if shard.collected {
             continue;
         }
         let sy = world_height(shard.x, shard.z) + shard.y_bonus;
-        if (shard.x - w.px).hypot(shard.z - w.pz) < 2.1 && (sy - (w.py + 1.1)).abs() < 2.3 {
+        if (shard.x - w.px).hypot(shard.z - w.pz) < 2.2 && (sy - (w.py + 1.1)).abs() < 2.4 {
             shard.collected = true;
-            w.xp += 250;
             bursts.push(([shard.x, sy, shard.z], true));
+            gained_xp.push((250, [shard.x, sy + 0.5, shard.z], "SHARD +250 XP".into(), Color::rgb(0xfacc15)));
         }
     }
 
-    // Update Crimson Sentinel Golems (patrol, chase, slash hit, knockback)
+    // Advance Ranged Energy Waves
+    for wave in &mut w.waves {
+        wave.x += wave.vx * dt;
+        wave.z += wave.vz * dt;
+        wave.life -= dt;
+    }
+
+    // Update Sentinels & Aether Warden Boss (telegraphed lunges, combo hits, wave hits!)
     let slash_hit_window = !was_slashing && w.slash_timer > 0.0;
+    let combo_dmg = if w.combo_step == 2 { 2u8 } else { 1u8 };
     let (fsx, fcz) = w.yaw.sin_cos();
+    let (mut hit_shake, mut do_hitstop, mut boss_just_died) = (0.0f32, false, false);
     for enemy in &mut w.enemies {
         enemy.hit_flash = (enemy.hit_flash - dt).max(0.0);
+        enemy.lunge_cd = (enemy.lunge_cd - dt).max(0.0);
         if enemy.hp == 0 {
-            enemy.respawn -= dt;
-            if enemy.respawn <= 0.0 {
-                (enemy.x, enemy.z, enemy.hp) = (enemy.home_x, enemy.home_z, enemy.max_hp);
+            if !enemy.is_boss {
+                enemy.respawn -= dt;
+                if enemy.respawn <= 0.0 {
+                    (enemy.x, enemy.z, enemy.hp) = (enemy.home_x, enemy.home_z, enemy.max_hp);
+                }
             }
             continue;
         }
         let d_player = (w.px - enemy.x).hypot(w.pz - enemy.z);
         let d_home = (enemy.x - enemy.home_x).hypot(enemy.z - enemy.home_z);
-        let (tx, tz, spd) = if d_player < 11.5 && d_home < 16.0 {
-            (w.px, w.pz, 4.4)
+        let aggro_r = if enemy.is_boss { 15.0 } else { 11.5 };
+        if enemy.telegraph > 0.0 {
+            enemy.telegraph = (enemy.telegraph - dt).max(0.0);
+            enemy.vx *= 0.85;
+            enemy.vz *= 0.85;
+            enemy.yaw = (w.px - enemy.x).atan2(w.pz - enemy.z);
+            if enemy.telegraph <= 0.0 {
+                let (lx, lz) = ((w.px - enemy.x) / d_player.max(0.2), (w.pz - enemy.z) / d_player.max(0.2));
+                let lspd = if enemy.is_boss { 17.5 } else { 13.5 };
+                (enemy.vx, enemy.vz) = (lx * lspd, lz * lspd);
+                enemy.lunge_cd = if enemy.is_boss { 2.4 } else { 2.8 };
+            }
+        } else if d_player < 6.2 && enemy.lunge_cd <= 0.0 {
+            enemy.telegraph = 0.52;
         } else {
-            let a = w.time * 0.7 + enemy.home_x;
-            (enemy.home_x + a.cos() * 4.5, enemy.home_z + a.sin() * 4.5, 2.4)
-        };
-        let (dx, dz) = (tx - enemy.x, tz - enemy.z);
-        let dist = dx.hypot(dz).max(1e-4);
-        enemy.vx += (dx / dist * spd - enemy.vx) * (dt * 6.0).min(1.0);
-        enemy.vz += (dz / dist * spd - enemy.vz) * (dt * 6.0).min(1.0);
+            let (tx, tz, spd) = if d_player < aggro_r && d_home < 16.5 {
+                (w.px, w.pz, if enemy.is_boss { 4.8 } else { 4.3 })
+            } else {
+                let a = w.time * 0.65 + enemy.home_x;
+                (enemy.home_x + a.cos() * 4.2, enemy.home_z + a.sin() * 4.2, 2.3)
+            };
+            let (dx, dz) = (tx - enemy.x, tz - enemy.z);
+            let dist = dx.hypot(dz).max(1e-4);
+            enemy.vx += (dx / dist * spd - enemy.vx) * (dt * 6.0).min(1.0);
+            enemy.vz += (dz / dist * spd - enemy.vz) * (dt * 6.0).min(1.0);
+            enemy.yaw = enemy.vx.atan2(enemy.vz);
+        }
         enemy.x = (enemy.x + enemy.vx * dt).clamp(-34.0, 34.0);
         enemy.z = (enemy.z + enemy.vz * dt).clamp(-34.0, 34.0);
-        enemy.yaw = enemy.vx.atan2(enemy.vz);
-        enemy.walk_phase += dt * (2.2 + enemy.vx.hypot(enemy.vz) * 1.1);
+        enemy.walk_phase += dt * (2.2 + enemy.vx.hypot(enemy.vz) * 1.0);
 
-        // Player Energy Blade hit detection
-        if slash_hit_window && d_player < 3.6 {
+        let ey = ground_on_platforms(&w.platforms, enemy.x, enemy.z, world_height(enemy.x, enemy.z) + 2.0) + 1.4;
+        // Sword combo hit
+        if slash_hit_window && d_player < (if enemy.is_boss { 4.4 } else { 3.8 }) {
             let dot = ((enemy.x - w.px) * fsx + (enemy.z - w.pz) * fcz) / d_player.max(0.01);
-            if dot > -0.15 {
-                enemy.hp = enemy.hp.saturating_sub(1);
-                enemy.hit_flash = 0.25;
-                let kx = (enemy.x - w.px) / d_player.max(0.2);
-                let kz = (enemy.z - w.pz) / d_player.max(0.2);
-                (enemy.vx, enemy.vz) = (kx * 14.0, kz * 14.0);
-                let ey = world_height(enemy.x, enemy.z) + 1.3;
+            if dot > -0.20 {
+                enemy.hp = enemy.hp.saturating_sub(combo_dmg);
+                enemy.hit_flash = 0.24;
+                enemy.telegraph = 0.0;
+                let (kx, kz) = ((enemy.x - w.px) / d_player.max(0.2), (enemy.z - w.pz) / d_player.max(0.2));
+                (enemy.vx, enemy.vz) = (kx * (if combo_dmg > 1 { 17.0 } else { 11.5 }), kz * (if combo_dmg > 1 { 17.0 } else { 11.5 }));
+                hit_shake = hit_shake.max(if combo_dmg > 1 { 0.7 } else { 0.35 });
+                do_hitstop |= combo_dmg > 1;
+                let lbl = if combo_dmg > 1 { format!("-{combo_dmg} CRIT!") } else { format!("-{combo_dmg}") };
+                let col = if combo_dmg > 1 { Color::rgb(0xfde047) } else { Color::WHITE };
                 if enemy.hp == 0 {
-                    enemy.respawn = 14.0;
-                    w.xp += 150;
+                    let xp = if enemy.is_boss { 1000 } else { 180 };
+                    boss_just_died |= enemy.is_boss;
+                    enemy.respawn = 16.0;
                     bursts.push(([enemy.x, ey, enemy.z], true));
+                    gained_xp.push((xp, [enemy.x, ey + 0.6, enemy.z], format!("+{xp} XP!"), Color::rgb(0xfacc15)));
+                } else {
+                    bursts.push(([enemy.x, ey, enemy.z], combo_dmg > 1));
+                    gained_xp.push((0, [enemy.x, ey + 0.5, enemy.z], lbl, col));
+                }
+            }
+        }
+        // Ranged Energy Wave hit
+        for wave in &mut w.waves {
+            if wave.life > 0.0 && enemy.hp > 0 && (wave.x - enemy.x).hypot(wave.z - enemy.z) < (if enemy.is_boss { 2.3 } else { 1.8 }) {
+                wave.life = 0.0;
+                enemy.hp = enemy.hp.saturating_sub(2);
+                enemy.hit_flash = 0.26;
+                hit_shake = hit_shake.max(0.45);
+                if enemy.hp == 0 {
+                    let xp = if enemy.is_boss { 1000 } else { 180 };
+                    boss_just_died |= enemy.is_boss;
+                    enemy.respawn = 16.0;
+                    bursts.push(([enemy.x, ey, enemy.z], true));
+                    gained_xp.push((xp, [enemy.x, ey + 0.6, enemy.z], format!("+{xp} XP!"), Color::rgb(0xfacc15)));
                 } else {
                     bursts.push(([enemy.x, ey, enemy.z], false));
+                    gained_xp.push((0, [enemy.x, ey + 0.5, enemy.z], "-2 WAVE!".into(), Color::rgb(0x38bdf8)));
                 }
             }
         }
 
-        // Enemy contact damage against player
-        if enemy.hp > 0 && d_player < 1.35 && (w.py - world_height(enemy.x, enemy.z)).abs() < 1.6 && w.invuln <= 0.0 {
+        // Contact damage against hero
+        let hit_r = if enemy.is_boss { 1.85 } else { 1.35 };
+        if enemy.hp > 0 && d_player < hit_r && (w.py - (ey - 1.4)).abs() < 1.8 && w.invuln <= 0.0 {
             w.hp = w.hp.saturating_sub(1);
-            w.invuln = 1.1;
-            let kx = (w.px - enemy.x) / d_player.max(0.2);
-            let kz = (w.pz - enemy.z) / d_player.max(0.2);
-            (w.vx, w.vy, w.vz) = (kx * 11.0, 5.5, kz * 11.0);
+            w.invuln = 1.15;
+            hit_shake = 0.9;
+            let (kx, kz) = ((w.px - enemy.x) / d_player.max(0.2), (w.pz - enemy.z) / d_player.max(0.2));
+            (w.vx, w.vy, w.vz) = (kx * 12.0, 5.8, kz * 12.0);
             bursts.push(([w.px, w.py + 1.2, w.pz], true));
+            gained_xp.push((0, [w.px, w.py + 2.0, w.pz], "-1 HP".into(), Color::rgb(0xf43f5e)));
             if w.hp == 0 {
-                // Respawn cleanly at Central Shrine keeping collected shards!
-                (w.px, w.py, w.pz, w.vx, w.vy, w.vz, w.hp) = (0.0, 1.2, 5.5, 0.0, 0.0, 0.0, w.max_hp);
+                (w.px, w.py, w.pz, w.vx, w.vy, w.vz, w.hp) = (0.0, 1.2, 5.8, 0.0, 0.0, 0.0, w.max_hp);
             }
         }
     }
+    w.waves.retain(|v| v.life > 0.0);
+    w.cam_shake = w.cam_shake.max(hit_shake);
+    if do_hitstop {
+        w.hitstop = 0.04;
+    }
+    if boss_just_died {
+        w.boss_defeated = true;
+    }
+    for (xp, pos, text, col) in gained_xp {
+        w.spawn_popup(pos, text, col);
+        if xp > 0 {
+            w.add_xp(xp, pos);
+        }
+    }
 
-    // Build 3D World Scene
-    let w = &app.world;
-    let m = app.meshes.as_ref().unwrap();
+    // Smooth damped 3rd-person chase camera with hit-shake
     let (sy, cy) = w.cam_yaw.sin_cos();
     let (sp, cp) = w.cam_pitch.sin_cos();
-    let eye = [w.px + sy * cp * w.cam_dist, w.py + 2.2 + sp * w.cam_dist, w.pz + cy * cp * w.cam_dist];
+    let desired_eye = [w.px + sy * cp * w.cam_dist, w.py + 2.1 + sp * w.cam_dist, w.pz + cy * cp * w.cam_dist];
+    let cam_lerp = (raw_dt * 10.0).min(1.0);
+    for i in 0..3 {
+        w.cam_pos[i] += (desired_eye[i] - w.cam_pos[i]) * cam_lerp;
+    }
+    let shk_x = (w.time * 42.0).sin() * w.cam_shake * 0.45;
+    let shk_y = (w.time * 35.0).cos() * w.cam_shake * 0.30;
+    let eye = [w.cam_pos[0] + shk_x, w.cam_pos[1] + shk_y, w.cam_pos[2]];
     let target = [w.px, w.py + 1.45, w.pz];
-    let camera = Camera::look_at(eye, target).fov(54.0).depth_range(0.4, 180.0).light_from([0.55, 0.95, 0.45]);
+    let camera = Camera::look_at(eye, target).fov(55.0).depth_range(0.4, 185.0).light_from([0.58, 0.78, -0.42]);
 
-    let mut instances = Vec::with_capacity(220);
-    instances.push(m.world_terrain.filled(Color::WHITE));
+    // === BUILD ART-GRADE 3D WORLD ===
+    let w = &app.world;
+    let m = app.meshes.as_ref().unwrap();
+    let mut instances = Vec::with_capacity(340);
+    // Smooth Gouraud-shaded golden-hour rolling hills (`.unlit()` preserves smooth vertex lighting!)
+    instances.push(m.world_terrain.filled(Color::WHITE).unlit());
 
-    // Stone platforms, Shrine pillars & Ruin arches
+    // Stone-textured masonry platforms, Sky Island & Wooden Pier
     for plat in &w.platforms {
-        let base_y = world_height(plat.x, plat.z) - 0.6;
-        let h = (plat.top_y - base_y).max(0.4);
+        let is_sky = plat.top_y > 5.0;
+        let base_y = if is_sky { plat.top_y - 1.25 } else { world_height(plat.x, plat.z) - 0.65 };
+        let h = (plat.top_y - base_y).max(0.45);
         let pm = transform_3x4_s([plat.x, base_y + h * 0.5, plat.z], [0.0, 0.0, 0.0], [plat.w, h, plat.d]);
-        instances.push(m.unit_box.filled(plat.color).outlined(Color::rgba(255, 255, 255, 24)).transform(pm).one_sided());
+        if plat.textured {
+            instances.push(m.unit_box.filled(plat.color).textured(m.stone_tex).specular(0.45, 24.0).transform(pm).one_sided());
+        } else {
+            instances.push(m.unit_box.filled(plat.color).outlined(Color::rgb(0x4a2f1b)).transform(pm).one_sided());
+        }
+        if is_sky {
+            let anchor = transform_3x4([plat.x, base_y - 0.9, plat.z], [0.0, w.time * 1.1, 0.0], 1.15);
+            instances.push(m.crystal.filled(Color::rgb(0x38bdf8)).specular(0.95, 52.0).transform(anchor).one_sided());
+        }
     }
+
+    // Central Shrine sculpted stone pillars + glowing golden fire braziers + rotating Shrine Core
     for [sx, sz] in [[-3.8f32, -3.8], [3.8, -3.8], [-3.8, 3.8], [3.8, 3.8]] {
-        let pm = transform_3x4_s([sx, 2.35, sz], [0.0, 0.0, 0.0], [0.72, 3.6, 0.72]);
-        instances.push(m.unit_box.filled(Color::rgb(0x526183)).specular(0.5, 24.0).transform(pm).one_sided());
-        let cap = transform_3x4_s([sx, 4.45 + (w.time * 2.2 + sx).sin() * 0.14, sz], [0.0, w.time + sx, 0.0], [0.42, 0.42, 0.42]);
-        instances.push(m.crystal.filled(pal.primary).transform(cap).unlit().one_sided());
+        let pm = transform_3x4_s([sx, 2.5, sz], [0.0, 0.0, 0.0], [0.78, 3.9, 0.78]);
+        instances.push(m.capsule.filled(Color::rgb(0x6c7a96)).specular(0.55, 28.0).transform(pm).one_sided());
+        let cap_m = transform_3x4_s([sx, 4.45, sz], [0.0, 0.0, 0.0], [1.05, 0.28, 1.05]);
+        instances.push(m.unit_box.filled(Color::WHITE).textured(m.stone_tex).transform(cap_m).one_sided());
+        let flame = transform_3x4_s([sx, 4.85 + (w.time * 5.0 + sx).sin() * 0.12, sz], [0.0, w.time * 2.0 + sx, 0.0], [0.46, 0.58, 0.46]);
+        instances.push(m.sphere.filled(Color::rgb(0xfdba74)).transform(flame).unlit().one_sided());
     }
-    // Floating rotating Shrine Core crystal (grows brighter as more shards are collected)
-    let core_glow = if w.collected_count() == w.shards.len() { pal.highlight } else { pal.primary };
-    let shrine_core = transform_3x4([0.0, 4.8 + (w.time * 1.6).sin() * 0.35, 0.0], [w.time * 0.5, w.time * 0.9, 0.0], 0.9 + w.collected_count() as f32 * 0.08);
-    instances.push(m.core.filled(core_glow).outlined(Color::WHITE.with_alpha(0.5)).specular(0.95, 48.0).transform(shrine_core).one_sided());
+    let core_glow = if w.collected_count() == w.shards.len() { Color::rgb(0xfde047) } else { pal.primary };
+    let shrine_core = transform_3x4([0.0, 5.0 + (w.time * 1.6).sin() * 0.35, 0.0], [w.time * 0.5, w.time * 0.9, 0.0], 0.95 + w.collected_count() as f32 * 0.07);
+    instances.push(m.core.filled(core_glow).outlined(Color::WHITE.with_alpha(0.55)).specular(0.95, 52.0).transform(shrine_core).one_sided());
 
-    // Ruin arch pillars on Eastern Ridge & Northern Watchtower
-    for ([rx, rz], h) in [([16.0f32, -11.5], 4.2f32), ([20.0, -7.5], 4.2), ([-6.5, -26.5], 4.8), ([-1.5, -26.5], 4.8)] {
+    // Stone Ruin Arches on Eastern Ruins & Northern Watchtower
+    for ([rx, rz], h) in [([16.0f32, -11.5], 4.4f32), ([20.0, -7.5], 4.4), ([-7.5, -27.5], 5.2), ([-0.5, -27.5], 5.2)] {
         let gy = world_height(rx, rz);
-        let pm = transform_3x4_s([rx, gy + h * 0.5, rz], [0.0, 0.3, 0.0], [0.85, h, 0.85]);
-        instances.push(m.unit_box.filled(Color::rgb(0x64748b)).transform(pm).one_sided());
+        let pm = transform_3x4_s([rx, gy + h * 0.5, rz], [0.0, 0.3, 0.0], [0.95, h, 0.95]);
+        instances.push(m.unit_box.filled(Color::WHITE).textured(m.stone_tex).specular(0.4, 22.0).transform(pm).one_sided());
+    }
+    // Overhead lintel arch across Northern Boss Watchtower
+    let arch_y = world_height(-4.0, -27.5) + 5.3;
+    let lintel = transform_3x4_s([-4.0, arch_y, -27.5], [0.0, 0.0, 0.0], [8.6, 0.9, 1.1]);
+    instances.push(m.unit_box.filled(Color::WHITE).textured(m.stone_tex).specular(0.45, 24.0).transform(lintel).one_sided());
+
+    // Glowing Cyan Bouncy Jump Pads
+    for (i, &[jx, jy, jz]) in w.jump_pads.iter().enumerate() {
+        let pulse = 0.24 + (w.time * 3.8 + i as f32).sin() * 0.03;
+        let outer = transform_3x4([jx, jy + 0.05, jz], [0.0, w.time * 1.6 + i as f32, 0.0], pulse);
+        let inner = transform_3x4([jx, jy + 0.14 + (w.time * 4.5).sin() * 0.08, jz], [0.0, -w.time * 2.4, 0.0], pulse * 0.58);
+        instances.push(m.ring.filled(Color::rgb(0x00e5ff)).transform(outer).unlit());
+        instances.push(m.ring.filled(Color::WHITE).transform(inner).unlit());
     }
 
-    // Lush 3D Pine & Blossom Trees
+    // Lush Stylized Multi-Puff Trees (Wind Waker / Tunic rounded sphere canopies + capsule trunks + shadows!)
     for &([tx, tz], sc, blossom) in &w.trees {
         let gy = world_height(tx, tz);
-        let trunk = transform_3x4_s([tx, gy + 1.0 * sc, tz], [0.0, tx, 0.0], [0.55 * sc, 2.2 * sc, 0.55 * sc]);
-        instances.push(m.unit_box.filled(Color::rgb(0x6b4423)).transform(trunk).one_sided());
-        let (c1, c2) = if blossom { (Color::rgb(0xf472b6), Color::rgb(0xfbcfe8)) } else { (Color::rgb(0x15803d), Color::rgb(0x22c55e)) };
-        let low = transform_3x4_s([tx, gy + 1.8 * sc, tz], [0.0, tz, 0.0], [2.6 * sc, 2.5 * sc, 2.6 * sc]);
-        let high = transform_3x4_s([tx, gy + 3.2 * sc, tz], [0.0, tx, 0.0], [1.9 * sc, 2.2 * sc, 1.9 * sc]);
-        instances.push(m.foliage.filled(c1).transform(low).one_sided());
-        instances.push(m.foliage.filled(c2).transform(high).one_sided());
+        let sh = transform_3x4_s([tx, gy + 0.04, tz], [0.0, 0.0, 0.0], [3.0 * sc, 1.0, 3.0 * sc]);
+        instances.push(m.shadow_disc.filled(Color::rgba(10, 16, 28, 125)).transform(sh).unlit());
+        let trunk = transform_3x4_s([tx, gy + 1.15 * sc, tz], [0.0, tx, 0.0], [0.56 * sc, 2.5 * sc, 0.56 * sc]);
+        instances.push(m.capsule.filled(Color::rgb(0x7c4f2b)).transform(trunk).one_sided());
+        let (c_bot, c_mid, c_top) = if blossom { (Color::rgb(0xdb2777), Color::rgb(0xf472b6), Color::rgb(0xfce7f3)) } else { (Color::rgb(0x166534), Color::rgb(0x22c55e), Color::rgb(0x86efac)) };
+        let p1 = transform_3x4_s([tx - 0.55 * sc, gy + 2.5 * sc, tz + 0.35 * sc], [0.0, 0.0, 0.0], [2.1 * sc, 1.7 * sc, 2.1 * sc]);
+        let p2 = transform_3x4_s([tx + 0.55 * sc, gy + 2.75 * sc, tz - 0.30 * sc], [0.0, 0.0, 0.0], [2.2 * sc, 1.8 * sc, 2.2 * sc]);
+        let p3 = transform_3x4_s([tx, gy + 3.65 * sc, tz], [0.0, 0.0, 0.0], [1.95 * sc, 1.65 * sc, 1.95 * sc]);
+        instances.push(m.sphere.filled(c_bot).transform(p1).one_sided());
+        instances.push(m.sphere.filled(c_mid).transform(p2).one_sided());
+        instances.push(m.sphere.filled(c_top).transform(p3).one_sided());
     }
 
-    // Collectible Floating Aether Shards
+    // Collectible Floating Aether Shards + ground shadows
     for (idx, shard) in w.shards.iter().enumerate() {
         if shard.collected {
             continue;
         }
+        let gy = w.ground_at(shard.x, shard.z, world_height(shard.x, shard.z) + shard.y_bonus);
         let sy = world_height(shard.x, shard.z) + shard.y_bonus + (w.time * 2.8 + idx as f32).sin() * 0.28;
-        let sm = transform_3x4([shard.x, sy, shard.z], [0.3, w.time * 2.0 + idx as f32, 0.2], 0.62);
-        instances.push(m.crystal.filled(Color::rgb(0xfacc15)).outlined(Color::WHITE.with_alpha(0.75)).specular(0.95, 56.0).transform(sm).one_sided());
-        let ring_m = transform_3x4([shard.x, sy, shard.z], [w.time * 1.4, w.time * 1.8, 0.0], 0.18);
-        instances.push(m.ring.filled(pal.primary).transform(ring_m).unlit());
+        let sh = transform_3x4_s([shard.x, gy + 0.05, shard.z], [0.0, 0.0, 0.0], [1.2, 1.0, 1.2]);
+        instances.push(m.shadow_disc.filled(Color::rgba(10, 14, 24, 130)).transform(sh).unlit());
+        let sm = transform_3x4([shard.x, sy, shard.z], [0.25, w.time * 2.2 + idx as f32, 0.18], 0.65);
+        instances.push(m.crystal.filled(Color::rgb(0xfacc15)).outlined(Color::WHITE.with_alpha(0.75)).specular(0.98, 60.0).transform(sm).one_sided());
+        let ring_m = transform_3x4([shard.x, sy, shard.z], [w.time * 1.5, w.time * 2.0, 0.0], 0.19);
+        instances.push(m.ring.filled(Color::rgb(0x38bdf8)).transform(ring_m).unlit());
     }
 
-    // Friendly Articulated NPCs
+    // Flying 3D Crescent Energy Waves
+    for wave in &w.waves {
+        let wm = transform_3x4_s([wave.x, wave.y, wave.z], [0.0, wave.yaw, 0.0], [1.2, 1.2, 1.2]);
+        instances.push(m.slash_arc.filled(Color::WHITE).transform(wm).unlit());
+    }
+
+    // Friendly Articulated NPCs (with glowing staffs & capes)
     for npc in &w.npcs {
         let ny = w.ground_at(npc.x, npc.z, world_height(npc.x, npc.z) + 2.0);
-        let moving = if npc.patrol_r > 0.1 && (npc.x - w.px).hypot(npc.z - w.pz) >= 5.0 { 0.65 } else { 0.0 };
+        let moving = if npc.patrol_r > 0.1 && (npc.x - w.px).hypot(npc.z - w.pz) >= 5.2 { 0.68 } else { 0.0 };
         push_character(
             &mut instances,
-            m.unit_box,
+            m,
             &CharPose {
                 x: npc.x,
                 y: ny,
                 z: npc.z,
+                ground_y: ny,
                 yaw: npc.yaw,
                 walk_phase: npc.walk_phase,
                 speed_norm: moving,
                 airborne: false,
-                scale: 0.96,
+                roll_t: 0.0,
+                scale: 0.98,
                 slash_t: 0.0,
+                combo_step: 0,
                 body: npc.body_color,
                 accent: npc.accent,
                 head: Color::rgb(0xfde68a),
                 has_sword: false,
                 has_cape: true,
+                has_crown: false,
+                has_staff: true,
             },
         );
     }
 
-    // Patrolling Crimson Sentinel Enemies
+    // Patrolling Crimson Sentinels + Towering Aether Warden Boss
     for enemy in &w.enemies {
         if enemy.hp == 0 {
             continue;
         }
-        let ey = world_height(enemy.x, enemy.z);
-        let spd_n = (enemy.vx.hypot(enemy.vz) / 4.5).clamp(0.0, 1.0);
-        let body = if enemy.hit_flash > 0.0 { Color::WHITE } else { Color::rgb(0x991b1b) };
-        let accent = if enemy.hit_flash > 0.0 { Color::rgb(0xfef08a) } else { Color::rgb(0xff2e63) };
+        let ey = w.ground_at(enemy.x, enemy.z, world_height(enemy.x, enemy.z) + 2.0);
+        let spd_n = (enemy.vx.hypot(enemy.vz) / 4.5).clamp(0.0, 1.1);
+        let body = if enemy.hit_flash > 0.0 {
+            Color::WHITE
+        } else if enemy.telegraph > 0.0 {
+            Color::rgb(0xdc2626)
+        } else if enemy.is_boss {
+            Color::rgb(0x4c1d95)
+        } else {
+            Color::rgb(0x881337)
+        };
+        let accent = if enemy.hit_flash > 0.0 || enemy.telegraph > 0.0 {
+            Color::rgb(0xfef08a)
+        } else if enemy.is_boss {
+            Color::rgb(0xf43f5e)
+        } else {
+            Color::rgb(0xff2e63)
+        };
         push_character(
             &mut instances,
-            m.unit_box,
+            m,
             &CharPose {
                 x: enemy.x,
                 y: ey,
                 z: enemy.z,
+                ground_y: ey,
                 yaw: enemy.yaw,
                 walk_phase: enemy.walk_phase,
                 speed_norm: spd_n,
                 airborne: false,
-                scale: 1.18,
+                roll_t: 0.0,
+                scale: if enemy.is_boss { 1.65 } else { 1.18 },
                 slash_t: 0.0,
+                combo_step: 0,
                 body,
                 accent,
-                head: Color::rgb(0x3f1d2b),
+                head: Color::rgb(0x1f1428),
                 has_sword: true,
-                has_cape: false,
+                has_cape: enemy.is_boss,
+                has_crown: enemy.is_boss,
+                has_staff: false,
             },
         );
     }
 
     // Player Hero Character
-    let show_hero = w.invuln <= 0.0 || ((w.invuln * 18.0) as i32) % 2 == 0;
+    let show_hero = w.invuln <= 0.0 || ((w.invuln * 18.0) as i32) % 2 == 0 || w.roll_timer > 0.0;
     if show_hero {
         let spd_n = (w.vx.hypot(w.vz) / 8.5).clamp(0.0, 1.35);
+        let gy = w.ground_at(w.px, w.pz, w.py);
         push_character(
             &mut instances,
-            m.unit_box,
+            m,
             &CharPose {
                 x: w.px,
                 y: w.py,
                 z: w.pz,
+                ground_y: gy,
                 yaw: w.yaw,
                 walk_phase: w.walk_phase,
                 speed_norm: spd_n,
                 airborne: !w.grounded,
-                scale: 1.0,
-                slash_t: (w.slash_timer / 0.24).clamp(0.0, 1.0),
-                body: pal.primary.lerp(Color::rgb(0x1e293b), 0.32),
-                accent: pal.highlight,
+                roll_t: (w.roll_timer / 0.34).clamp(0.0, 1.0),
+                scale: 1.02,
+                slash_t: (w.slash_timer / if w.combo_step == 2 { 0.30 } else { 0.22 }).clamp(0.0, 1.0),
+                combo_step: w.combo_step,
+                body: Color::rgb(0x1d4ed8).lerp(pal.primary, 0.45),
+                accent: Color::rgb(0x38f2ff),
                 head: Color::rgb(0xfed7aa),
                 has_sword: true,
                 has_cape: true,
+                has_crown: w.level >= 3 || w.boss_defeated,
+                has_staff: false,
             },
         );
     }
@@ -4101,7 +4415,7 @@ fn draw_world_labels(ui: &mut Ui, app: &mut Showcase, camera: &Camera, r: taut::
     let t = ui.theme;
     let mut open_talk = None;
     for (idx, npc) in app.world.npcs.iter().enumerate() {
-        let ny = app.world.ground_at(npc.x, npc.z, world_height(npc.x, npc.z) + 2.0) + 2.55;
+        let ny = app.world.ground_at(npc.x, npc.z, world_height(npc.x, npc.z) + 2.0) + 2.65;
         let Some(p) = camera.project([npc.x, ny, npc.z], r) else { continue };
         let (sx, sy) = (p.x - r.x, p.y - r.y);
         if sx < 40.0 || sx > r.w - 120.0 || sy < 72.0 || sy > r.h - 110.0 {
@@ -4132,21 +4446,40 @@ fn draw_world_labels(ui: &mut Ui, app: &mut Showcase, camera: &Camera, r: taut::
         app.world.talk_npc = Some(idx);
     }
 
-    // Floating Sentinel HP bars
+    // Floating Sentinel HP bars & Red Telegraph `!` Warnings
     for enemy in &app.world.enemies {
-        if enemy.hp == 0 || enemy.hp == enemy.max_hp {
+        if enemy.hp == 0 {
             continue;
         }
-        let ey = world_height(enemy.x, enemy.z) + 2.85;
+        let top_h = if enemy.is_boss { 4.3 } else { 2.95 };
+        let ey = app.world.ground_at(enemy.x, enemy.z, world_height(enemy.x, enemy.z) + 2.0) + top_h;
         let Some(p) = camera.project([enemy.x, ey, enemy.z], r) else { continue };
         let (sx, sy) = (p.x - r.x, p.y - r.y);
         if sx < 30.0 || sx > r.w - 60.0 || sy < 72.0 || sy > r.h - 90.0 {
             continue;
         }
-        let frac = enemy.hp as f32 / enemy.max_hp as f32;
-        ui.el().place(Align::Start).offset(sx - 24.0, sy - 4.0).size(48.0, 6.0).radius(3.0).fill(Color::rgba(0, 0, 0, 180)).with(|ui| {
-            ui.el().size(48.0 * frac, 6.0).radius(3.0).fill(Color::rgb(0xff2e63)).show();
-        });
+        if enemy.telegraph > 0.0 {
+            ui.row().place(Align::Start).offset(sx - 12.0, sy - 26.0).pad((7.0, 2.0)).radius(999.0).fill(Color::rgb(0xdc2626)).with(|ui| {
+                ui.text("!", t.font.bold(), Color::rgb(0xfef08a));
+            });
+        }
+        if !enemy.is_boss && enemy.hp < enemy.max_hp {
+            let frac = enemy.hp as f32 / enemy.max_hp as f32;
+            ui.el().place(Align::Start).offset(sx - 24.0, sy - 4.0).size(48.0, 6.0).radius(3.0).fill(Color::rgba(0, 0, 0, 185)).with(|ui| {
+                ui.el().size(48.0 * frac, 6.0).radius(3.0).fill(Color::rgb(0xff2e63)).show();
+            });
+        }
+    }
+
+    // Rising 3D-Projected Floating Combat / Loot / Level-Up Text
+    for pop in &app.world.popups {
+        let Some(p) = camera.project(pop.pos, r) else { continue };
+        let (sx, sy) = (p.x - r.x, p.y - r.y);
+        if sx < 24.0 || sx > r.w - 90.0 || sy < 68.0 || sy > r.h - 80.0 {
+            continue;
+        }
+        let alpha = (1.0 - pop.age / pop.life).clamp(0.0, 1.0);
+        ui.el().place(Align::Start).offset(sx - 28.0, sy - 10.0).text(&pop.text, t.small_font.bold(), pop.color.with_alpha(alpha)).show();
     }
 }
 
@@ -4155,34 +4488,53 @@ fn room_aether_world(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, s
     let found = app.world.collected_count();
     let total = app.world.shards.len();
 
-    // Bottom-left Hero RPG HUD (Hearts, Shards, XP, Stamina, Zone)
+    // Top-center Boss Health Bar whenever near the Aether Warden Boss!
+    if let Some(boss) = app.world.enemies.iter().find(|e| e.is_boss && e.hp > 0 && (e.x - app.world.px).hypot(e.z - app.world.pz) < 22.0) {
+        let frac = boss.hp as f32 / boss.max_hp as f32;
+        glass_card(ui, pal, blur, Length::Px(360.0), Length::Fit).place((Align::Center, Align::Start)).offset(0.0, 70.0).with(|ui| {
+            ui.row().align(Align::Spread, Align::Center).with(|ui| {
+                ui.text(boss.name, t.small_font.bold(), Color::rgb(0xfda4af));
+                ui.text(&format!("{} / {} HP", boss.hp, boss.max_hp), t.small_font.mono(), Color::WHITE);
+            });
+            ui.el().w(Length::Grow(1.0)).h(Length::Px(8.0)).radius(4.0).fill(Color::rgba(255, 255, 255, 22)).with(|ui| {
+                ui.el().w(Length::Px(332.0 * frac)).h(Length::Px(8.0)).radius(4.0).gradient_across(Color::rgb(0xf43f5e), Color::rgb(0xfacc15)).show();
+            });
+        });
+    } else if app.world.boss_defeated && found == total {
+        glass_card(ui, pal, blur, Length::Fit, Length::Fit).place((Align::Center, Align::Start)).offset(0.0, 70.0).with(|ui| {
+            ui.text("REALM CHAMPION — ALL 7 SHARDS & AETHER WARDEN CONQUERED!", t.small_font.bold(), Color::rgb(0xfacc15));
+        });
+    }
+
+    // Bottom-left Hero RPG HUD (Level, Hearts, Stamina, Shards, XP, Zone)
     glass_card(ui, pal, blur, Length::Fit, Length::Fit).place((Align::Start, Align::End)).offset(18.0, -18.0 + slide_y).opacity(vis.clamp(0.0, 1.0)).with(|ui| {
         ui.row().gap(10.0).align(Align::Start, Align::Center).with(|ui| {
-            ui.text("AETHER REALM 3D", t.small_font.bold(), pal.primary);
+            ui.text("AETHER REALM", t.small_font.bold(), pal.primary);
+            stat_pill(ui, &format!("LVL {}", app.world.level), Color::rgb(0x4ade80));
             stat_pill(ui, app.world.zone_name(), pal.tertiary);
             stat_pill(ui, &format!("SHARDS {found}/{total}"), Color::rgb(0xfacc15));
             stat_pill(ui, &format!("XP {}", app.world.xp), pal.secondary);
         });
-        ui.row().gap(10.0).align(Align::Start, Align::Center).with(|ui| {
+        ui.row().gap(8.0).align(Align::Start, Align::Center).with(|ui| {
             ui.text("HP", t.small_font.bold(), Color::rgba(255, 255, 255, 175));
             for i in 0..app.world.max_hp {
                 let on = i < app.world.hp;
                 ui.el()
-                    .size(14.0, 10.0)
+                    .size(13.0, 10.0)
                     .radius(4.0)
                     .fill(if on { Color::rgb(0xf43f5e) } else { Color::rgba(255, 255, 255, 18) })
                     .border(if on { Color::rgb(0xfda4af) } else { Color::rgba(255, 255, 255, 34) }, 1.0)
                     .show();
             }
-            ui.text("STAMINA", t.small_font.bold(), Color::rgba(255, 255, 255, 165));
-            ui.el().w(Length::Px(90.0)).h(Length::Px(6.0)).radius(3.0).fill(Color::rgba(255, 255, 255, 24)).with(|ui| {
-                ui.el().w(Length::Px(90.0 * app.world.stamina)).h(Length::Px(6.0)).radius(3.0).fill(Color::rgb(0x22c55e)).show();
+            ui.text("STAM", t.small_font.bold(), Color::rgba(255, 255, 255, 165));
+            ui.el().w(Length::Px(82.0)).h(Length::Px(6.0)).radius(3.0).fill(Color::rgba(255, 255, 255, 24)).with(|ui| {
+                ui.el().w(Length::Px(82.0 * app.world.stamina)).h(Length::Px(6.0)).radius(3.0).fill(Color::rgb(0x22c55e)).show();
             });
-            if ui.button("Reset World").clicked {
+            if ui.button("Reset").clicked {
                 app.world = AetherWorld::new();
             }
         });
-        ui.text("WASD / Arrows: Walk  ·  Space: Jump  ·  Shift: Sprint  ·  Drag: Orbit  ·  Click / F: Slash  ·  E: Talk", t.small_font, Color::rgba(255, 255, 255, 145));
+        ui.text("WASD: Walk · Space×2: Double Jump · Shift: Dodge Roll · Click/F: 3-Hit Combo · Right-Click/R: Wave · Drag: Orbit · E: Talk", t.small_font, Color::rgba(255, 255, 255, 150));
     });
 
     // Bottom-right Live 2D Radar Minimap
@@ -4197,7 +4549,7 @@ fn room_aether_world(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, s
         let done = found == total;
         let line = if done { npc.line_after } else { npc.line_before };
         let (name, role, accent) = (npc.name, npc.role, npc.accent);
-        glass_card(ui, pal, blur, Length::Px(460.0), Length::Fit).place((Align::Center, Align::End)).offset(0.0, -138.0).with(|ui| {
+        glass_card(ui, pal, blur, Length::Px(470.0), Length::Fit).place((Align::Center, Align::End)).offset(0.0, -140.0).with(|ui| {
             ui.row().align(Align::Spread, Align::Center).with(|ui| {
                 ui.row().gap(8.0).align(Align::Start, Align::Center).with(|ui| {
                     ui.text(name, t.font.bold(), accent);
@@ -4209,16 +4561,12 @@ fn room_aether_world(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, s
             });
             ui.paragraph(line);
         });
-    } else if found == total {
-        glass_card(ui, pal, blur, Length::Fit, Length::Fit).place((Align::Center, Align::Start)).offset(0.0, 74.0).with(|ui| {
-            ui.text("ALL 7 AETHER SHARDS RESTORED — SHRINE AWAKENED!", t.small_font.bold(), Color::rgb(0xfacc15));
-        });
     }
 }
 
 fn draw_radar_minimap(ui: &mut Ui, w: &AetherWorld, pal: Palette) {
     let t = ui.theme;
-    let sz = 112.0f32;
+    let sz = 114.0f32;
     let half = sz * 0.5;
     let scale = half / 38.0;
     ui.row().align(Align::Spread, Align::Center).with(|ui| {
@@ -4233,6 +4581,19 @@ fn draw_radar_minimap(ui: &mut Ui, w: &AetherWorld, pal: Palette) {
         ui.el().size(sz, sz).outline(&rings, 1.0, Color::rgba(255, 255, 255, 22)).show();
 
         let map_pt = |wx: f32, wz: f32| -> (f32, f32) { (half + wx * scale, half + wz * scale) };
+        let (px, py) = map_pt(w.px, w.pz);
+        // Camera heading view-cone wedge
+        let (fsx, fcz) = (-w.cam_yaw.sin(), -w.cam_yaw.cos());
+        let (rx, rz) = (w.cam_yaw.cos(), -w.cam_yaw.sin());
+        let mut cone = Path::new();
+        cone.move_to(px, py).line_to(px + (fsx * 20.0 - rx * 11.0), py + (fcz * 20.0 - rz * 11.0)).line_to(px + (fsx * 20.0 + rx * 11.0), py + (fcz * 20.0 + rz * 11.0)).close();
+        ui.el().size(sz, sz).shape(&cone, pal.primary.with_alpha(0.18)).show();
+
+        // Jump Pads (cyan rings)
+        for &[jx, _, jz] in &w.jump_pads {
+            let (x, y) = map_pt(jx, jz);
+            ui.el().place(Align::Start).offset(x - 3.0, y - 3.0).size(6.0, 6.0).radius(3.0).border(Color::rgb(0x38bdf8), 1.2).show();
+        }
         // Shards (gold)
         for s in &w.shards {
             if !s.collected {
@@ -4245,15 +4606,22 @@ fn draw_radar_minimap(ui: &mut Ui, w: &AetherWorld, pal: Palette) {
             let (x, y) = map_pt(n.x, n.z);
             ui.el().place(Align::Start).offset(x - 3.0, y - 3.0).size(6.0, 6.0).radius(3.0).fill(Color::rgb(0x22c55e)).show();
         }
-        // Enemies (crimson)
+        // Enemies + Boss (larger pulsing crimson marker)
         for e in &w.enemies {
             if e.hp > 0 {
                 let (x, y) = map_pt(e.x, e.z);
-                ui.el().place(Align::Start).offset(x - 3.0, y - 3.0).size(6.0, 6.0).radius(3.0).fill(Color::rgb(0xff2e63)).show();
+                let d = if e.is_boss { 9.0 } else { 6.0 };
+                ui.el()
+                    .place(Align::Start)
+                    .offset(x - d * 0.5, y - d * 0.5)
+                    .size(d, d)
+                    .radius(d * 0.5)
+                    .fill(Color::rgb(0xff2e63))
+                    .border(if e.is_boss { Color::rgb(0xfacc15) } else { Color::NONE }, 1.0)
+                    .show();
             }
         }
-        // Player dot + facing tick
-        let (px, py) = map_pt(w.px, w.pz);
+        // Player dot
         ui.el().place(Align::Start).offset(px - 3.5, py - 3.5).size(7.0, 7.0).radius(3.5).fill(Color::WHITE).border(pal.primary, 1.5).show();
     });
 }
