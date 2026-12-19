@@ -44,8 +44,8 @@ struct Cell {
 
 const BLANK: Cell = Cell { letter: ' ', italic: false };
 
-/// A caption screen: rows of cells.
-type Screen = [[Cell; COLUMNS]; ROWS];
+/// A caption screen: `ROWS` rows of `COLUMNS` cells, kept off the stack.
+type Screen = Vec<[Cell; COLUMNS]>;
 
 /// Reads both fields' byte pairs in order and keeps the cues each service shows.
 #[derive(Default)]
@@ -188,7 +188,7 @@ impl Default for Service {
 }
 
 fn blank() -> Screen {
-    [[BLANK; COLUMNS]; ROWS]
+    vec![[BLANK; COLUMNS]; ROWS]
 }
 
 impl Service {
@@ -245,11 +245,14 @@ impl Service {
             }
             0x25..=0x27 => self.roll_up(second as usize - 0x23),
             0x29 => self.mode = Mode::PaintOn,
-            0x2A => (self.mode, self.shown, self.row, self.column) = (Mode::Text, blank(), 0, 0),
+            0x2A => {
+                self.shown.fill([BLANK; COLUMNS]);
+                (self.mode, self.row, self.column) = (Mode::Text, 0, 0);
+            }
             0x2B if self.mode != Mode::Text => (self.mode, self.row, self.column) = (Mode::Text, 0, 0),
-            0x2C => self.shown = blank(),
+            0x2C => self.shown.fill([BLANK; COLUMNS]),
             0x2D => self.carriage_return(),
-            0x2E => self.hidden = blank(),
+            0x2E => self.hidden.fill([BLANK; COLUMNS]),
             0x2F => {
                 std::mem::swap(&mut self.shown, &mut self.hidden);
                 self.mode = Mode::PopOn;
@@ -261,7 +264,9 @@ impl Service {
     /// Roll-up with this many rows: from pop-on or paint-on, the screen is cleared first.
     fn roll_up(&mut self, rows: usize) {
         if !matches!(self.mode, Mode::RollUp(_)) {
-            (self.shown, self.hidden, self.row, self.column) = (blank(), blank(), ROWS - 1, 0);
+            self.shown.fill([BLANK; COLUMNS]);
+            self.hidden.fill([BLANK; COLUMNS]);
+            (self.row, self.column) = (ROWS - 1, 0);
         }
         self.mode = Mode::RollUp(rows);
     }
@@ -288,7 +293,7 @@ impl Service {
             return;
         }
         let kept: Vec<[Cell; COLUMNS]> = (0..rows).filter_map(|up| from.checked_sub(up)).map(|row| self.shown[row]).collect();
-        self.shown = blank();
+        self.shown.fill([BLANK; COLUMNS]);
         for (up, row) in kept.into_iter().enumerate().filter(|(up, _)| *up <= to) {
             self.shown[to - up] = row;
         }

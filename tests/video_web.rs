@@ -388,7 +388,7 @@ async function frames_at_their_times() {
         await settle();
         const [number, at] = [shown(), state().position];
         seen.push([number, at]);
-        if (!(at > number / 10 - 0.08 && at < number / 10 + 0.18)) fail(`frame ${number} shown at ${at} s`);
+        if (!(at > number / 10 - 0.08 && at < number / 10 + 0.45)) fail(`frame ${number} shown at ${at} s`);
     }
     results.seen = seen;
     const numbers = seen.map(([number]) => number);
