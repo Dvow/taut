@@ -14,7 +14,7 @@ only what changed, and nothing while nothing happens.
 
 ```toml
 [dependencies]
-taut = "0.5"
+taut = "0.6"
 ```
 
 ```rust,no_run
@@ -68,7 +68,7 @@ takes `&mut` to what it changes and returns what the user did.
   every GPU path draws them too, within a few levels. With `hdr`, colours and pictures brighter
   than SDR white on HDR screens (every GPU path on Windows, Wayland, Metal's EDR), Ultra HDR
   JPEGs among them.
-- **State:** 0.5. Names may change before 1.0 ([changes](CHANGELOG.md),
+- **State:** 0.6. Names may change before 1.0 ([changes](CHANGELOG.md),
   [what is missing](docs/what-is-missing.md)).
 
 ## Examples

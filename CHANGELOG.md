@@ -3,7 +3,12 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
-## Unreleased
+## 0.6.0 (2026-12-19)
+
+- **Pipelined D3D12/Vulkan GPU frames & persistent GPU caches:** Direct3D 12 and Windows Vulkan
+  now pipeline two frames in flight with double-buffered command allocators, upload buffers and
+  descriptor tables; steady 1:1 pictures, `El::opacity` layers and `El::backdrop_blur` patches up
+  to 512×512 stay resident in the persistent GPU cache texture across frames.
 
 - **High-refresh display pacing & smooth scroll:** queries real monitor refresh rates on Windows
   (`EnumDisplaySettingsW`), macOS (`NSScreen.maximumFramesPerSecond`), iOS
