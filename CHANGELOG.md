@@ -3,6 +3,21 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.6.2 (2026-12-19)
+
+- **Programmatic & LSP buffer APIs on `CodeEditor`:** added `CodeEdit` (pre-edit byte range,
+  zero-based `(line, utf16_col)` start/end positions, and inserted text), `CodeEditor::version`,
+  `CodeEditor::take_edits` (incremental LSP `textDocument/didChange` deltas),
+  `CodeEditor::replace_range` and `CodeEditor::apply_edits` (undoable single and atomic-batch
+  programmatic edits for LSP completions, formatting, quick-fixes, and AI patches),
+  `CodeEditor::len_lines`, `CodeEditor::cursor_byte`, `CodeEditor::selection`,
+  `CodeEditor::selected_text`, `CodeEditor::set_cursor`, `CodeEditor::set_selection`
+  (Go-to-Definition with unfold and reveal), and `CodeEditor::cursor_rect` (window-coordinate
+  caret rectangle for anchoring autocomplete popups and hover docs).
+- **Updated benchmarks:** refreshed the side-by-side table and binary size in
+  `docs/costs-and-speed.md` with verified 0.6.2 measurements (366.5 KB `hello`, 9.6 µs hover /
+  10.2 µs click / 1.8 ns quiet move on 10k virtualized rows, 776 µs hover on 10k plain rows).
+
 ## 0.6.1 (2026-12-19)
 
 - **Native display pacing everywhere:** migrated the remaining hardcoded 60 Hz timers (touch

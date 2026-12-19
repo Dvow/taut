@@ -447,7 +447,7 @@ pub use canvas::Canvas;
 pub use cells::{CellEditor, CellValue, EditedCell};
 pub use chart::{Chart, ChartView, Series};
 pub use clock::Time;
-pub use code_editor::{CodeEditor, Diagnostic, GutterMark, InlayHint, SemanticToken, StringSyntax, Syntax, TokenKind};
+pub use code_editor::{CodeEdit, CodeEditor, Diagnostic, GutterMark, InlayHint, SemanticToken, StringSyntax, Syntax, TokenKind};
 pub use color::Color;
 pub use color_picker::RecentColors;
 pub use creative::TimelineTrack;

@@ -131,6 +131,20 @@ pub struct GutterMark {
     pub dot: bool,
 }
 
+/// One incremental text replacement emitted by [`CodeEditor::take_edits`] for LSP
+/// `textDocument/didChange` synchronization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeEdit {
+    /// UTF-8 byte range replaced in the document as it stood just before this edit.
+    pub range: Range<usize>,
+    /// Zero-based `(line, utf16_col)` start position (LSP `Position`) before this edit.
+    pub start: (usize, usize),
+    /// Zero-based `(line, utf16_col)` end position (LSP `Position`) before this edit.
+    pub end: (usize, usize),
+    /// Replacement UTF-8 text inserted in place of `range`.
+    pub text: String,
+}
+
 /// A string syntax of a language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StringSyntax {
@@ -662,6 +676,11 @@ pub struct CodeEditor {
     ghost: Option<(usize, usize, String)>,
     /// Gutter markers (git diff bars and breakpoint dots), sorted by `(line, dot)`.
     gutter_marks: Vec<GutterMark>,
+    /// Incremental edits queued since the last [`CodeEditor::take_edits`] call (bounded so apps
+    /// that never drain edits do not accumulate memory).
+    pending_edits: Vec<CodeEdit>,
+    /// Last painted window-coordinate rectangle of the primary cursor (`Rect::EMPTY` if off-screen).
+    cursor_rect: Rect,
 }
 
 impl std::fmt::Debug for CodeEditor {
@@ -731,6 +750,8 @@ impl CodeEditor {
             inlay_hints: Vec::new(),
             ghost: None,
             gutter_marks: Vec::new(),
+            pending_edits: Vec::new(),
+            cursor_rect: Rect::EMPTY,
         };
         code.index();
         code
@@ -743,6 +764,88 @@ impl CodeEditor {
     /// Total length of the text in UTF-8 bytes.
     pub fn len_bytes(&self) -> usize {
         self.rope.len_bytes()
+    }
+    /// Total number of lines in the document (always at least 1).
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+    /// Monotonic edit version counter, incremented on every text mutation (including [`set_text`](Self::set_text),
+    /// typing, [`replace_range`](Self::replace_range), [`apply_edits`](Self::apply_edits), and undo/redo).
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    /// Drains all incremental text edits recorded since the last call, in application order,
+    /// ready to forward to LSP `textDocument/didChange`.
+    pub fn take_edits(&mut self) -> Vec<CodeEdit> {
+        std::mem::take(&mut self.pending_edits)
+    }
+    /// Replaces UTF-8 byte `range` with `text` as a single undoable edit, keeping cursors and
+    /// selections in sync. Out-of-bounds or mid-character offsets clamp down to valid boundaries.
+    pub fn replace_range(&mut self, range: Range<usize>, text: impl Into<String>) {
+        let (start, end) = (self.clamp_boundary(range.start), self.clamp_boundary(range.end));
+        let (lo, hi) = (start.min(end), start.max(end));
+        self.change(vec![(lo..hi, text.into())], None, false);
+    }
+    /// Applies a batch of programmatic `(range, text)` replacements (LSP formatting, quick-fixes,
+    /// code actions, or AI patches) as a single atomic undo step. Ranges are clamped to UTF-8
+    /// boundaries, sorted, and overlapping trailing ranges are skipped.
+    pub fn apply_edits(&mut self, edits: &[(Range<usize>, String)]) {
+        let mut clean: Vec<(Range<usize>, String)> = edits
+            .iter()
+            .map(|(range, with)| {
+                let (a, b) = (self.clamp_boundary(range.start), self.clamp_boundary(range.end));
+                (a.min(b)..a.max(b), with.clone())
+            })
+            .collect();
+        in_order(&mut clean, |(range, _)| range.start);
+        let (mut kept, mut last_end) = (Vec::with_capacity(clean.len()), 0usize);
+        for (nth, (range, with)) in clean.into_iter().enumerate() {
+            if nth == 0 || range.start >= last_end {
+                last_end = range.end;
+                kept.push((range, with));
+            }
+        }
+        self.change(kept, None, false);
+    }
+    /// Primary cursor's byte offset in the document.
+    pub fn cursor_byte(&self) -> usize {
+        self.sels[0].cursor
+    }
+    /// Primary cursor's sorted byte selection range (`start..end`; empty when nothing is selected).
+    pub fn selection(&self) -> Range<usize> {
+        self.sels[0].range()
+    }
+    /// Text currently selected by the primary cursor (borrows directly from the rope when possible).
+    pub fn selected_text(&self) -> Cow<'_, str> {
+        self.rope.slice(self.sels[0].range())
+    }
+    /// Moves the primary cursor to UTF-8 `byte` (clamped to a valid char boundary), clears any
+    /// selection, unfolds if hidden, and scrolls it into view on the next frame.
+    pub fn set_cursor(&mut self, byte: usize) {
+        let at = self.clamp_boundary(byte);
+        self.set_selection(at, at);
+    }
+    /// Sets the primary selection from `anchor` to `cursor` (both clamped to valid UTF-8 char
+    /// boundaries), unfolds if hidden, and scrolls the cursor into view on the next frame.
+    pub fn set_selection(&mut self, anchor: usize, cursor: usize) {
+        let (anchor, cursor) = (self.clamp_boundary(anchor), self.clamp_boundary(cursor));
+        self.sels = vec![Sel { cursor, anchor, column: None }];
+        self.ghost = None;
+        self.unfold_cursors();
+        self.reveal = true;
+    }
+    /// Window-coordinate rectangle of the primary cursor from the last layout/paint, or
+    /// [`Rect::EMPTY`] when scrolled off-screen (ideal for anchoring autocomplete or hover popups).
+    pub fn cursor_rect(&self) -> Rect {
+        self.cursor_rect
+    }
+    /// Clamps `byte` down to the nearest valid UTF-8 character boundary within the document.
+    fn clamp_boundary(&self, byte: usize) -> usize {
+        let mut at = byte.min(self.rope.len_bytes());
+        while at > 0 && !self.rope.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
     }
     /// Zero-based `line` without its trailing `\n` or `\r\n`, borrowing when it lies inside one chunk.
     pub fn line_text(&self, line: usize) -> Cow<'_, str> {
@@ -776,6 +879,8 @@ impl CodeEditor {
         self.flat.take();
         (self.sels, self.undone, self.version, self.hovered_diag) = (vec![Sel::at(0)], 0, self.version + 1, None);
         self.changes.clear();
+        self.pending_edits.clear();
+        self.cursor_rect = Rect::EMPTY;
         self.index();
     }
     /// The primary cursor's line and column, both from 1 (column in characters).
@@ -1465,11 +1570,15 @@ impl CodeEditor {
     }
 
     /// Applies each replacement (in order, non-overlapping, in current offsets), re-indexes the
-    /// lines, and moves the cursors.
+    /// lines, records incremental [`CodeEdit`] deltas, and moves the cursors.
     fn apply(&mut self, edits: &[(Range<usize>, String)]) {
         self.flat.take();
         let many = edits.len() > MANY;
         for (range, with) in edits.iter().rev() {
+            if self.pending_edits.len() < 1024 {
+                let (start, end) = (self.rope.byte_to_line_col(range.start), self.rope.byte_to_line_col(range.end));
+                self.pending_edits.push(CodeEdit { range: range.clone(), start, end, text: with.clone() });
+            }
             let first = self.rope.byte_to_line(range.start);
             let old_last = self.rope.byte_to_line(range.end);
             self.rope.replace(range.clone(), with);
@@ -2376,12 +2485,13 @@ impl Ui {
         self.column().min(wide, 0.0).open();
         code.tops();
         code.measured = self.next_id();
+        code.cursor_rect = Rect::EMPTY;
         let caret = state.focused && self.window_focused && self.blink(code.moved);
         let rows = self.rows(code.row_count(), sizes.row);
         let line = code.line_of(code.sels[0].cursor);
         let paired = if state.focused { code.paired() } else { None };
         for row in rows {
-            self.code_row(code, row, line, [state.focused, caret], paired, sizes);
+            self.code_row(code, row, line, [state.focused, caret], paired, sizes, state.rect);
         }
         self.close();
         self.close();
@@ -2391,7 +2501,8 @@ impl Ui {
     /// One row: its selections, matches and bracket pair, its highlighted text, its cursors,
     /// and over it all, its line number. `line` is the primary cursor's; `shows` says whether
     /// the box has focus, and whether the cursor shows now (it blinks).
-    fn code_row(&mut self, code: &mut CodeEditor, row: usize, line: usize, shows: [bool; 2], paired: Option<[usize; 2]>, sizes: Sizes) {
+    #[allow(clippy::too_many_arguments)]
+    fn code_row(&mut self, code: &mut CodeEditor, row: usize, line: usize, shows: [bool; 2], paired: Option<[usize; 2]>, sizes: Sizes, view: Rect) {
         let t = self.theme;
         let (this, from, to, start) = code.row_span(row);
         let ends = to == code.line_ends(this).1;
@@ -2429,12 +2540,28 @@ impl Ui {
             // The primary is a text box only while the box has focus: the focused text box's
             // cursor is watched for blinking.
             match nth {
-                0 => _ = self.el().text("", sizes.font, t.text).select(shows[0].then_some([0, 0]), blinks).place((Align::Start, Align::Center)).offset(x, 0.0).show(),
+                0 => code.cursor_rect = self.show_primary_caret(code.id, view, row, x, sizes, shows[0], blinks),
                 _ => _ = self.el().size(1.0, sizes.line).fill(if blinks { t.text } else { Color::NONE }).place((Align::Start, Align::Center)).offset(x, 0.0).show(),
             }
         }
         self.code_numbers(code, this, from == code.rope.line_to_byte(this), line, sizes);
         self.close();
+    }
+
+    /// Draws the primary caret box and returns its window-coordinate rectangle (falling back to
+    /// `view` and scroll offset on the first pass before `drawn` settles).
+    #[allow(clippy::too_many_arguments)]
+    fn show_primary_caret(&mut self, id: Id, view: Rect, row: usize, x: f32, sizes: Sizes, focused: bool, blinks: bool) -> Rect {
+        let ink = self.theme.text;
+        let drawn = self.el().text("", sizes.font, ink).select(focused.then_some([0, 0]), blinks).place((Align::Start, Align::Center)).offset(x, 0.0).show().rect;
+        if !drawn.is_empty() {
+            return rect(drawn.x, drawn.y, 1.0, drawn.h.max(sizes.line));
+        }
+        if view.is_empty() {
+            return Rect::EMPTY;
+        }
+        let scroll = self.scrolls.get(&id).copied().unwrap_or_default();
+        rect(view.x + x - scroll[0], view.y + row as f32 * sizes.row + (sizes.row - sizes.line) / 2.0 - scroll[1], 1.0, sizes.line)
     }
 
     /// A mark behind a row's text, `left` units from its text start and so wide: filled, or
@@ -3493,5 +3620,64 @@ mod tests {
         keys(&mut code, &[(Key::Char('z'), CTRL)]);
         assert_eq!(code.line_text(7_499).as_ref(), "let v7499 = 7499; // row 7499");
         assert!(code.flat.get().is_none(), "large-file operations must never flatten the rope");
+    }
+
+    #[test]
+    fn programmatic_lsp_edits_deltas_selection_and_cursor_rect() {
+        let mut code = CodeEditor::new("fn main() {\n    let 🦀 = 1;\n}\n", &Syntax::RUST);
+        assert_eq!((code.len_lines(), code.version(), code.selection(), code.cursor_byte()), (4, 0, 0..0, 0));
+        assert!(code.take_edits().is_empty());
+
+        // Go-to-definition style set_selection + selected_text with UTF-8 boundary clamping.
+        let line1 = code.line_col_to_byte(1, 0);
+        let crab_start = line1 + "    let ".len();
+        let crab_end = crab_start + "🦀".len();
+        code.set_selection(crab_start + 1, crab_end); // mid-char clamps down cleanly
+        assert_eq!(code.selection(), crab_start..crab_end);
+        assert_eq!(code.selected_text().as_ref(), "🦀");
+
+        // replace_range is undoable, updates version, shifts cursor, and emits exact UTF-16 LSP delta.
+        code.replace_range(crab_start..crab_end, "ferris");
+        assert_eq!(code.version(), 1);
+        assert_eq!(code.line_text(1).as_ref(), "    let ferris = 1;");
+        let edits = code.take_edits();
+        assert_eq!(edits.len(), 1);
+        assert_eq!((edits[0].start, edits[0].end, edits[0].text.as_str()), ((1, 8), (1, 10), "ferris"));
+        assert!(code.take_edits().is_empty());
+
+        // Atomic batch apply_edits (unsorted + out-of-bounds clamped) undoes in one step.
+        let end_num = code.line_col_to_byte(1, 17);
+        code.apply_edits(&[(end_num..end_num + 1, "42".into()), (0..2, "pub fn".into())]);
+        assert_eq!(code.version(), 2);
+        assert_eq!(code.line_text(0).as_ref(), "pub fn main() {");
+        assert_eq!(code.line_text(1).as_ref(), "    let ferris = 42;");
+        assert_eq!(code.take_edits().len(), 2);
+
+        // Single undo reverts both hunks of apply_edits and emits inverse deltas.
+        keys(&mut code, &[(Key::Char('z'), CTRL)]);
+        assert_eq!(code.version(), 3);
+        assert_eq!(code.line_text(0).as_ref(), "fn main() {");
+        assert_eq!(code.line_text(1).as_ref(), "    let ferris = 1;");
+        assert_eq!(code.take_edits().len(), 2);
+
+        // cursor_rect reports window coordinates when visible and Rect::EMPTY when scrolled off-screen.
+        let mut ui = Ui::new(Box::new(crate::text::BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(crate::geom::Size { w: 400.0, h: 120.0 }, 1.0);
+        let many: String = (0..200).map(|i| format!("let x_{i} = {i};\n")).collect();
+        code.set_text(many);
+        assert!(code.take_edits().is_empty(), "set_text resets incremental deltas");
+        let target = code.line_col_to_byte(2, 4);
+        code.set_cursor(target);
+        assert_eq!(code.cursor_byte(), target);
+        ui.run(&mut |ui| _ = ui.code_editor(&mut code, "Source"));
+        ui.run(&mut |ui| _ = ui.code_editor(&mut code, "Source"));
+        let r = code.cursor_rect();
+        assert!(!r.is_empty() && r.x > 0.0 && r.y > 0.0 && r.h > 0.0, "visible cursor rect was {r:?}");
+
+        // Move cursor to line 180 without revealing (scroll stays at top) -> cursor_rect is EMPTY.
+        code.sels = vec![Sel::at(code.line_col_to_byte(180, 0))];
+        code.reveal = false;
+        ui.run(&mut |ui| _ = ui.code_editor(&mut code, "Source"));
+        assert_eq!(code.cursor_rect(), Rect::EMPTY, "off-screen cursor must report Rect::EMPTY");
     }
 }

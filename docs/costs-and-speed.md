@@ -73,8 +73,8 @@ dialog are compiled in only when called. What calls can't reveal is a feature, o
 - Linux is larger by Rust's backtrace support (about 165 KB) and by carrying X11, Wayland and
   AT-SPI, since which is needed is known only at run time.
 
-Same window, same profile (Windows, 2026-12-18, `rustc 1.100.1`, `benchmarks/run.ps1`): taut
-0.3.0 339 KB (319 KB with `opt-level = "z"`, 0 third-party crates); Dioxus 0.7.10 (WebView2) 2.8 MB,
+Same window, same profile (Windows, 2026-12-19, `rustc 1.100.1`, `benchmarks/run.ps1`): taut
+0.6.2 366.5 KB (0 third-party crates); Dioxus 0.7.10 (WebView2) 2.8 MB,
 356 crates; Tauri 2.13.1 (WebView2, embedded HTML) 2.9 MB, 277 crates; iced 0.14.0 (wgpu, tiny-skia)
 5.4 MB, 202 crates; GPUI 0.3.0 (Direct3D 11, AccessKit) 6.2 MB, 334 crates; egui 0.38.1 (eframe,
 wgpu, glow, AccessKit) 7.6 MB, 228 crates; Slint 1.19.1 (femtovg, software, AccessKit) 7.8 MB, 325
@@ -280,7 +280,7 @@ move in ns:
 
 | Virtualized list (10,000 rows) | Ends at | Hover (µs) | Click (µs) | Whole redraw (µs) | Quiet move (ns) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **taut 0.3.0** (`rows`) | pixels | 7.9 | 8.7 | 183.8 | 1.9 |
+| **taut 0.6.2** (`rows`) | pixels | 9.6 | 10.2 | 188.6 | 1.8 |
 | Dear ImGui 0.12.0 (`ListClipper`) | GPU triangles | 17.0 | 17.2 | 17.0 | 17,000 |
 | Slint 1.19.1 (`ListView`) | pixels | 128.5 | 215.4 | 652.2 | 5,363 |
 | GPUI 0.3.0 (`uniform_list`) | GPU scene | 236.0 | 268.8 | 264.4 | 1,211 |
@@ -288,19 +288,19 @@ move in ns:
 
 | Plain scroll column (10,000 rows) | Ends at | Hover (µs) | Click (µs) | Whole redraw (µs) | Quiet move (ns) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **taut 0.3.0** | pixels | 834 | 1,274 | 983 | 1.9 |
+| **taut 0.6.2** | pixels | 776 | 1,155 | 1,023 | 1.7 |
 | Dear ImGui 0.12.0 | GPU triangles | 1,719 | 1,713 | 2,214 | 1,711,800 |
 | iced 0.14.0 | pixels | 5,045 | 13,542 | 18,741 | 2,289,150 |
 | egui 0.38.1 | GPU triangles | 65,612 | 63,494 | 66,496 | 61,489,100 |
 | Slint 1.19.1 | pixels | 81,218 | 86,216 | 43,579 | 1,985,922 |
 | GPUI 0.3.0 | GPU scene | 257,175 | 315,922 | 321,316 | 830,720 |
 
-- In a virtualized 10,000-row list taut draws finished pixels 16× faster on hover than Slint, 30×
-  faster than GPUI's CPU scene pass alone, and 43× faster than egui's triangle pass; quiet pointer
-  moves cost ~2 ns (640× faster than GPUI, 2,800× faster than Slint, 160,000× faster than egui).
-- In a 10,000-row plain scroll column taut is 1.3–2.3× faster than Dear ImGui's triangle pass,
-  248–327× faster than GPUI's CPU scene pass, 44–97× faster than Slint, 50–79× faster than egui,
-  and 6–19× faster than iced.
+- In a virtualized 10,000-row list taut draws finished pixels 13× faster on hover than Slint, 25×
+  faster than GPUI's CPU scene pass alone, and 35× faster than egui's triangle pass; quiet pointer
+  moves cost 1.8 ns (670× faster than GPUI, 2,900× faster than Slint, 170,000× faster than egui).
+- In a 10,000-row plain scroll column taut is 1.5–2.2× faster than Dear ImGui's triangle pass,
+  274–331× faster than GPUI's CPU scene pass, 43–104× faster than Slint, 55–85× faster than egui,
+  and 6–18× faster than iced.
 - Dioxus and Tauri render asynchronously in an out-of-process WebView2 instance and are compared on
   binary size and dependency count above.
 
