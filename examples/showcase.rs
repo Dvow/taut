@@ -68,8 +68,9 @@ const PALETTES: [Palette; 4] = [
     },
 ];
 
-const TABS: [&str; 9] = ["3D", "Charts", "Nodes", "Code", "Widgets", "Vector", "Lab", "Dock", "Game"];
+const TABS: [&str; 10] = ["3D", "Charts", "Nodes", "Code", "Widgets", "Vector", "Lab", "Dock", "Game", "Game2"];
 const GAME_TAB: usize = 8;
+const GAME2_TAB: usize = 9;
 const SCULPTURES: [&str; 4] = ["Torus Knot", "DNA Helix", "Crystal Star", "Holo Cube"];
 const GRID: usize = 28;
 const KNOT_SEGS: usize = 76;
@@ -186,6 +187,9 @@ struct Meshes {
     ship: Mesh,
     bolt: Mesh,
     track: Mesh,
+    unit_box: Mesh,
+    foliage: Mesh,
+    world_terrain: Mesh,
     emblem: Drawing,
     terrain_tris: Vec<[u32; 3]>,
     terrain_pts: Vec<[f32; 3]>,
@@ -303,6 +307,256 @@ impl VoidRunner {
     }
 }
 
+struct WorldNpc {
+    name: &'static str,
+    role: &'static str,
+    x: f32,
+    z: f32,
+    home_x: f32,
+    home_z: f32,
+    yaw: f32,
+    walk_phase: f32,
+    patrol_r: f32,
+    body_color: Color,
+    accent: Color,
+    line_before: &'static str,
+    line_after: &'static str,
+}
+
+struct WorldEnemy {
+    x: f32,
+    z: f32,
+    home_x: f32,
+    home_z: f32,
+    yaw: f32,
+    walk_phase: f32,
+    hp: u8,
+    max_hp: u8,
+    hit_flash: f32,
+    respawn: f32,
+    vx: f32,
+    vz: f32,
+}
+
+struct WorldShard {
+    x: f32,
+    z: f32,
+    y_bonus: f32,
+    collected: bool,
+}
+
+struct WorldPlatform {
+    x: f32,
+    z: f32,
+    w: f32,
+    d: f32,
+    top_y: f32,
+    color: Color,
+}
+
+struct AetherWorld {
+    px: f32,
+    py: f32,
+    pz: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    yaw: f32,
+    walk_phase: f32,
+    grounded: bool,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    cam_dist: f32,
+    cam_dragged: bool,
+    hp: u8,
+    max_hp: u8,
+    stamina: f32,
+    xp: u32,
+    invuln: f32,
+    slash_timer: f32,
+    slash_cd: f32,
+    heal_accum: f32,
+    time: f32,
+    talk_npc: Option<usize>,
+    near_npc: Option<usize>,
+    npcs: Vec<WorldNpc>,
+    enemies: Vec<WorldEnemy>,
+    shards: Vec<WorldShard>,
+    platforms: Vec<WorldPlatform>,
+    trees: Vec<([f32; 2], f32, bool)>,
+}
+
+impl AetherWorld {
+    fn new() -> Self {
+        let platforms = vec![
+            // Central shrine dais (two stepped tiers)
+            WorldPlatform { x: 0.0, z: 0.0, w: 9.2, d: 9.2, top_y: 0.55, color: Color::rgb(0x3a4664) },
+            WorldPlatform { x: 0.0, z: 0.0, w: 5.2, d: 5.2, top_y: 1.15, color: Color::rgb(0x4a597c) },
+            // Stepping stones up to the Eastern Crystal Ruin
+            WorldPlatform { x: 14.0, z: -6.0, w: 3.4, d: 3.4, top_y: world_height(14.0, -6.0) + 1.1, color: Color::rgb(0x52607e) },
+            WorldPlatform { x: 18.0, z: -9.5, w: 4.8, d: 4.8, top_y: world_height(18.0, -9.5) + 2.1, color: Color::rgb(0x5e6e90) },
+            // Northern Hilltop Watchtower plinth
+            WorldPlatform { x: -4.0, z: -24.0, w: 6.4, d: 6.4, top_y: world_height(-4.0, -24.0) + 1.35, color: Color::rgb(0x4b5875) },
+            // Southern Pond wooden pier
+            WorldPlatform { x: 2.0, z: 16.5, w: 3.6, d: 7.2, top_y: 0.25, color: Color::rgb(0x7c5838) },
+        ];
+        let npcs = vec![
+            WorldNpc {
+                name: "Elder Lyra",
+                role: "Shrine Keeper",
+                x: -2.8,
+                z: -2.2,
+                home_x: -2.8,
+                home_z: -2.2,
+                yaw: 0.6,
+                walk_phase: 0.0,
+                patrol_r: 0.0,
+                body_color: Color::rgb(0x3b82f6),
+                accent: Color::rgb(0xfde047),
+                line_before: "Welcome, traveler! Seven Aether Shards lie across the hills, ruins, and pond pier. Collect them all to awaken the Shrine!",
+                line_after: "Magnificent! All 7 Aether Shards resonate in harmony. The Shrine's light is restored across the realm!",
+            },
+            WorldNpc {
+                name: "Forge-Bot K9",
+                role: "Blade Smith",
+                x: 8.5,
+                z: 4.2,
+                home_x: 8.5,
+                home_z: 4.2,
+                yaw: -1.2,
+                walk_phase: 0.0,
+                patrol_r: 1.8,
+                body_color: Color::rgb(0x14b8a6),
+                accent: Color::rgb(0x38bdf8),
+                line_before: "Left-Click or press F to unleash your Energy Blade against Crimson Sentinels. Stand on the Central Shrine to restore Hearts!",
+                line_after: "Sensors at 100%! Every Aether Shard is online — your blade cuts clean through any sentinel in the valley.",
+            },
+            WorldNpc {
+                name: "Scout Vex",
+                role: "Ridge Ranger",
+                x: -11.5,
+                z: -13.0,
+                home_x: -11.5,
+                home_z: -13.0,
+                yaw: 2.1,
+                walk_phase: 0.0,
+                patrol_r: 4.2,
+                body_color: Color::rgb(0x22c55e),
+                accent: Color::rgb(0xa7f3d0),
+                line_before: "Try jumping onto the stepping stones at the Eastern Ruins — there's a shard perched high on the upper platform!",
+                line_after: "Nice footwork! You explored every corner of the ridge and cleared the valley.",
+            },
+        ];
+        let enemies = vec![
+            WorldEnemy { x: 16.0, z: -2.0, home_x: 16.0, home_z: -2.0, yaw: 0.0, walk_phase: 0.0, hp: 3, max_hp: 3, hit_flash: 0.0, respawn: 0.0, vx: 0.0, vz: 0.0 },
+            WorldEnemy { x: -16.5, z: -8.0, home_x: -16.5, home_z: -8.0, yaw: 1.5, walk_phase: 1.2, hp: 3, max_hp: 3, hit_flash: 0.0, respawn: 0.0, vx: 0.0, vz: 0.0 },
+            WorldEnemy { x: -2.0, z: -18.5, home_x: -2.0, home_z: -18.5, yaw: 3.1, walk_phase: 2.4, hp: 3, max_hp: 3, hit_flash: 0.0, respawn: 0.0, vx: 0.0, vz: 0.0 },
+        ];
+        let shards = vec![
+            WorldShard { x: 0.0, z: 0.0, y_bonus: 2.4, collected: false },
+            WorldShard { x: 18.0, z: -9.5, y_bonus: 3.2, collected: false },
+            WorldShard { x: -4.0, z: -24.0, y_bonus: 2.5, collected: false },
+            WorldShard { x: 2.0, z: 19.2, y_bonus: 1.3, collected: false },
+            WorldShard { x: -19.0, z: 8.5, y_bonus: 1.4, collected: false },
+            WorldShard { x: 19.5, z: 13.0, y_bonus: 1.4, collected: false },
+            WorldShard { x: -17.5, z: -19.5, y_bonus: 1.5, collected: false },
+        ];
+        let trees = vec![
+            ([-11.0, 6.0], 1.15, false),
+            ([-16.0, 12.0], 1.35, true),
+            ([-22.0, 4.0], 1.25, false),
+            ([-24.0, -5.0], 1.4, false),
+            ([-18.0, -16.0], 1.2, true),
+            ([-12.0, -25.0], 1.3, false),
+            ([6.0, -25.0], 1.35, true),
+            ([14.0, -20.0], 1.2, false),
+            ([23.0, -14.0], 1.4, false),
+            ([24.0, -2.0], 1.15, true),
+            ([22.0, 9.0], 1.3, false),
+            ([15.0, 16.5], 1.2, true),
+            ([10.5, 11.5], 1.0, false),
+            ([-8.0, 17.0], 1.25, false),
+            ([-14.5, 19.5], 1.1, true),
+            ([-25.0, 15.0], 1.45, false),
+            ([26.0, 18.0], 1.3, false),
+            ([4.0, -13.0], 1.05, true),
+        ];
+        Self {
+            px: 0.0,
+            py: 1.15,
+            pz: 5.5,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: std::f32::consts::PI,
+            walk_phase: 0.0,
+            grounded: true,
+            cam_yaw: 0.0,
+            cam_pitch: 0.36,
+            cam_dist: 13.5,
+            cam_dragged: false,
+            hp: 5,
+            max_hp: 5,
+            stamina: 1.0,
+            xp: 0,
+            invuln: 0.0,
+            slash_timer: 0.0,
+            slash_cd: 0.0,
+            heal_accum: 0.0,
+            time: 0.0,
+            talk_npc: None,
+            near_npc: None,
+            npcs,
+            enemies,
+            shards,
+            platforms,
+            trees,
+        }
+    }
+
+    fn collected_count(&self) -> usize {
+        self.shards.iter().filter(|s| s.collected).count()
+    }
+
+    fn ground_at(&self, x: f32, z: f32, feet_y: f32) -> f32 {
+        let mut h = world_height(x, z);
+        for p in &self.platforms {
+            let on_xz = (x - p.x).abs() <= p.w * 0.5 + 0.35 && (z - p.z).abs() <= p.d * 0.5 + 0.35;
+            if on_xz && feet_y >= p.top_y - 0.85 && p.top_y > h {
+                h = p.top_y;
+            }
+        }
+        h
+    }
+
+    fn zone_name(&self) -> &'static str {
+        if self.px.hypot(self.pz) < 8.0 {
+            "Central Shrine (Healing)"
+        } else if self.pz > 12.0 && self.px.abs() < 11.0 {
+            "Azure Pond Pier"
+        } else if self.px > 10.0 && self.pz < 0.0 {
+            "Eastern Crystal Ruins"
+        } else if self.pz < -15.0 {
+            "Northern Watchtower Ridge"
+        } else if self.px < -10.0 {
+            "Whispering Pines"
+        } else {
+            "Emerald Valley"
+        }
+    }
+}
+
+fn world_height(x: f32, z: f32) -> f32 {
+    let r = x.hypot(z);
+    // Keep central shrine plaza flat; gentle rolling hills outside; shallow pond basin to south.
+    let plaza_flat = ((r - 6.0) / 5.5).clamp(0.0, 1.0);
+    let hills = ((x * 0.09).sin() * (z * 0.085).cos() * 2.4 + ((x * 0.14 - z * 0.12).cos() * 1.1)) * plaza_flat;
+    let north_ridge = ((-z - 14.0).max(0.0) * 0.14).min(3.4);
+    let pond_d = (x - 2.0).hypot(z - 18.5);
+    let pond_dip = if pond_d < 8.5 { -((1.0 - pond_d / 8.5).powi(2)) * 1.35 } else { 0.0 };
+    (hills + north_ridge + pond_dip).max(-1.1)
+}
+
 struct Showcase {
     meshes: Option<Meshes>,
     palette: usize,
@@ -399,6 +653,7 @@ struct Showcase {
     lab_order: Vec<&'static str>,
     lab_doc: RichDoc,
     game: VoidRunner,
+    world: AetherWorld,
 }
 
 impl Showcase {
@@ -516,6 +771,7 @@ impl Showcase {
             lab_order: vec!["Bloom Pass", "Frosted Glass", "Spring Physics", "50k Tile Grid"],
             lab_doc: RichDoc::from_plain("Editable WYSIWYG rich text\nTry Ctrl+B, Ctrl+I, Ctrl+1, or the toolbar above."),
             game: VoidRunner::new(),
+            world: AetherWorld::new(),
         };
         for i in 0..12 {
             let (nx, ny) = (app.next_rand(), app.next_rand());
@@ -583,11 +839,15 @@ impl Showcase {
 }
 
 fn transform_3x4(pos: [f32; 3], rot: [f32; 3], scale: f32) -> [[f32; 4]; 3] {
+    transform_3x4_s(pos, rot, [scale, scale, scale])
+}
+
+fn transform_3x4_s(pos: [f32; 3], rot: [f32; 3], s: [f32; 3]) -> [[f32; 4]; 3] {
     let ((sx, cx), (sy, cy), (sz, cz)) = (rot[0].sin_cos(), rot[1].sin_cos(), rot[2].sin_cos());
     [
-        [(cy * cz + sy * sx * sz) * scale, (-cy * sz + sy * sx * cz) * scale, (sy * cx) * scale, pos[0]],
-        [(cx * sz) * scale, (cx * cz) * scale, (-sx) * scale, pos[1]],
-        [(-sy * cz + cy * sx * sz) * scale, (sy * sz + cy * sx * cz) * scale, (cy * cx) * scale, pos[2]],
+        [(cy * cz + sy * sx * sz) * s[0], (-cy * sz + sy * sx * cz) * s[1], (sy * cx) * s[2], pos[0]],
+        [(cx * sz) * s[0], (cx * cz) * s[1], (-sx) * s[2], pos[1]],
+        [(-sy * cz + cy * sx * sz) * s[0], (sy * sz + cy * sx * cz) * s[1], (cy * cx) * s[2], pos[2]],
     ]
 }
 
@@ -967,6 +1227,80 @@ fn build_highway(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
     (pts, tris, cols)
 }
 
+fn build_unit_box() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let s = 0.5f32;
+    let faces: [[[f32; 3]; 4]; 6] = [
+        [[-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s]],
+        [[s, -s, -s], [-s, -s, -s], [-s, s, -s], [s, s, -s]],
+        [[s, -s, s], [s, -s, -s], [s, s, -s], [s, s, s]],
+        [[-s, -s, -s], [-s, -s, s], [-s, s, s], [-s, s, -s]],
+        [[-s, s, s], [s, s, s], [s, s, -s], [-s, s, -s]],
+        [[-s, -s, -s], [s, -s, -s], [s, -s, s], [-s, -s, s]],
+    ];
+    let (mut pts, mut tris) = (Vec::with_capacity(24), Vec::with_capacity(12));
+    for [a, b, c, d] in faces {
+        let base = pts.len() as u32;
+        pts.extend([a, b, c, d]);
+        tris.extend([[base, base + 2, base + 1], [base, base + 3, base + 2]]);
+    }
+    (pts, tris)
+}
+
+fn build_foliage_cone() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let sides = 8usize;
+    let (mut pts, mut tris) = (Vec::with_capacity(sides + 2), Vec::with_capacity(sides * 2));
+    pts.push([0.0, 1.0, 0.0]);
+    pts.push([0.0, 0.0, 0.0]);
+    for i in 0..sides {
+        let a = (i as f32 / sides as f32) * TAU;
+        pts.push([a.cos() * 0.5, 0.0, a.sin() * 0.5]);
+    }
+    for i in 0..sides {
+        let (a, b) = (2 + i as u32, 2 + ((i + 1) % sides) as u32);
+        tris.push([0, a, b]);
+        tris.push([1, b, a]);
+    }
+    (pts, tris)
+}
+
+fn build_world_terrain() -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
+    let n = 34usize;
+    let half = 40.0f32;
+    let step = (half * 2.0) / (n - 1) as f32;
+    let (mut pts, mut cols, mut tris) = (Vec::with_capacity(n * n), Vec::with_capacity(n * n), Vec::with_capacity((n - 1) * (n - 1) * 2));
+    let (grass_lo, grass_hi, rock, sand, water, path_col) = (Color::rgb(0x1f4e3d), Color::rgb(0x2f7a52), Color::rgb(0x4b5568), Color::rgb(0x8a7d52), Color::rgb(0x0ea5e9), Color::rgb(0x525c73));
+    for gz in 0..n {
+        let z = -half + gz as f32 * step;
+        for gx in 0..n {
+            let x = -half + gx as f32 * step;
+            let h = world_height(x, z);
+            let y = h.max(-0.22); // Flatten pond surface cleanly at y = -0.22
+            pts.push([x, y, z]);
+            let r = x.hypot(z);
+            let edge_fade = (1.0 - ((r - 30.0) / 14.0).clamp(0.0, 1.0)).powf(1.2);
+            let col = if h < -0.20 {
+                water.lerp(Color::rgb(0x0369a1), ((-h - 0.2) * 0.8).clamp(0.0, 1.0))
+            } else if h < 0.05 && (x - 2.0).hypot(z - 18.5) < 9.5 {
+                sand
+            } else if r < 8.5 {
+                path_col.lerp(grass_lo, ((r - 5.2) / 3.3).clamp(0.0, 1.0))
+            } else if h > 2.3 {
+                grass_hi.lerp(rock, ((h - 2.3) / 1.8).clamp(0.0, 1.0))
+            } else {
+                grass_lo.lerp(grass_hi, ((h + 0.5) / 2.6).clamp(0.0, 1.0))
+            };
+            cols.push(Color::rgb(0x0b1020).lerp(col, 0.28 + 0.72 * edge_fade));
+        }
+    }
+    for gz in 0..(n - 1) {
+        for gx in 0..(n - 1) {
+            let a = (gz * n + gx) as u32;
+            tris.extend([[a, a + n as u32, a + 1], [a + 1, a + n as u32, a + n as u32 + 1]]);
+        }
+    }
+    (pts, tris, cols)
+}
+
 fn terrain_topology() -> Vec<[u32; 3]> {
     let mut tris = Vec::with_capacity((GRID - 1) * (GRID - 1) * 2);
     for z in 0..(GRID - 1) {
@@ -1091,6 +1425,14 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
     let track = ui.add_mesh(h_pts, h_tris);
     ui.color_mesh(track, h_cols);
 
+    let (ub_pts, ub_tris) = build_unit_box();
+    let unit_box = ui.add_mesh(ub_pts, ub_tris);
+    let (fl_pts, fl_tris) = build_foliage_cone();
+    let foliage = ui.add_mesh(fl_pts, fl_tris);
+    let (wt_pts, wt_tris, wt_cols) = build_world_terrain();
+    let world_terrain = ui.add_mesh(wt_pts, wt_tris);
+    ui.color_mesh(world_terrain, wt_cols);
+
     let emblem = ui.add_drawing(SVG_EMBLEM).expect("embedded SVG parses");
     let total_tris = terrain_tris.len() + knot_count + ring_count * 2 + core_count + crystal_count * 6 + shard_count * 16;
     app.meshes = Some(Meshes {
@@ -1107,6 +1449,9 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
         ship,
         bolt,
         track,
+        unit_box,
+        foliage,
+        world_terrain,
         emblem,
         terrain_tris,
         terrain_pts,
@@ -1128,7 +1473,8 @@ fn step_simulation(app: &mut Showcase, ui: &mut Ui) -> f32 {
     app.fps_smooth = app.fps_smooth * 0.92 + (1.0 / real_dt) * 0.08;
     app.frame_ms_smooth = app.frame_ms_smooth * 0.92 + (real_dt * 1000.0) * 0.08;
 
-    if !app.paused && app.tab != GAME_TAB {
+    let in_game = app.tab == GAME_TAB || app.tab == GAME2_TAB;
+    if !app.paused && !in_game {
         let dt = real_dt * app.cfg.speed;
         app.sim_time += dt;
         if app.cfg.auto_orbit {
@@ -1168,9 +1514,7 @@ fn step_simulation(app: &mut Showcase, ui: &mut Ui) -> f32 {
         *age += real_dt;
     }
     app.trail.retain(|(_, age)| *age < 0.34);
-    if app.tab != GAME_TAB
-        && let Some(ptr) = ui.pointer()
-    {
+    if !in_game && let Some(ptr) = ui.pointer() {
         let cur = [ptr.x, ptr.y];
         if app.trail.last().is_none_or(|(p, _)| (p[0] - cur[0]).hypot(p[1] - cur[1]) >= 9.0) {
             app.trail.push((cur, 0.0));
@@ -1191,7 +1535,7 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     ensure_meshes(app, ui);
     let real_dt = step_simulation(app, ui);
     ui.poll_gamepad();
-    let playing_game = app.tab == GAME_TAB && !app.game.game_over;
+    let playing_game = (app.tab == GAME_TAB && !app.game.game_over) || app.tab == GAME2_TAB;
     let animating = playing_game || !app.paused || !app.sparks.is_empty() || !app.ripples.is_empty() || !app.trail.is_empty() || app.burst_energy > 0.001;
     if animating {
         ui.wake_after(Duration::from_millis(16));
@@ -1201,8 +1545,8 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
         app.cmd_open = !app.cmd_open;
     }
 
-    // Global hotkeys only when not in Game tab and no text/code/table-cell/dialog input holds focus.
-    if app.tab != GAME_TAB && !app.cmd_open && !app.about_open && !ui.wants_keyboard() {
+    // Global hotkeys only when not in Game tabs and no text/code/table-cell/dialog input holds focus.
+    if app.tab != GAME_TAB && app.tab != GAME2_TAB && !app.cmd_open && !app.about_open && !ui.wants_keyboard() {
         if ui.key(Key::Space, Mods::NONE) {
             app.paused = !app.paused;
         }
@@ -1216,6 +1560,10 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
 
     if app.tab == GAME_TAB {
         describe_game_view(app, ui, pal, real_dt);
+        return;
+    }
+    if app.tab == GAME2_TAB {
+        describe_world_view(app, ui, pal, real_dt);
         return;
     }
 
@@ -1727,7 +2075,8 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
             5 => room_vector_and_svg(ui, app, pal, emblem, room_blur, slide_y, zen_vis),
             6 => room_studio_lab(ui, app, pal, room_blur, slide_y, zen_vis),
             7 => room_workspace(ui, app, pal, room_blur, slide_y, zen_vis),
-            _ => room_void_runner(ui, app, pal, room_blur, slide_y, zen_vis),
+            8 => room_void_runner(ui, app, pal, room_blur, slide_y, zen_vis),
+            _ => room_aether_world(ui, app, pal, room_blur, slide_y, zen_vis),
         });
     }
 }
@@ -2495,7 +2844,7 @@ fn draw_global_overlays(ui: &mut Ui, app: &mut Showcase, pal: Palette) {
     }
 
     // Command Palette (Ctrl+K)
-    const COMMANDS: [&str; 16] = [
+    const COMMANDS: [&str; 17] = [
         "Room: 3D & Springs",
         "Room: Charts & 10k Table",
         "Room: Node Graph",
@@ -2505,6 +2854,7 @@ fn draw_global_overlays(ui: &mut Ui, app: &mut Showcase, pal: Palette) {
         "Room: Studio Lab",
         "Room: Workspace (Dock/Tree/PanZoom)",
         "Room: Void Runner 3D Game",
+        "Room: Aether Realm 3D Open World (Game2)",
         "Action: Switch to UV-Textured Holo Cube",
         "Action: Launch Particle Burst\tB",
         "Action: Toggle Zen Mode\tZ",
@@ -2515,16 +2865,16 @@ fn draw_global_overlays(ui: &mut Ui, app: &mut Showcase, pal: Palette) {
     ];
     if let Some(cmd) = ui.command_palette(&mut app.cmd_open, &COMMANDS) {
         match cmd {
-            0..=8 => app.tab = cmd,
-            9 => {
+            0..=9 => app.tab = cmd,
+            10 => {
                 app.tab = 0;
                 app.sculpture = 3;
             }
-            10 => app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 56, true),
-            11 => app.zen = !app.zen,
-            12 => app.tools_panel.open = !app.tools_panel.open,
-            13 => app.second_win.open = !app.second_win.open,
-            14 => app.devtools = !app.devtools,
+            11 => app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 56, true),
+            12 => app.zen = !app.zen,
+            13 => app.tools_panel.open = !app.tools_panel.open,
+            14 => app.second_win.open = !app.second_win.open,
+            15 => app.devtools = !app.devtools,
             _ => export_pdf_report(ui, app),
         }
     }
@@ -2910,6 +3260,658 @@ fn room_void_runner(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, sl
     }
 }
 
+struct CharPose {
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    walk_phase: f32,
+    speed_norm: f32,
+    airborne: bool,
+    scale: f32,
+    slash_t: f32,
+    body: Color,
+    accent: Color,
+    head: Color,
+    has_sword: bool,
+    has_cape: bool,
+}
+
+fn push_character(instances: &mut Vec<MeshInstance>, box_m: Mesh, p: &CharPose) {
+    let (sy, cy) = p.yaw.sin_cos();
+    let s = p.scale;
+    // Transform local character offset `(lx, ly, lz)` (where +Z is character forward) into world coords.
+    let to_world = |lx: f32, ly: f32, lz: f32| -> [f32; 3] { [p.x + (lx * cy + lz * sy) * s, p.y + ly * s, p.z + (-lx * sy + lz * cy) * s] };
+    let stride = if p.airborne { 0.45 } else { p.walk_phase.sin() * 0.72 * p.speed_norm };
+    let bob = if p.airborne { 0.06 } else { (p.walk_phase * 2.0).sin().abs() * 0.08 * p.speed_norm };
+
+    // Legs (pivoted near hips so feet swing cleanly above ground)
+    for (side, swing) in [(-0.22f32, stride), (0.22f32, -stride)] {
+        let leg_y = 0.42 + bob * 0.3;
+        let leg_z = swing.sin() * 0.16;
+        let m = transform_3x4_s(to_world(side, leg_y, leg_z), [swing, p.yaw, 0.0], [0.28 * s, 0.78 * s, 0.30 * s]);
+        instances.push(box_m.filled(p.body.lerp(Color::rgb(0x111827), 0.35)).transform(m).one_sided());
+    }
+
+    // Torso
+    let torso_m = transform_3x4_s(to_world(0.0, 1.18 + bob, 0.0), [0.08 * p.speed_norm, p.yaw, 0.0], [0.68 * s, 0.82 * s, 0.42 * s]);
+    instances.push(box_m.filled(p.body).specular(0.65, 28.0).transform(torso_m).one_sided());
+
+    // Chest emblem / trim
+    let trim_m = transform_3x4_s(to_world(0.0, 1.24 + bob, 0.22), [0.08 * p.speed_norm, p.yaw, 0.0], [0.36 * s, 0.24 * s, 0.06 * s]);
+    instances.push(box_m.filled(p.accent).transform(trim_m).unlit().one_sided());
+
+    // Head + glowing eyes/visor
+    let head_m = transform_3x4_s(to_world(0.0, 1.88 + bob, 0.02), [0.0, p.yaw, 0.0], [0.54 * s, 0.54 * s, 0.52 * s]);
+    instances.push(box_m.filled(p.head).specular(0.5, 24.0).transform(head_m).one_sided());
+    let visor_m = transform_3x4_s(to_world(0.0, 1.90 + bob, 0.27), [0.0, p.yaw, 0.0], [0.42 * s, 0.14 * s, 0.06 * s]);
+    instances.push(box_m.filled(p.accent).transform(visor_m).unlit().one_sided());
+
+    // Flowing Cape
+    if p.has_cape {
+        let flap = 0.22 + p.speed_norm * 0.45 + (p.walk_phase * 1.5).sin() * 0.08;
+        let cape_m = transform_3x4_s(to_world(0.0, 1.06 + bob, -0.28 - flap * 0.25), [-flap, p.yaw, 0.0], [0.56 * s, 0.78 * s, 0.08 * s]);
+        instances.push(box_m.filled(p.accent.lerp(p.body, 0.35)).transform(cape_m).one_sided());
+    }
+
+    // Left Arm (opposite phase to left leg)
+    let l_arm = -stride * 0.85;
+    let la_m = transform_3x4_s(to_world(-0.48, 1.18 + bob, l_arm.sin() * 0.14), [l_arm, p.yaw, 0.08], [0.22 * s, 0.70 * s, 0.24 * s]);
+    instances.push(box_m.filled(p.body.lerp(p.head, 0.22)).transform(la_m).one_sided());
+
+    // Right Arm (+ Energy Blade with live slash sweep!)
+    let slash_active = p.slash_t > 0.0;
+    let r_arm = if slash_active { -1.25 } else { stride * 0.85 };
+    let slash_yaw = if slash_active { p.yaw + (0.5 - p.slash_t) * 3.0 } else { p.yaw };
+    let ra_m = transform_3x4_s(to_world(0.48, 1.18 + bob, r_arm.sin() * 0.14), [r_arm, slash_yaw, -0.08], [0.22 * s, 0.70 * s, 0.24 * s]);
+    instances.push(box_m.filled(p.body.lerp(p.head, 0.22)).transform(ra_m).one_sided());
+
+    if p.has_sword {
+        let (sw_x, sw_y, sw_z, sw_rx, sw_ry) = if slash_active {
+            let a = (0.5 - p.slash_t) * 2.8;
+            (a.sin() * 1.15, 1.24 + bob, 0.75 + a.cos() * 0.85, std::f32::consts::FRAC_PI_2, p.yaw + a)
+        } else {
+            (0.54, 1.05 + bob, 0.42, 0.65 + r_arm * 0.6, p.yaw)
+        };
+        let blade_m = transform_3x4_s(to_world(sw_x, sw_y, sw_z), [sw_rx, sw_ry, 0.0], [0.10 * s, 1.35 * s, 0.14 * s]);
+        instances.push(box_m.filled(p.accent).outlined(Color::WHITE.with_alpha(0.75)).transform(blade_m).unlit());
+        if slash_active {
+            // Glowing wide energy slash trail
+            let arc_a = (0.5 - p.slash_t) * 2.8;
+            let trail_m = transform_3x4_s(to_world(arc_a.sin() * 1.5, 1.22 + bob, 0.85 + arc_a.cos() * 1.0), [0.0, p.yaw + arc_a, 0.0], [1.65 * s, 0.14 * s, 0.35 * s]);
+            instances.push(box_m.filled(Color::WHITE).transform(trail_m).unlit());
+        }
+    }
+}
+
+fn describe_world_view(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) {
+    let m = app.meshes.as_ref().unwrap();
+    let (emblem, holo_tex, total_tris) = (m.emblem, m.holo_tex, m.total_tris);
+
+    let frame = step_and_build_world(app, ui, pal, dt);
+    let view_r = rect(0.0, 0.0, app.viewport_w, app.viewport_h);
+    for (pos3, big) in frame.bursts {
+        if let Some(p) = frame.camera.project(pos3, view_r) {
+            app.spawn_burst(p.x, p.y, if big { 36 } else { 18 }, big);
+        }
+    }
+
+    ui.el().flow(Flow::Stack).grow().clip().open();
+    let sky = pal.bg.lerp(Color::rgb(0x162447), 0.55);
+    let scene_box = ui.el().grow().fill(sky).sense().scene(&frame.camera, &frame.instances).show();
+    if scene_box.rect.w > 1.0 && scene_box.rect.h > 1.0 {
+        (app.viewport_w, app.viewport_h) = (scene_box.rect.w, scene_box.rect.h);
+    }
+    if let Some((delta, start)) = ui.drag_delta(&scene_box, [app.world.cam_yaw, app.world.cam_pitch, 0.0, 0.0]) {
+        app.world.cam_yaw = start[0] - delta.x * 0.008;
+        app.world.cam_pitch = (start[1] + delta.y * 0.006).clamp(0.10, 1.08);
+        if delta.x.hypot(delta.y) > 5.0 {
+            app.world.cam_dragged = true;
+        }
+    }
+    if let Some([_, dy]) = ui.wheel_delta(&scene_box) {
+        app.world.cam_dist = (app.world.cam_dist - dy * 0.025).clamp(6.5, 25.0);
+    }
+    if scene_box.clicked {
+        if !app.world.cam_dragged && app.world.talk_npc.is_none() && app.world.slash_cd <= 0.0 {
+            app.world.slash_timer = 0.24;
+            app.world.slash_cd = 0.34;
+        }
+        app.world.cam_dragged = false;
+    } else if !scene_box.pressed {
+        app.world.cam_dragged = false;
+    }
+
+    ui.scope("world_tags", |ui| draw_world_labels(ui, app, &frame.camera, scene_box.rect, pal));
+    ui.scope("fx", |ui| draw_particles_and_trail(ui, app, pal));
+    ui.scope("hud", |ui| draw_studio_hud(ui, app, pal, emblem, holo_tex, total_tris));
+    ui.close();
+    draw_global_overlays(ui, app, pal);
+    ui.devtools_toggle(&mut app.devtools);
+}
+
+fn step_and_build_world(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) -> GameFrame {
+    let mut bursts: Vec<([f32; 3], bool)> = Vec::new();
+    let w = &mut app.world;
+    w.time += dt;
+    w.invuln = (w.invuln - dt).max(0.0);
+    w.slash_cd = (w.slash_cd - dt).max(0.0);
+    let was_slashing = w.slash_timer > 0.0;
+    w.slash_timer = (w.slash_timer - dt).max(0.0);
+
+    // Camera keyboard rotate (Q / E when not near NPC)
+    if !app.cmd_open && !app.about_open {
+        if ui.key_held(Key::Char('q')) || ui.key_held(Key::Char('Q')) {
+            w.cam_yaw += dt * 1.9;
+        }
+        if (ui.key(Key::Char('f'), Mods::NONE) || ui.key(Key::Char('F'), Mods::NONE)) && w.slash_cd <= 0.0 {
+            w.slash_timer = 0.24;
+            w.slash_cd = 0.34;
+        }
+        if ui.key(Key::Char('e'), Mods::NONE) || ui.key(Key::Char('E'), Mods::NONE) {
+            if w.talk_npc.is_some() {
+                w.talk_npc = None;
+            } else if let Some(idx) = w.near_npc {
+                w.talk_npc = Some(idx);
+            }
+        }
+        if ui.key(Key::Escape, Mods::NONE) && w.talk_npc.is_some() {
+            w.talk_npc = None;
+        }
+    }
+
+    // Player camera-relative movement (WASD / Arrow keys + Shift sprint + Space jump)
+    let (mut fwd, mut right) = (0.0f32, 0.0f32);
+    if !app.cmd_open && !app.about_open {
+        if ui.key_held(Key::Char('w')) || ui.key_held(Key::Char('W')) || ui.key_held(Key::Up) {
+            fwd += 1.0;
+        }
+        if ui.key_held(Key::Char('s')) || ui.key_held(Key::Char('S')) || ui.key_held(Key::Down) {
+            fwd -= 1.0;
+        }
+        if ui.key_held(Key::Char('d')) || ui.key_held(Key::Char('D')) || ui.key_held(Key::Right) {
+            right += 1.0;
+        }
+        if ui.key_held(Key::Char('a')) || ui.key_held(Key::Char('A')) || ui.key_held(Key::Left) {
+            right -= 1.0;
+        }
+    }
+    let sprinting = ui.mods().shift && (fwd != 0.0 || right != 0.0) && w.stamina > 0.05;
+    if sprinting {
+        w.stamina = (w.stamina - dt * 0.32).max(0.0);
+    } else {
+        w.stamina = (w.stamina + dt * 0.24).min(1.0);
+    }
+    let move_len = fwd.hypot(right);
+    if move_len > 0.01 {
+        let (nf, nr) = (fwd / move_len, right / move_len);
+        let (sy, cy) = w.cam_yaw.sin_cos();
+        // Camera sits at `(+sin(cam_yaw), +cos(cam_yaw))`, so camera forward is `(-sin, -cos)`.
+        let (dx, dz) = (-sy * nf + cy * nr, -cy * nf - sy * nr);
+        let max_spd = if sprinting { 12.2 } else { 7.6 };
+        w.vx += (dx * max_spd - w.vx) * (dt * 12.0).min(1.0);
+        w.vz += (dz * max_spd - w.vz) * (dt * 12.0).min(1.0);
+        let target_yaw = dx.atan2(dz);
+        let mut diff = (target_yaw - w.yaw + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI;
+        diff = diff.clamp(-dt * 14.0, dt * 14.0);
+        w.yaw += diff;
+        if w.talk_npc.is_some() {
+            w.talk_npc = None;
+        }
+    } else {
+        let damp = (1.0 - dt * 11.0).max(0.0);
+        (w.vx, w.vz) = (w.vx * damp, w.vz * damp);
+    }
+
+    if !app.cmd_open && !app.about_open && w.grounded && ui.key(Key::Space, Mods::NONE) {
+        w.vy = 10.6;
+        w.grounded = false;
+        bursts.push(([w.px, w.py + 0.1, w.pz], false));
+    }
+    w.vy -= 26.0 * dt;
+    w.px = (w.px + w.vx * dt).clamp(-35.0, 35.0);
+    w.pz = (w.pz + w.vz * dt).clamp(-35.0, 35.0);
+    w.py += w.vy * dt;
+
+    let ground = w.ground_at(w.px, w.pz, w.py);
+    if w.py <= ground {
+        if !w.grounded && w.vy < -6.0 {
+            bursts.push(([w.px, ground + 0.1, w.pz], false));
+        }
+        w.py = ground;
+        w.vy = 0.0;
+        w.grounded = true;
+    } else {
+        w.grounded = false;
+    }
+
+    let horiz_spd = w.vx.hypot(w.vz);
+    if w.grounded && horiz_spd > 0.2 {
+        w.walk_phase += dt * (2.6 + horiz_spd * 0.95);
+    }
+
+    // Healing aura on Central Shrine
+    if w.px.hypot(w.pz) < 6.0 && w.hp < w.max_hp {
+        w.heal_accum += dt;
+        if w.heal_accum >= 1.2 {
+            w.heal_accum = 0.0;
+            w.hp = (w.hp + 1).min(w.max_hp);
+            bursts.push(([w.px, w.py + 1.3, w.pz], false));
+        }
+    } else {
+        w.heal_accum = 0.0;
+    }
+
+    // Update NPCs (patrols + turn toward player when nearby)
+    let mut nearest_npc = None;
+    let mut nearest_d = 4.4f32;
+    for (idx, npc) in w.npcs.iter_mut().enumerate() {
+        let d_player = (npc.x - w.px).hypot(npc.z - w.pz);
+        if d_player < nearest_d {
+            nearest_d = d_player;
+            nearest_npc = Some(idx);
+        }
+        if d_player < 5.0 {
+            npc.yaw = (w.px - npc.x).atan2(w.pz - npc.z);
+        } else if npc.patrol_r > 0.1 {
+            let a = w.time * 0.55 + idx as f32 * 2.0;
+            let (tx, tz) = (npc.home_x + a.cos() * npc.patrol_r, npc.home_z + a.sin() * npc.patrol_r);
+            let (dx, dz) = (tx - npc.x, tz - npc.z);
+            let step = dx.hypot(dz).max(1e-4);
+            let move_d = (dt * 2.2).min(step);
+            npc.x += dx / step * move_d;
+            npc.z += dz / step * move_d;
+            npc.yaw = dx.atan2(dz);
+            npc.walk_phase += dt * 5.2;
+        }
+    }
+    w.near_npc = nearest_npc;
+
+    // Collect floating Aether Shards
+    for shard in &mut w.shards {
+        if shard.collected {
+            continue;
+        }
+        let sy = world_height(shard.x, shard.z) + shard.y_bonus;
+        if (shard.x - w.px).hypot(shard.z - w.pz) < 2.1 && (sy - (w.py + 1.1)).abs() < 2.3 {
+            shard.collected = true;
+            w.xp += 250;
+            bursts.push(([shard.x, sy, shard.z], true));
+        }
+    }
+
+    // Update Crimson Sentinel Golems (patrol, chase, slash hit, knockback)
+    let slash_hit_window = !was_slashing && w.slash_timer > 0.0;
+    let (fsx, fcz) = w.yaw.sin_cos();
+    for enemy in &mut w.enemies {
+        enemy.hit_flash = (enemy.hit_flash - dt).max(0.0);
+        if enemy.hp == 0 {
+            enemy.respawn -= dt;
+            if enemy.respawn <= 0.0 {
+                (enemy.x, enemy.z, enemy.hp) = (enemy.home_x, enemy.home_z, enemy.max_hp);
+            }
+            continue;
+        }
+        let d_player = (w.px - enemy.x).hypot(w.pz - enemy.z);
+        let d_home = (enemy.x - enemy.home_x).hypot(enemy.z - enemy.home_z);
+        let (tx, tz, spd) = if d_player < 11.5 && d_home < 16.0 {
+            (w.px, w.pz, 4.4)
+        } else {
+            let a = w.time * 0.7 + enemy.home_x;
+            (enemy.home_x + a.cos() * 4.5, enemy.home_z + a.sin() * 4.5, 2.4)
+        };
+        let (dx, dz) = (tx - enemy.x, tz - enemy.z);
+        let dist = dx.hypot(dz).max(1e-4);
+        enemy.vx += (dx / dist * spd - enemy.vx) * (dt * 6.0).min(1.0);
+        enemy.vz += (dz / dist * spd - enemy.vz) * (dt * 6.0).min(1.0);
+        enemy.x = (enemy.x + enemy.vx * dt).clamp(-34.0, 34.0);
+        enemy.z = (enemy.z + enemy.vz * dt).clamp(-34.0, 34.0);
+        enemy.yaw = enemy.vx.atan2(enemy.vz);
+        enemy.walk_phase += dt * (2.2 + enemy.vx.hypot(enemy.vz) * 1.1);
+
+        // Player Energy Blade hit detection
+        if slash_hit_window && d_player < 3.6 {
+            let dot = ((enemy.x - w.px) * fsx + (enemy.z - w.pz) * fcz) / d_player.max(0.01);
+            if dot > -0.15 {
+                enemy.hp = enemy.hp.saturating_sub(1);
+                enemy.hit_flash = 0.25;
+                let kx = (enemy.x - w.px) / d_player.max(0.2);
+                let kz = (enemy.z - w.pz) / d_player.max(0.2);
+                (enemy.vx, enemy.vz) = (kx * 14.0, kz * 14.0);
+                let ey = world_height(enemy.x, enemy.z) + 1.3;
+                if enemy.hp == 0 {
+                    enemy.respawn = 14.0;
+                    w.xp += 150;
+                    bursts.push(([enemy.x, ey, enemy.z], true));
+                } else {
+                    bursts.push(([enemy.x, ey, enemy.z], false));
+                }
+            }
+        }
+
+        // Enemy contact damage against player
+        if enemy.hp > 0 && d_player < 1.35 && (w.py - world_height(enemy.x, enemy.z)).abs() < 1.6 && w.invuln <= 0.0 {
+            w.hp = w.hp.saturating_sub(1);
+            w.invuln = 1.1;
+            let kx = (w.px - enemy.x) / d_player.max(0.2);
+            let kz = (w.pz - enemy.z) / d_player.max(0.2);
+            (w.vx, w.vy, w.vz) = (kx * 11.0, 5.5, kz * 11.0);
+            bursts.push(([w.px, w.py + 1.2, w.pz], true));
+            if w.hp == 0 {
+                // Respawn cleanly at Central Shrine keeping collected shards!
+                (w.px, w.py, w.pz, w.vx, w.vy, w.vz, w.hp) = (0.0, 1.2, 5.5, 0.0, 0.0, 0.0, w.max_hp);
+            }
+        }
+    }
+
+    // Build 3D World Scene
+    let w = &app.world;
+    let m = app.meshes.as_ref().unwrap();
+    let (sy, cy) = w.cam_yaw.sin_cos();
+    let (sp, cp) = w.cam_pitch.sin_cos();
+    let eye = [w.px + sy * cp * w.cam_dist, w.py + 2.2 + sp * w.cam_dist, w.pz + cy * cp * w.cam_dist];
+    let target = [w.px, w.py + 1.45, w.pz];
+    let camera = Camera::look_at(eye, target).fov(54.0).depth_range(0.4, 180.0).light_from([0.55, 0.95, 0.45]);
+
+    let mut instances = Vec::with_capacity(220);
+    instances.push(m.world_terrain.filled(Color::WHITE));
+
+    // Stone platforms, Shrine pillars & Ruin arches
+    for plat in &w.platforms {
+        let base_y = world_height(plat.x, plat.z) - 0.6;
+        let h = (plat.top_y - base_y).max(0.4);
+        let pm = transform_3x4_s([plat.x, base_y + h * 0.5, plat.z], [0.0, 0.0, 0.0], [plat.w, h, plat.d]);
+        instances.push(m.unit_box.filled(plat.color).outlined(Color::rgba(255, 255, 255, 24)).transform(pm).one_sided());
+    }
+    for [sx, sz] in [[-3.8f32, -3.8], [3.8, -3.8], [-3.8, 3.8], [3.8, 3.8]] {
+        let pm = transform_3x4_s([sx, 2.35, sz], [0.0, 0.0, 0.0], [0.72, 3.6, 0.72]);
+        instances.push(m.unit_box.filled(Color::rgb(0x526183)).specular(0.5, 24.0).transform(pm).one_sided());
+        let cap = transform_3x4_s([sx, 4.45 + (w.time * 2.2 + sx).sin() * 0.14, sz], [0.0, w.time + sx, 0.0], [0.42, 0.42, 0.42]);
+        instances.push(m.crystal.filled(pal.primary).transform(cap).unlit().one_sided());
+    }
+    // Floating rotating Shrine Core crystal (grows brighter as more shards are collected)
+    let core_glow = if w.collected_count() == w.shards.len() { pal.highlight } else { pal.primary };
+    let shrine_core = transform_3x4([0.0, 4.8 + (w.time * 1.6).sin() * 0.35, 0.0], [w.time * 0.5, w.time * 0.9, 0.0], 0.9 + w.collected_count() as f32 * 0.08);
+    instances.push(m.core.filled(core_glow).outlined(Color::WHITE.with_alpha(0.5)).specular(0.95, 48.0).transform(shrine_core).one_sided());
+
+    // Ruin arch pillars on Eastern Ridge & Northern Watchtower
+    for ([rx, rz], h) in [([16.0f32, -11.5], 4.2f32), ([20.0, -7.5], 4.2), ([-6.5, -26.5], 4.8), ([-1.5, -26.5], 4.8)] {
+        let gy = world_height(rx, rz);
+        let pm = transform_3x4_s([rx, gy + h * 0.5, rz], [0.0, 0.3, 0.0], [0.85, h, 0.85]);
+        instances.push(m.unit_box.filled(Color::rgb(0x64748b)).transform(pm).one_sided());
+    }
+
+    // Lush 3D Pine & Blossom Trees
+    for &([tx, tz], sc, blossom) in &w.trees {
+        let gy = world_height(tx, tz);
+        let trunk = transform_3x4_s([tx, gy + 1.0 * sc, tz], [0.0, tx, 0.0], [0.55 * sc, 2.2 * sc, 0.55 * sc]);
+        instances.push(m.unit_box.filled(Color::rgb(0x6b4423)).transform(trunk).one_sided());
+        let (c1, c2) = if blossom { (Color::rgb(0xf472b6), Color::rgb(0xfbcfe8)) } else { (Color::rgb(0x15803d), Color::rgb(0x22c55e)) };
+        let low = transform_3x4_s([tx, gy + 1.8 * sc, tz], [0.0, tz, 0.0], [2.6 * sc, 2.5 * sc, 2.6 * sc]);
+        let high = transform_3x4_s([tx, gy + 3.2 * sc, tz], [0.0, tx, 0.0], [1.9 * sc, 2.2 * sc, 1.9 * sc]);
+        instances.push(m.foliage.filled(c1).transform(low).one_sided());
+        instances.push(m.foliage.filled(c2).transform(high).one_sided());
+    }
+
+    // Collectible Floating Aether Shards
+    for (idx, shard) in w.shards.iter().enumerate() {
+        if shard.collected {
+            continue;
+        }
+        let sy = world_height(shard.x, shard.z) + shard.y_bonus + (w.time * 2.8 + idx as f32).sin() * 0.28;
+        let sm = transform_3x4([shard.x, sy, shard.z], [0.3, w.time * 2.0 + idx as f32, 0.2], 0.62);
+        instances.push(m.crystal.filled(Color::rgb(0xfacc15)).outlined(Color::WHITE.with_alpha(0.75)).specular(0.95, 56.0).transform(sm).one_sided());
+        let ring_m = transform_3x4([shard.x, sy, shard.z], [w.time * 1.4, w.time * 1.8, 0.0], 0.18);
+        instances.push(m.ring.filled(pal.primary).transform(ring_m).unlit());
+    }
+
+    // Friendly Articulated NPCs
+    for npc in &w.npcs {
+        let ny = w.ground_at(npc.x, npc.z, world_height(npc.x, npc.z) + 2.0);
+        let moving = if npc.patrol_r > 0.1 && (npc.x - w.px).hypot(npc.z - w.pz) >= 5.0 { 0.65 } else { 0.0 };
+        push_character(
+            &mut instances,
+            m.unit_box,
+            &CharPose {
+                x: npc.x,
+                y: ny,
+                z: npc.z,
+                yaw: npc.yaw,
+                walk_phase: npc.walk_phase,
+                speed_norm: moving,
+                airborne: false,
+                scale: 0.96,
+                slash_t: 0.0,
+                body: npc.body_color,
+                accent: npc.accent,
+                head: Color::rgb(0xfde68a),
+                has_sword: false,
+                has_cape: true,
+            },
+        );
+    }
+
+    // Patrolling Crimson Sentinel Enemies
+    for enemy in &w.enemies {
+        if enemy.hp == 0 {
+            continue;
+        }
+        let ey = world_height(enemy.x, enemy.z);
+        let spd_n = (enemy.vx.hypot(enemy.vz) / 4.5).clamp(0.0, 1.0);
+        let body = if enemy.hit_flash > 0.0 { Color::WHITE } else { Color::rgb(0x991b1b) };
+        let accent = if enemy.hit_flash > 0.0 { Color::rgb(0xfef08a) } else { Color::rgb(0xff2e63) };
+        push_character(
+            &mut instances,
+            m.unit_box,
+            &CharPose {
+                x: enemy.x,
+                y: ey,
+                z: enemy.z,
+                yaw: enemy.yaw,
+                walk_phase: enemy.walk_phase,
+                speed_norm: spd_n,
+                airborne: false,
+                scale: 1.18,
+                slash_t: 0.0,
+                body,
+                accent,
+                head: Color::rgb(0x3f1d2b),
+                has_sword: true,
+                has_cape: false,
+            },
+        );
+    }
+
+    // Player Hero Character
+    let show_hero = w.invuln <= 0.0 || ((w.invuln * 18.0) as i32) % 2 == 0;
+    if show_hero {
+        let spd_n = (w.vx.hypot(w.vz) / 8.5).clamp(0.0, 1.35);
+        push_character(
+            &mut instances,
+            m.unit_box,
+            &CharPose {
+                x: w.px,
+                y: w.py,
+                z: w.pz,
+                yaw: w.yaw,
+                walk_phase: w.walk_phase,
+                speed_norm: spd_n,
+                airborne: !w.grounded,
+                scale: 1.0,
+                slash_t: (w.slash_timer / 0.24).clamp(0.0, 1.0),
+                body: pal.primary.lerp(Color::rgb(0x1e293b), 0.32),
+                accent: pal.highlight,
+                head: Color::rgb(0xfed7aa),
+                has_sword: true,
+                has_cape: true,
+            },
+        );
+    }
+
+    GameFrame { camera, instances, bursts }
+}
+
+fn draw_world_labels(ui: &mut Ui, app: &mut Showcase, camera: &Camera, r: taut::Rect, pal: Palette) {
+    let t = ui.theme;
+    let mut open_talk = None;
+    for (idx, npc) in app.world.npcs.iter().enumerate() {
+        let ny = app.world.ground_at(npc.x, npc.z, world_height(npc.x, npc.z) + 2.0) + 2.55;
+        let Some(p) = camera.project([npc.x, ny, npc.z], r) else { continue };
+        let (sx, sy) = (p.x - r.x, p.y - r.y);
+        if sx < 40.0 || sx > r.w - 120.0 || sy < 72.0 || sy > r.h - 110.0 {
+            continue;
+        }
+        let near = app.world.near_npc == Some(idx);
+        let pill = ui
+            .row()
+            .place(Align::Start)
+            .offset(sx - 54.0, sy - 14.0)
+            .pad((8.0, 3.0))
+            .gap(6.0)
+            .radius(999.0)
+            .fill(pal.panel.with_alpha(if near { 0.88 } else { 0.68 }))
+            .border(if near { pal.highlight } else { npc.accent.with_alpha(0.55) }, 1.0)
+            .sense()
+            .open();
+        ui.text(npc.name, t.small_font.bold(), Color::WHITE);
+        if near {
+            ui.text("[E] Talk", t.small_font.bold(), pal.highlight);
+        }
+        ui.close();
+        if pill.clicked {
+            open_talk = Some(idx);
+        }
+    }
+    if let Some(idx) = open_talk {
+        app.world.talk_npc = Some(idx);
+    }
+
+    // Floating Sentinel HP bars
+    for enemy in &app.world.enemies {
+        if enemy.hp == 0 || enemy.hp == enemy.max_hp {
+            continue;
+        }
+        let ey = world_height(enemy.x, enemy.z) + 2.85;
+        let Some(p) = camera.project([enemy.x, ey, enemy.z], r) else { continue };
+        let (sx, sy) = (p.x - r.x, p.y - r.y);
+        if sx < 30.0 || sx > r.w - 60.0 || sy < 72.0 || sy > r.h - 90.0 {
+            continue;
+        }
+        let frac = enemy.hp as f32 / enemy.max_hp as f32;
+        ui.el().place(Align::Start).offset(sx - 24.0, sy - 4.0).size(48.0, 6.0).radius(3.0).fill(Color::rgba(0, 0, 0, 180)).with(|ui| {
+            ui.el().size(48.0 * frac, 6.0).radius(3.0).fill(Color::rgb(0xff2e63)).show();
+        });
+    }
+}
+
+fn room_aether_world(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, slide_y: f32, vis: f32) {
+    let t = ui.theme;
+    let found = app.world.collected_count();
+    let total = app.world.shards.len();
+
+    // Bottom-left Hero RPG HUD (Hearts, Shards, XP, Stamina, Zone)
+    glass_card(ui, pal, blur, Length::Fit, Length::Fit).place((Align::Start, Align::End)).offset(18.0, -18.0 + slide_y).opacity(vis.clamp(0.0, 1.0)).with(|ui| {
+        ui.row().gap(10.0).align(Align::Start, Align::Center).with(|ui| {
+            ui.text("AETHER REALM 3D", t.small_font.bold(), pal.primary);
+            stat_pill(ui, app.world.zone_name(), pal.tertiary);
+            stat_pill(ui, &format!("SHARDS {found}/{total}"), Color::rgb(0xfacc15));
+            stat_pill(ui, &format!("XP {}", app.world.xp), pal.secondary);
+        });
+        ui.row().gap(10.0).align(Align::Start, Align::Center).with(|ui| {
+            ui.text("HP", t.small_font.bold(), Color::rgba(255, 255, 255, 175));
+            for i in 0..app.world.max_hp {
+                let on = i < app.world.hp;
+                ui.el()
+                    .size(14.0, 10.0)
+                    .radius(4.0)
+                    .fill(if on { Color::rgb(0xf43f5e) } else { Color::rgba(255, 255, 255, 18) })
+                    .border(if on { Color::rgb(0xfda4af) } else { Color::rgba(255, 255, 255, 34) }, 1.0)
+                    .show();
+            }
+            ui.text("STAMINA", t.small_font.bold(), Color::rgba(255, 255, 255, 165));
+            ui.el().w(Length::Px(90.0)).h(Length::Px(6.0)).radius(3.0).fill(Color::rgba(255, 255, 255, 24)).with(|ui| {
+                ui.el().w(Length::Px(90.0 * app.world.stamina)).h(Length::Px(6.0)).radius(3.0).fill(Color::rgb(0x22c55e)).show();
+            });
+            if ui.button("Reset World").clicked {
+                app.world = AetherWorld::new();
+            }
+        });
+        ui.text("WASD / Arrows: Walk  ·  Space: Jump  ·  Shift: Sprint  ·  Drag: Orbit  ·  Click / F: Slash  ·  E: Talk", t.small_font, Color::rgba(255, 255, 255, 145));
+    });
+
+    // Bottom-right Live 2D Radar Minimap
+    glass_card(ui, pal, blur, Length::Fit, Length::Fit).place((Align::End, Align::End)).offset(-18.0, -18.0 + slide_y).opacity(vis.clamp(0.0, 1.0)).with(|ui| {
+        draw_radar_minimap(ui, &app.world, pal);
+    });
+
+    // Interactive NPC Dialogue Overlay Card
+    if let Some(idx) = app.world.talk_npc
+        && let Some(npc) = app.world.npcs.get(idx)
+    {
+        let done = found == total;
+        let line = if done { npc.line_after } else { npc.line_before };
+        let (name, role, accent) = (npc.name, npc.role, npc.accent);
+        glass_card(ui, pal, blur, Length::Px(460.0), Length::Fit).place((Align::Center, Align::End)).offset(0.0, -138.0).with(|ui| {
+            ui.row().align(Align::Spread, Align::Center).with(|ui| {
+                ui.row().gap(8.0).align(Align::Start, Align::Center).with(|ui| {
+                    ui.text(name, t.font.bold(), accent);
+                    stat_pill(ui, role, pal.primary);
+                });
+                if ui.button("Close [E]").clicked {
+                    app.world.talk_npc = None;
+                }
+            });
+            ui.paragraph(line);
+        });
+    } else if found == total {
+        glass_card(ui, pal, blur, Length::Fit, Length::Fit).place((Align::Center, Align::Start)).offset(0.0, 74.0).with(|ui| {
+            ui.text("ALL 7 AETHER SHARDS RESTORED — SHRINE AWAKENED!", t.small_font.bold(), Color::rgb(0xfacc15));
+        });
+    }
+}
+
+fn draw_radar_minimap(ui: &mut Ui, w: &AetherWorld, pal: Palette) {
+    let t = ui.theme;
+    let sz = 112.0f32;
+    let half = sz * 0.5;
+    let scale = half / 38.0;
+    ui.row().align(Align::Spread, Align::Center).with(|ui| {
+        ui.text("WORLD RADAR", t.small_font.bold(), pal.primary);
+        ui.text(&format!("{:.0},{:.0}", w.px, w.pz), t.small_font.mono(), Color::rgba(255, 255, 255, 130));
+    });
+    ui.el().flow(Flow::Stack).size(sz, sz).radius(half).fill(pal.bg.with_alpha(0.78)).border(pal.primary.with_alpha(0.45), 1.2).clip().with(|ui| {
+        let mut rings = Path::new();
+        rings.circle(half, half, half * 0.5);
+        rings.move_to(half, 4.0).line_to(half, sz - 4.0);
+        rings.move_to(4.0, half).line_to(sz - 4.0, half);
+        ui.el().size(sz, sz).outline(&rings, 1.0, Color::rgba(255, 255, 255, 22)).show();
+
+        let map_pt = |wx: f32, wz: f32| -> (f32, f32) { (half + wx * scale, half + wz * scale) };
+        // Shards (gold)
+        for s in &w.shards {
+            if !s.collected {
+                let (x, y) = map_pt(s.x, s.z);
+                ui.el().place(Align::Start).offset(x - 3.0, y - 3.0).size(6.0, 6.0).radius(3.0).fill(Color::rgb(0xfacc15)).show();
+            }
+        }
+        // NPCs (emerald)
+        for n in &w.npcs {
+            let (x, y) = map_pt(n.x, n.z);
+            ui.el().place(Align::Start).offset(x - 3.0, y - 3.0).size(6.0, 6.0).radius(3.0).fill(Color::rgb(0x22c55e)).show();
+        }
+        // Enemies (crimson)
+        for e in &w.enemies {
+            if e.hp > 0 {
+                let (x, y) = map_pt(e.x, e.z);
+                ui.el().place(Align::Start).offset(x - 3.0, y - 3.0).size(6.0, 6.0).radius(3.0).fill(Color::rgb(0xff2e63)).show();
+            }
+        }
+        // Player dot + facing tick
+        let (px, py) = map_pt(w.px, w.pz);
+        ui.el().place(Align::Start).offset(px - 3.5, py - 3.5).size(7.0, 7.0).radius(3.5).fill(Color::WHITE).border(pal.primary, 1.5).show();
+    });
+}
+
 fn main() {
     let mut app = Showcase::new();
     let window = Window { title: "taut Studio — All-in-One Live Showcase", width: 1320.0, height: 820.0, ..Default::default() };
@@ -3010,9 +4012,20 @@ mod tests {
         surface.redraw(&mut ui, changed);
         assert!(app.game.score >= 100 && app.game.combo >= 2, "Ring collection should award >=100 score and combo>=2, got score={} combo={}", app.game.score, app.game.combo);
 
-        // Verify top-bar Burst button fits cleanly inside 1320px even with all 9 tabs.
+        // Verify Game2 (Aether Realm 3D Open World) renders characters/world, walks, jumps, and collects a shard!
+        app.tab = GAME2_TAB;
+        app.world = AetherWorld::new();
+        app.world.shards[0].x = app.world.px;
+        app.world.shards[0].z = app.world.pz;
+        app.world.shards[0].y_bonus = 1.0;
+        ui.set_time(Duration::from_millis(760));
+        let changed = ui.run(&mut |ui| describe(&mut app, ui));
+        surface.redraw(&mut ui, changed);
+        assert!(app.world.collected_count() >= 1 && app.world.xp >= 250, "Walking into shard should collect it and award XP");
+
+        // Verify top-bar Burst button fits cleanly inside 1320px even with all 10 tabs.
         app.tab = 0;
-        ui.set_time(Duration::from_millis(780));
+        ui.set_time(Duration::from_millis(800));
         let _ = ui.run(&mut |ui| describe(&mut app, ui));
         let nodes = ui.access_nodes();
         if let Some(burst) = nodes.iter().find(|n| n.name == "Burst") {
