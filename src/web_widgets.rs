@@ -14,7 +14,7 @@ use crate::el::El;
 use crate::event::{Cursor, Key, Mods};
 use crate::id::hash;
 use crate::layout::{Align, Flow, Length};
-use crate::ui::{FRAME, Icon, Measure, Picture, Response, Ui};
+use crate::ui::{Icon, Measure, Picture, Response, Ui};
 use crate::widgets::{Before, CHECK, CROSS, DOWN, RIGHT};
 
 const LEFT: Icon = Icon::line("M9.5 4 5.5 8 9.5 12");
@@ -625,7 +625,7 @@ impl Ui {
         let light = ground.lerp(Color::WHITE, if t.bg.is_dark() { 0.06 } else { 0.6 });
         let still = self.reduced_motion();
         if !still {
-            self.wake_after(FRAME);
+            self.wake_after(self.frame_period());
         }
         let band = sheen(self.now.as_millis(), ground, light);
         let place = self.el().w(Length::Grow(1.0)).h(Length::Px(12.0)).radius(4.0);

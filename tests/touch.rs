@@ -119,7 +119,7 @@ impl Hand {
     fn coast(&mut self) -> Vec<f32> {
         let mut offsets = Vec::new();
         while let Some(wait) = self.ui.wake_in() {
-            assert!(wait <= Duration::from_millis(16) && offsets.len() < 400, "it goes on for ever");
+            assert!(wait <= self.ui.frame_period() && offsets.len() < 400, "it goes on for ever");
             self.wait(16);
             offsets.push(self.scrolled());
         }
@@ -217,7 +217,7 @@ fn a_flick_goes_on_slowing_and_stops_and_a_finger_stops_it_sooner() {
     hand.finger(5, 1, pt(at.x, at.y - 30.0), TouchPhase::Up);
     let let_go = hand.scrolled();
     assert_eq!(let_go, 20.0);
-    assert_eq!(hand.ui.wake_in(), Some(Duration::from_millis(16)), "it asks to be run while it goes on");
+    assert_eq!(hand.ui.wake_in(), Some(hand.ui.frame_period()), "it asks to be run while it goes on");
     let went = hand.coast();
     // It went on (at 500 units a second, slowing to a third of that in a third of a
     // second: 156 units in all, until it goes slower than 20), each step shorter than the

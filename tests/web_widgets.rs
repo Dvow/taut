@@ -385,7 +385,7 @@ fn a_placeholder_has_a_band_of_light_go_over_it_and_only_it_is_drawn_again() {
     settle(&mut ui, says);
     // Nothing is told of it, and it asks to be drawn again within a sixtieth of a second.
     assert_eq!(role_list(&ui, &[Role::Progress, Role::Text]), "Text Below");
-    assert!(ui.wake_in().is_some_and(|wait| wait <= Duration::from_millis(16)));
+    assert!(ui.wake_in().is_some_and(|wait| wait <= ui.frame_period()));
     let before = ui.screen.pixels.clone();
     ui.set_time(Duration::from_millis(500));
     let changed = ui.run(&mut |ui| says(ui));

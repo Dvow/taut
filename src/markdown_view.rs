@@ -31,7 +31,6 @@ use crate::text_edit::{step, word, word_edge};
 use crate::theme::Theme;
 use crate::ui::{LINE, Measure, Response, Stored, Stroke, Ui};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 /// Whether readers here read a document by all its text, with its selection however far it
 /// runs (UI Automation, AT-SPI, macOS). Phone readers and the web read each block's own.
@@ -62,8 +61,6 @@ fn whole_letters(doc: &Markdown) -> (Letters, Vec<u32>) {
     (Letters { key: doc.serial, lines, places: Vec::new(), first_placed: 0, text: text.clone() }, line_bytes)
 }
 
-/// How often the view scrolls while a selection is dragged past its edge.
-const TICK: Duration = Duration::from_millis(16);
 /// How near the view's edge a selection drag starts scrolling it, and how fast it then goes
 /// (units a second, per unit nearer or past).
 const EDGE: f32 = 24.0;
@@ -1221,12 +1218,12 @@ impl Ui {
             shown.dragged_at = 0;
             return;
         }
-        let now = self.now.as_millis() as u16 | 1;
-        let since = if shown.dragged_at == 0 { TICK.as_millis() as u16 } else { now.wrapping_sub(shown.dragged_at).min(50) };
+        let (now, frame) = (self.now.as_millis() as u16 | 1, self.frame_period());
+        let since = if shown.dragged_at == 0 { frame.as_millis().max(1) as u16 } else { now.wrapping_sub(shown.dragged_at).min(50) };
         let [across, down] = spec.offset;
         self.scrolls.insert(spec.id, [across, (down + push * SPEED * since as f32 / 1000.0).max(0.0)]);
         shown.dragged_at = now;
-        self.wake_after(TICK);
+        self.wake_after(frame);
     }
 
     /// Keys while a document has focus: Ctrl+A selects all, Ctrl+C copies, and Shift with

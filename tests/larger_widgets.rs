@@ -1655,7 +1655,7 @@ fn a_ring_turns_while_something_is_going_on() {
     ui.set_screen_reader(true);
     settle(&mut ui, |ui| _ = ui.spinner());
     // It asks to be drawn again within a sixtieth of a second, and by then it has turned.
-    assert!(ui.wake_in().is_some_and(|wait| wait <= Duration::from_millis(16)));
+    assert!(ui.wake_in().is_some_and(|wait| wait <= ui.frame_period()));
     assert!(ui.visible_access_nodes().iter().any(|node| node.role == Role::Progress));
     let before = ui.screen.pixels.clone();
     ui.set_time(Duration::from_millis(250));

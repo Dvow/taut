@@ -36,7 +36,7 @@
 use crate::event::{Button, Event, Mods};
 use crate::geom::{Point, Rect, pt};
 use crate::id::Id;
-use crate::ui::{FRAME, Response, Ui};
+use crate::ui::{Response, Ui};
 use std::time::Duration;
 
 /// How long a finger is held still before it is a context menu press.
@@ -499,7 +499,7 @@ impl Ui {
             self.wake_after((self.touch.since + HOLD).saturating_sub(self.now));
         }
         if self.touch.coast.is_some() {
-            self.wake_after(FRAME);
+            self.wake_after(self.frame_period());
         }
     }
 

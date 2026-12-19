@@ -47,8 +47,6 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// must be to merge.
 const PLACES: usize = 4;
 const NEAR: f32 = 8.0;
-/// How often something moving is redrawn: 60 times a second.
-pub(crate) const FRAME: Duration = Duration::from_millis(16);
 /// Tells a popup's layer apart from the box that opens it.
 const POPUP: Id = 0x0707_0b0b_0707_0b0b;
 /// The most passes one run describes the window in. Each may reveal something for the next to
@@ -2266,6 +2264,7 @@ impl Ui {
             self.asks.smooth.clear();
             return;
         }
+        let frame = self.frame_period();
         let mut updates: Vec<(Id, [f32; 2])> = Vec::new();
         let active = {
             let Ui { tree, scrollers, scrolls, asks, now, .. } = self;
@@ -2275,14 +2274,15 @@ impl Ui {
                 let max = [0, 1].map(|axis| if tree.scrolls(at, axis) { tree.scroll_end(at, axis) } else { 0.0 });
                 Some((cur, max))
             };
-            asks.step_smooth(*now, &mut offsets, &mut |id, next| updates.push((id, next)))
+            asks.step_smooth(*now, frame, &mut offsets, &mut |id, next| updates.push((id, next)))
         };
+        self.again |= !updates.is_empty();
         for (id, offset) in updates {
             let stored = self.scrolls.get(&id).copied();
             self.set_scroll(id, stored, offset);
         }
         if active {
-            self.wake_after(self.frame_period());
+            self.wake_after(frame);
         }
     }
 
@@ -3546,15 +3546,17 @@ mod tests {
         ui.event(Event::Wheel(0.0, 120.0));
         let scroll_offset = run_scroll(&mut ui);
 
-        // Immediately after the wheel event, smooth scroll starts gliding and schedules next frame.
-        assert_eq!(scroll_offset, 0.0, "smooth wheel starts gliding from current offset");
+        // Immediately on the wheel frame itself, smooth scroll moves by one frame_period (zero
+        // 1-frame startup lag) and schedules the next frame at frame_period().
+        assert!(scroll_offset > 10.0 && scroll_offset < 110.0, "wheel frame must move immediately, got {scroll_offset}");
         assert_eq!(ui.wake_in(), Some(step), "active glide wakes at frame_period()");
 
-        // Advance one frame_period: offset moves partway toward 120.0 and keeps waking.
+        // Advance one frame_period: offset advances further toward 120.0 and keeps waking.
         let mut now = step;
         ui.set_time(now);
+        let first_frame = scroll_offset;
         let mut scroll_offset = run_scroll(&mut ui);
-        assert!(scroll_offset > 10.0 && scroll_offset < 110.0, "mid-glide offset was {scroll_offset}");
+        assert!(scroll_offset > first_frame && scroll_offset < 115.0, "mid-glide offset was {scroll_offset}");
         assert_eq!(ui.wake_in(), Some(step));
 
         // Keep stepping until settled; once settled it must snap cleanly to 120.0 with wake_in() == None.

@@ -244,6 +244,10 @@ impl Shown {
     /// frame records none from then on.
     #[cfg(feature = "gpu-draw")]
     pub(crate) fn draw(&mut self, device: &mut Device, list: &mut crate::gpu_draw::DrawList, area: [i32; 4]) -> bool {
+        if list.needs_idle {
+            device.idle();
+            list.needs_idle = false;
+        }
         let drawn = match (self, &mut device.made) {
             (Shown::D3d11(shown), Made::D3d11(device)) => shown.draw(device, list, area),
             (Shown::D3d12(shown), Made::D3d12(device)) => shown.draw(device, list, area),

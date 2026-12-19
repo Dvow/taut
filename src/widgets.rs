@@ -10,7 +10,7 @@ use crate::layout::{Align, Flow, Length, NONE};
 use crate::number::Number;
 use crate::path::Path;
 use crate::text::Font;
-use crate::ui::{FRAME, Icon, Picture, Response, Rover, Stroke, Ui};
+use crate::ui::{Icon, Picture, Response, Rover, Stroke, Ui};
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
@@ -473,7 +473,8 @@ impl Ui {
         let solid = if still { 0.55 + 0.45 * ((millis % 2000) as f32 / 2000.0 * std::f32::consts::TAU).cos() } else { 1.0 };
         let mut ring = Path::new();
         ring.arc(size / 2.0, size / 2.0, size / 2.0 - 1.5, turned.to_degrees(), 270.0);
-        self.wake_after(if still { FRAME * 3 } else { FRAME });
+        let frame = self.frame_period();
+        self.wake_after(if still { frame * 3 } else { frame });
         // (Opened and closed though empty: an opened box has a name, by which screen readers
         // hear it.)
         let shown = self.el().size(size, size).outline(&ring, 2.0, t.accent.with_alpha(solid)).open();

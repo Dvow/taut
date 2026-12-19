@@ -55,7 +55,7 @@ use crate::id::{ById, Id, hash};
 use crate::layout::{Align, Flow, Length, NONE};
 use crate::pan_zoom::{INNER, PanZoom, part_id};
 use crate::path::Path;
-use crate::ui::{FRAME as TICK, Measure, Response, Rover, Ui};
+use crate::ui::{Measure, Response, Rover, Ui};
 
 /// The zoom range.
 const ZOOM: std::ops::RangeInclusive<f32> = 0.02..=4.0;
@@ -1119,11 +1119,11 @@ impl Ui {
             state.panned_at = 0;
             return;
         }
-        let now = self.now.as_millis() as u16 | 1;
-        let since = if state.panned_at == 0 { TICK.as_millis() as u16 } else { now.wrapping_sub(state.panned_at).min(50) };
+        let (now, frame) = (self.now.as_millis() as u16 | 1, self.frame_period());
+        let since = if state.panned_at == 0 { frame.as_millis().max(1) as u16 } else { now.wrapping_sub(state.panned_at).min(50) };
         let by = SPEED * since as f32 / 1000.0 / scale;
         (graph.view.x, graph.view.y, state.panned_at) = (graph.view.x + way.x * by, graph.view.y + way.y * by, now);
-        self.wake_after(TICK);
+        self.wake_after(frame);
     }
 
     /// Left button down on the graph: on a port a wire starts; on a node it comes to the top,

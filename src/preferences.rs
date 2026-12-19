@@ -282,10 +282,11 @@ pub(crate) mod tests {
         // another point, fainter.
         let (first, later) = (spun(&mut ui, 500), spun(&mut ui, 1500));
         assert!(first.1 == later.1 && spun(&mut ui, 0).1 != first.1, "standing where it was, and fading");
-        assert_eq!((first.2, later.2), (Some(crate::ui::FRAME * 3), Some(crate::ui::FRAME * 3)));
+        let (frame, slow) = (ui.frame_period(), ui.frame_period() * 3);
+        assert_eq!((first.2, later.2), (Some(slow), Some(slow)));
         ui.set_preferences(Preferences::default());
         let (first, later) = (spun(&mut ui, 1000), spun(&mut ui, 1250));
-        assert!(first.0 != later.0 && first.2 == Some(crate::ui::FRAME), "turned a quarter of the way round");
+        assert!(first.0 != later.0 && first.2 == Some(frame), "turned a quarter of the way round");
     }
 
     /// What Windows has set here, read as the window reads it: within what Windows can say, and

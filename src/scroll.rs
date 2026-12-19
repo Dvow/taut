@@ -108,24 +108,27 @@ impl SmoothScroll {
     /// Advances all actively gliding scroll boxes to `now` using frame-rate-independent
     /// exponential decay (`alpha = 1.0 - (-dt * 20.0).exp()`).
     ///
-    /// `offsets(id)` supplies `Some((current, max))` for live boxes or `None` if removed;
-    /// `apply(id, offset)` commits updated offsets. Returns `true` ONLY while at least one box is
-    /// actively gliding so callers wake at `ui.frame_period()` and drop to 0% idle CPU once done.
-    pub(crate) fn step_smooth(&mut self, now: Duration, offsets: &mut impl FnMut(Id) -> Option<([f32; 2], [f32; 2])>, apply: &mut impl FnMut(Id, [f32; 2])) -> bool {
+    /// On the first frame of a glide (`last_step == None`), seeds `dt` with `first_step` (the
+    /// display's `frame_period()`) so wheel input moves visibly on the wheel frame itself instead
+    /// of waiting one full frame. `offsets(id)` supplies `Some((current, max))` for live boxes or
+    /// `None` if removed; `apply(id, offset)` commits updated offsets. Returns `true` ONLY while
+    /// at least one box is actively gliding so callers wake at `ui.frame_period()` and drop to 0%
+    /// idle CPU once done.
+    pub(crate) fn step_smooth(&mut self, now: Duration, first_step: Duration, offsets: &mut impl FnMut(Id) -> Option<([f32; 2], [f32; 2])>, apply: &mut impl FnMut(Id, [f32; 2])) -> bool {
         if self.targets.is_empty() {
             return false;
         }
-        self.targets.retain(|&id, entry| step_target(id, entry, now, offsets, apply));
+        self.targets.retain(|&id, entry| step_target(id, entry, now, first_step, offsets, apply));
         !self.targets.is_empty()
     }
 }
 
 /// Advances one gliding box to `now`; returns `true` while still moving and `false` once snapped
 /// or removed.
-fn step_target(id: Id, entry: &mut SmoothTarget, now: Duration, offsets: &mut impl FnMut(Id) -> Option<([f32; 2], [f32; 2])>, apply: &mut impl FnMut(Id, [f32; 2])) -> bool {
+fn step_target(id: Id, entry: &mut SmoothTarget, now: Duration, first_step: Duration, offsets: &mut impl FnMut(Id) -> Option<([f32; 2], [f32; 2])>, apply: &mut impl FnMut(Id, [f32; 2])) -> bool {
     let Some((cur, max)) = offsets(id) else { return false };
     entry.target = clamp_scroll(entry.target, max);
-    let dt = entry.last_step.replace(now).map_or(0.0, |prev| now.saturating_sub(prev).as_secs_f32());
+    let dt = entry.last_step.replace(now).map_or_else(|| first_step.as_secs_f32(), |prev| now.saturating_sub(prev).as_secs_f32());
     let alpha = 1.0 - (-dt * SMOOTH_DECAY).exp();
     let (mut next, mut active) = (cur, false);
     for axis in 0..2 {
@@ -266,14 +269,12 @@ pub(crate) struct Asks {
 
 impl Asks {
     /// Applies wheel `delta` with smooth scroll interpolation when enabled.
-    #[allow(dead_code)]
     pub(crate) fn smooth_wheel(&mut self, id: Id, delta: [f32; 2], current: [f32; 2], max: [f32; 2], reduced_motion: bool) -> [f32; 2] {
         self.smooth.smooth_wheel(id, delta, current, max, reduced_motion)
     }
     /// Steps active smooth scroll glides to `now`; returns `true` while any box is gliding.
-    #[allow(dead_code)]
-    pub(crate) fn step_smooth(&mut self, now: Duration, offsets: &mut impl FnMut(Id) -> Option<([f32; 2], [f32; 2])>, apply: &mut impl FnMut(Id, [f32; 2])) -> bool {
-        self.smooth.step_smooth(now, offsets, apply)
+    pub(crate) fn step_smooth(&mut self, now: Duration, first_step: Duration, offsets: &mut impl FnMut(Id) -> Option<([f32; 2], [f32; 2])>, apply: &mut impl FnMut(Id, [f32; 2])) -> bool {
+        self.smooth.step_smooth(now, first_step, offsets, apply)
     }
     /// Where box `id` was asked to scroll, if it was: the request is then done.
     pub(crate) fn take_scroll_request(&mut self, id: Id) -> Option<ScrollRequest> {
@@ -535,14 +536,17 @@ mod tests {
     fn simulate_at_hz(hz: u32, elapsed_ms: u64, delta: [f32; 2], max: [f32; 2]) -> ([f32; 2], bool) {
         let mut smooth = SmoothScroll::default();
         let id: Id = 42;
+        let period_ns = 1_000_000_000u64 / u64::from(hz);
+        let period = Duration::from_nanos(period_ns);
         let mut cur = smooth.smooth_wheel(id, delta, [0.0, 0.0], max, false);
         let snap = cur;
-        let mut active = smooth.step_smooth(Duration::ZERO, &mut |_| Some((snap, max)), &mut |_, next| cur = next);
-        let period_ns = 1_000_000_000u64 / u64::from(hz);
+        // Frame 0 already advances by one `period` (zero 1-frame startup lag).
+        let mut active = smooth.step_smooth(Duration::ZERO, period, &mut |_| Some((snap, max)), &mut |_, next| cur = next);
+        assert!(cur[1] > 0.0, "wheel frame must move immediately at {hz} Hz");
         let steps = (elapsed_ms * 1_000_000) / period_ns;
-        for step in 1..=steps {
+        for step in 1..steps {
             let (now, snap) = (Duration::from_nanos(period_ns * step), cur);
-            active = smooth.step_smooth(now, &mut |_| Some((snap, max)), &mut |_, next| cur = next);
+            active = smooth.step_smooth(now, period, &mut |_| Some((snap, max)), &mut |_, next| cur = next);
         }
         (cur, active)
     }
@@ -579,7 +583,7 @@ mod tests {
         let snapped = smooth.smooth_wheel(1, [40.0, 120.0], [10.0, 20.0], max, true);
         assert_eq!(snapped, [50.0, 140.0]);
         assert!(!smooth.is_active());
-        assert!(!smooth.step_smooth(Duration::from_millis(16), &mut |_| Some((snapped, max)), &mut |_, _| unreachable!()));
+        assert!(!smooth.step_smooth(Duration::from_millis(16), Duration::from_millis(16), &mut |_| Some((snapped, max)), &mut |_, _| unreachable!()));
 
         // Starting a glide, then toggling reduced motion cancels the glide and snaps immediately.
         let cur = smooth.smooth_wheel(1, [0.0, 100.0], [0.0, 0.0], max, false);
@@ -610,7 +614,7 @@ mod tests {
         let mut cur = smooth.smooth_wheel(id, [60.0, 200.0], [0.0, 0.0], max, false);
         let step_once = |smooth: &mut SmoothScroll, now: Duration, cur: &mut [f32; 2], limit: [f32; 2]| {
             let snap = *cur;
-            smooth.step_smooth(now, &mut |_| Some((snap, limit)), &mut |_, n| *cur = n)
+            smooth.step_smooth(now, Duration::from_millis(8), &mut |_| Some((snap, limit)), &mut |_, n| *cur = n)
         };
         assert!(step_once(&mut smooth, Duration::ZERO, &mut cur, max));
         assert!(step_once(&mut smooth, Duration::from_millis(50), &mut cur, max));
@@ -647,7 +651,7 @@ mod tests {
         // If a gliding box disappears (`offsets` returns `None`), its entry is dropped cleanly.
         smooth.smooth_wheel(99, [0.0, 100.0], [0.0, 0.0], max, false);
         assert!(smooth.is_active());
-        assert!(!smooth.step_smooth(Duration::from_millis(16), &mut |_| None, &mut |_, _| unreachable!()));
+        assert!(!smooth.step_smooth(Duration::from_millis(16), Duration::from_millis(16), &mut |_| None, &mut |_, _| unreachable!()));
         assert!(!smooth.is_active());
     }
 }

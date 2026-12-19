@@ -136,6 +136,9 @@ library!(Xrandr, ["libXrandr.so.2", "libXrandr.so"], {
     fn XRRSelectInput(Display, XWindow, c_int) -> ();
     fn XRRGetMonitors(Display, XWindow, c_int, *mut c_int) -> *mut Monitor;
     fn XRRFreeMonitors(*mut Monitor) -> ();
+    fn XRRGetScreenInfo(Display, XWindow) -> *mut c_void;
+    fn XRRConfigCurrentRate(*mut c_void) -> i16;
+    fn XRRFreeScreenConfigInfo(*mut c_void) -> ();
 });
 
 /// `XRRMonitorInfo`.
@@ -1771,6 +1774,23 @@ fn screens(conn: &Connection, scale: f32) -> Vec<Screen> {
     found.into_iter().map(|(_, all)| Screen { rect: all, work_area: work_on(&work, all), scale }).collect()
 }
 
+/// The screen's current refresh rate in Hz via XRandR (`XRRConfigCurrentRate`), if reported.
+fn refresh_hz(conn: &Connection) -> Option<f32> {
+    let randr = conn.randr.as_ref()?;
+    // SAFETY: `XRRGetScreenInfo` returns a newly allocated config (or null) for the root window,
+    // read by `XRRConfigCurrentRate` and freed immediately by `XRRFreeScreenConfigInfo`.
+    let rate = unsafe {
+        let info = (randr.XRRGetScreenInfo)(conn.display, root(&conn.x, conn.display));
+        if info.is_null() {
+            return None;
+        }
+        let rate = (randr.XRRConfigCurrentRate)(info);
+        (randr.XRRFreeScreenConfigInfo)(info);
+        rate
+    };
+    (30..=360).contains(&rate).then_some(rate as f32)
+}
+
 /// The desktop's work areas, as the window manager states them: one per monitor
 /// (`_GTK_WORKAREAS_D<n>` for the current desktop, where given), else one for all
 /// (`_NET_WORKAREA`, four numbers per desktop). None with no window manager.
@@ -2305,6 +2325,9 @@ impl<App: FnMut(&mut Ui)> Host<App> {
                 ui.theme.bg = Color::NONE;
             }
             ui.set_screens(found);
+            if let Some(hz) = refresh_hz(&conn) {
+                ui.set_refresh_hz(hz);
+            }
             // What the session bus said by the first turn is taken in before the interface
             // first runs, so `heard` starts true.
             let monitors_changed = if conn.randr.is_some() { news } else { -1 };
@@ -2783,6 +2806,15 @@ impl<App: FnMut(&mut Ui)> Host<App> {
     /// if that is news.
     fn screens_changed(&mut self) {
         self.rerun |= self.ui.set_screens(screens(&self.conn, self.scale));
+        self.sync_refresh();
+    }
+
+    /// Tells every open window's interface the current XRandR refresh rate, if reported.
+    fn sync_refresh(&mut self) {
+        let Some(hz) = refresh_hz(&self.conn) else { return };
+        for shown in &self.windows {
+            shown.with(&mut self.ui, |ui| ui.set_refresh_hz(hz));
+        }
     }
 
     /// Where a new second window's frame corner goes, its client being `size`: at its place or
@@ -2946,6 +2978,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
                 self.windows.remove(at).close(&self.conn);
             }
         }
+        let before = self.windows.len();
         for (known, title, size) in self.ui.windows() {
             if self.windows.iter().all(|shown| shown.known != Some(known)) {
                 let opening = self.ui.window_opening(known).unwrap_or_default();
@@ -2955,6 +2988,9 @@ impl<App: FnMut(&mut Ui)> Host<App> {
                 let opened = unsafe { Shown::second(&self.conn, self.method, first, known, title, scale, (size, at, opening)) };
                 self.windows.push(opened);
             }
+        }
+        if self.windows.len() > before {
+            self.sync_refresh();
         }
     }
 

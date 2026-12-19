@@ -119,9 +119,6 @@ const MOMENTS_EACH: usize = 256;
 /// a telling of each. (A pointer moving over a drawing makes an event a frame.)
 const MOMENTS_PER_EVENT: usize = 2;
 
-/// How often a drawing in a window is drawn anew while something in it moves.
-const FRAME: Duration = Duration::from_micros(16_667);
-
 /// The events a drawing in a window takes from the pointer (`click` comes with `activate` and
 /// `DOMActivate`) and from focus moving (see `FOCUS_EVENTS`). Others never come.
 const EVENTS: [&str; 14] = ["click", "activate", "DOMActivate", "mousedown", "mouseup", "mouseover", "mouseout", "mouseenter", "mouseleave", "mousemove", "focus", "blur", "focusin", "focusout"];
@@ -1962,16 +1959,16 @@ impl AnimatedDrawing {
     }
 
     /// How long until the drawing next changes (the schedule being that of the frame on show):
-    /// a frame while something moves, else until the next begin or end. Nothing while paused,
-    /// or where nothing more happens.
-    fn wait(&self) -> Option<Duration> {
+    /// one display `frame` while something moves, else until the next begin or end. Nothing while
+    /// paused, or where nothing more happens.
+    fn wait(&self, frame: Duration) -> Option<Duration> {
         let (schedule, ..) = self.schedule.as_ref().filter(|_| !self.paused)?;
         if schedule.moving(self.seconds) {
-            return Some(FRAME);
+            return Some(frame);
         }
         // (Where the schedule ends with more to come, it is worked out again then.)
         let next = schedule.next_change(self.seconds).or(schedule.unfinished.then_some(schedule.until - 1.0))?;
-        Duration::try_from_secs_f32(next - self.seconds).ok().map(|wait| wait.max(FRAME))
+        Duration::try_from_secs_f32(next - self.seconds).ok().map(|wait| wait.max(frame))
     }
 }
 
@@ -2026,7 +2023,7 @@ impl Ui {
             self.follow_pointer();
         }
         drawing.show_frame(self);
-        if let Some(wait) = drawing.wait().filter(|_| !self.window_minimized()) {
+        if let Some(wait) = drawing.wait(self.frame_period()).filter(|_| !self.window_minimized()) {
             self.wake_after(wait);
         }
         self.shows.drawing = Some(ParsedDrawing::show_noted);
@@ -2623,7 +2620,7 @@ mod window_tests {
         assert_eq!(trial.ui.wake_in(), None);
         let right = place(&trial, 75.0, 50.0);
         trial.move_to(right);
-        assert_eq!(trial.ui.wake_in(), Some(FRAME));
+        assert_eq!(trial.ui.wake_in(), Some(trial.ui.frame_period()));
         trial.wait(Duration::from_millis(1100));
         // It moved over the left half in a second, and stays there.
         assert_eq!(color_at(&trial, 25.0, 50.0), 0x00ff00);

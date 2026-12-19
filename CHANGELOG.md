@@ -3,6 +3,21 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.6.1 (2026-12-19)
+
+- **Native display pacing everywhere:** migrated the remaining hardcoded 60 Hz timers (touch
+  momentum scrolling, spinners, skeleton shimmer, node-graph edge panning, SMIL SVG animations,
+  markdown drag-scroll, and gamepad polling) to `Ui::frame_period()`, and added X11 XRandR
+  (`XRRConfigCurrentRate`) refresh-rate detection so all desktop and mobile backends pace to the
+  live monitor refresh rate.
+- **Race-free mid-frame GPU atlas overflow drain:** `DrawList` now records `needs_idle` whenever a
+  mid-frame cache overflow or failed GPU draw resets the persistent cache texture without draining,
+  so pipelined D3D12/Vulkan/Metal/X11/Wayland/Android backends drain in-flight GPU work before the
+  next upload to `(0, 0)`.
+- **Zero-lag smooth scroll startup:** `SmoothScroll` now seeds its first step with `frame_period()`
+  and marks the frame for immediate re-description so wheel input moves visibly on the wheel frame
+  itself instead of waiting one frame.
+
 ## 0.6.0 (2026-12-19)
 
 - **Pipelined D3D12/Vulkan GPU frames & persistent GPU caches:** Direct3D 12 and Windows Vulkan

@@ -183,6 +183,9 @@ pub(crate) struct DrawList {
     size: [f32; 2],
     /// Something can't be drawn this way: the CPU draws the part.
     pub(crate) failed: bool,
+    /// The persistent cache texture was reset mid-frame or after a failed draw without draining
+    /// in-flight GPU work first; the next GPU draw must wait for idle before uploading to it.
+    pub(crate) needs_idle: bool,
     /// The device can't blend per channel: a part with a run of GDI's not on a solid colour
     /// (`run`) fails.
     #[cfg(windows)]
@@ -266,11 +269,11 @@ impl DrawList {
         self.frames.clear();
     }
 
-    /// Whether the persistent cache texture is past 80% full and should be reset cleanly
-    /// between frames (after an idle fence) before it overflows mid-frame.
+    /// Whether the persistent cache texture is past 80% full (or was reset mid-frame without an
+    /// idle drain) and should be drained and reset cleanly between frames.
     #[inline]
     pub(crate) fn cache_pressure(&self) -> bool {
-        self.cache_room.y > SIDE * 4 / 5
+        self.needs_idle || self.cache_room.y > SIDE * 4 / 5
     }
 
     /// Empties the persistent cache texture's bookkeeping between frames (after an idle fence)
@@ -282,6 +285,16 @@ impl DrawList {
         self.extents.clear();
         #[cfg(windows)]
         self.ascii_fonts.clear();
+        self.needs_idle = false;
+    }
+
+    /// Resets the persistent cache bookkeeping after a mid-frame overflow or failed draw where
+    /// prior pipelined GPU frames may still be reading `texture 0`; marks `needs_idle` so the
+    /// next GPU frame drains before uploading new texels to `(0, 0)`.
+    #[inline]
+    fn reset_cache_unflushed(&mut self) {
+        self.reset_cache();
+        self.needs_idle = true;
     }
 
     /// Records the part `area` (in units) of `ui`'s window, `size` pixels big.
@@ -299,7 +312,7 @@ impl DrawList {
     pub(crate) fn finish(&mut self, drawn: bool) {
         if !drawn {
             self.failed = true;
-            self.reset_cache();
+            self.reset_cache_unflushed();
         }
     }
 
@@ -392,7 +405,7 @@ impl DrawList {
         }
         let Some([left, top]) = self.cache_room.place(size[0], size[1]) else {
             self.failed = true;
-            self.reset_cache();
+            self.reset_cache_unflushed();
             return None;
         };
         let (at, from) = ([left, top, size[0], size[1]], self.staging.len());
@@ -1495,6 +1508,23 @@ pub(crate) mod tests {
         // Subsequent allocations succeed from the top of the cache texture again.
         let (at, fresh) = list.kept(1, [32, 32]).expect("cache accepts fresh entries after reset");
         assert_eq!(([at[0], at[1]], fresh.is_some()), ([0, 0], true));
+    }
+
+    #[test]
+    fn mid_frame_cache_overflow_marks_needs_idle_across_begin() {
+        let mut list = DrawList::default();
+        list.begin([200, 200]);
+        // Fill 100% of the 2048x2048 cache in one frame, then overflow mid-frame.
+        for key in 1..=8u64 {
+            assert!(list.kept(key, [SIDE, 256]).is_some());
+        }
+        assert!(list.kept(9, [SIDE, 256]).is_none());
+        assert!(list.failed && list.needs_idle && list.cache_pressure(), "overflow must request an idle drain");
+        // Starting the next frame after a CPU fallback keeps `needs_idle` armed until drained.
+        list.begin([200, 200]);
+        assert!(!list.failed && list.needs_idle && list.cache_pressure());
+        list.reset_cache();
+        assert!(!list.needs_idle && !list.cache_pressure());
     }
 
     #[test]

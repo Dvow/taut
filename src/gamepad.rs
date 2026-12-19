@@ -74,7 +74,7 @@ impl Ui {
     /// Disconnected slots are probed on a slow cadence (every 2 s) so Windows HID enumeration
     /// never stalls high-FPS frames when no controller is attached.
     pub fn poll_gamepad(&mut self) {
-        let now = self.now;
+        let (now, frame) = (self.now, self.frame_period());
         let any = self.gamepad_state.get_or_insert_with(|| Box::new(GamepadState::default()));
         let Some(state) = any.downcast_mut::<GamepadState>() else { return };
         if now < state.next_probe {
@@ -87,7 +87,7 @@ impl Ui {
             return;
         };
         state.slot = Some(slot);
-        state.next_probe = now + Duration::from_millis(16);
+        state.next_probe = now + frame;
         let pressed = mask & !state.held;
         state.held = mask;
         let (mut fire, mut count) = ([GamepadButton::Up; 13], 0usize);
@@ -114,7 +114,7 @@ impl Ui {
         for &btn in &fire[..count] {
             self.gamepad_button(btn);
         }
-        self.wake_after(Duration::from_millis(16));
+        self.wake_after(frame);
     }
 }
 
