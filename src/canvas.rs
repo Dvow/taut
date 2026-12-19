@@ -1708,8 +1708,7 @@ fn gradient_radial_row(
     }
 }
 
-/// Packs rounded-corner masked blurred pixels into a tight premultiplied patch for `gpu-draw`.
-#[cfg(feature = "gpu-draw")]
+/// Copies a faded layer region premultiplied by `solid` into a tight patch for `gpu-draw`.
 #[cfg(feature = "gpu-draw")]
 fn fill_faded_layer(dst: &mut [u32], layer: &[u32], area: [i32; 4], [left, top, right, bottom]: [i32; 4], solid: u32) {
     let (wide, pw) = ((area[2] - area[0]) as usize, (right - left) as usize);
@@ -1719,6 +1718,7 @@ fn fill_faded_layer(dst: &mut [u32], layer: &[u32], area: [i32; 4], [left, top, 
     }
 }
 
+/// Packs rounded-corner masked blurred pixels into a tight premultiplied patch for `gpu-draw`.
 #[cfg(feature = "gpu-draw")]
 fn fill_blurred_patch(masked: &mut [u32], src: &[u32], [ax0, ay0, ax1, _]: [i32; 4], [x0, y0, x1, y1]: [i32; 4], rect_px: [i32; 4], cr: i32, covered: &impl Fn(i32, i32) -> u32) {
     let (aw, span) = ((ax1 - ax0) as usize, (x1 - x0) as usize);

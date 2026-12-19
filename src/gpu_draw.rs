@@ -139,6 +139,25 @@ impl Shelves {
     }
 }
 
+/// Cached printable-ASCII GDI glyph metrics (`0x20..=0x7e`) for one `(HFONT, Face, px)`:
+/// cell height, max horizontal overhang padding, and `[a, b, advance]` per glyph.
+#[cfg(windows)]
+pub(crate) struct AsciiFont {
+    pub(crate) key: (isize, crate::text::Face, i32),
+    pub(crate) height: i32,
+    pub(crate) max_left: i32,
+    pub(crate) max_right: i32,
+    pub(crate) glyphs: [[i32; 3]; 95],
+}
+
+/// One entry checked by `solid_under`: either a single quad or a whole text line's box.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum Cover {
+    Quad(usize),
+    Box([f32; 4]),
+}
+
 /// A paint recorded for the GPU: its quads, and the texels they need put in first. Kept by a
 /// GPU device and reused, so a steady paint allocates nothing.
 #[derive(Default)]
@@ -151,6 +170,12 @@ pub(crate) struct DrawList {
     cache_room: Shelves,
     /// Where kept runs drawn on a colour change it: left, top, right, bottom in the run.
     extents: HashMap<u64, [i32; 4]>,
+    /// Quads and text-line boxes checked by `solid_under`, kept O(lines) instead of O(glyphs).
+    #[cfg(windows)]
+    covers: Vec<Cover>,
+    /// Cached printable-ASCII GDI metrics per `(HFONT, Face, px)` (bounded to 32 entries).
+    #[cfg(windows)]
+    ascii_fonts: Vec<AsciiFont>,
     patch_room: Shelves,
     /// Per-part deduplication of pictures uploaded into the transient patch texture (`texture 1`).
     patch_cache: HashMap<u64, [i32; 2]>,
@@ -235,8 +260,28 @@ impl DrawList {
         self.uploads.clear();
         self.staging.clear();
         self.patch_cache.clear();
+        #[cfg(windows)]
+        self.covers.clear();
         #[cfg(all(feature = "video", not(target_family = "wasm")))]
         self.frames.clear();
+    }
+
+    /// Whether the persistent cache texture is past 80% full and should be reset cleanly
+    /// between frames (after an idle fence) before it overflows mid-frame.
+    #[inline]
+    pub(crate) fn cache_pressure(&self) -> bool {
+        self.cache_room.y > SIDE * 4 / 5
+    }
+
+    /// Empties the persistent cache texture's bookkeeping between frames (after an idle fence)
+    /// so subsequent frames start fresh without overflowing mid-frame.
+    #[inline]
+    pub(crate) fn reset_cache(&mut self) {
+        self.cache_room = Shelves::default();
+        self.cache.clear();
+        self.extents.clear();
+        #[cfg(windows)]
+        self.ascii_fonts.clear();
     }
 
     /// Records the part `area` (in units) of `ui`'s window, `size` pixels big.
@@ -253,20 +298,31 @@ impl DrawList {
     #[inline]
     pub(crate) fn finish(&mut self, drawn: bool) {
         if !drawn {
-            (self.cache_room, self.failed) = (Shelves::default(), true);
-            self.cache.clear();
-            self.extents.clear();
+            self.failed = true;
+            self.reset_cache();
         }
     }
 
-    /// Adds a quad drawn over `at` (cut to `clip`), unless that is empty.
+    /// Adds a quad drawn over `at` (cut to `clip`), unless that is empty, returning whether one
+    /// was pushed.
     #[inline]
-    fn quad(&mut self, at: [f32; 4], clip: [i32; 4], rows: [[f32; 4]; 4], kind: f32, texture: f32) {
+    fn push_quad(&mut self, at: [f32; 4], clip: [i32; 4], rows: [[f32; 4]; 4], kind: f32, texture: f32) -> bool {
         let [left, top, right, bottom] = cut(at.map(|side| side.clamp(-16_777_216.0, 16_777_216.0) as i32), clip);
         if left < right && top < bottom {
             let place = [left, top, right, bottom].map(|side| side as f32);
             let [width, height] = self.size;
             self.quads.push(Quad { rows: [place, rows[0], rows[1], rows[2], rows[3], [kind, texture, width, height]] });
+            return true;
+        }
+        false
+    }
+
+    /// Adds a quad drawn over `at` (cut to `clip`), unless that is empty.
+    #[inline]
+    fn quad(&mut self, at: [f32; 4], clip: [i32; 4], rows: [[f32; 4]; 4], kind: f32, texture: f32) {
+        if self.push_quad(at, clip, rows, kind, texture) {
+            #[cfg(windows)]
+            self.covers.push(Cover::Quad(self.quads.len() - 1));
         }
     }
 
@@ -335,9 +391,8 @@ impl DrawList {
             return Some((*at, None));
         }
         let Some([left, top]) = self.cache_room.place(size[0], size[1]) else {
-            (self.failed, self.cache_room) = (true, Shelves::default());
-            self.cache.clear();
-            self.extents.clear();
+            self.failed = true;
+            self.reset_cache();
             return None;
         };
         let (at, from) = ([left, top, size[0], size[1]], self.staging.len());
@@ -393,6 +448,64 @@ impl DrawList {
         self.quad(place, clip, [[at[0] as f32, at[1] as f32, 0.0, 0.0], [0.0; 4], source, channels(color)], RUN, 0.0);
     }
 
+    /// Like `run`, for one cached glyph inside a multi-glyph text line: emits a `RUN` quad
+    /// without adding an individual `covers` entry (the caller records one box for the line via
+    /// `cover_box` so `solid_under` stays O(lines) instead of O(glyphs)).
+    #[cfg(windows)]
+    pub(crate) fn glyph_run(&mut self, key: u64, at: [i32; 2], size: [i32; 2], color: Color, clip: [i32; 4], draw: impl FnOnce(&mut [u32])) {
+        if self.no_runs {
+            return self.failed = true;
+        }
+        let Some(texels) = self.kept(key, size) else { return };
+        if let Some(from) = texels.1 {
+            draw(&mut self.staging[from..from + (size[0] * size[1]) as usize]);
+        }
+        let [left, top, ..] = texels.0;
+        let place = [at[0], at[1], at[0] + size[0], at[1] + size[1]].map(|side| side as f32);
+        let source = [left as f32, top as f32, size[0] as f32, size[1] as f32];
+        self.push_quad(place, clip, [[at[0] as f32, at[1] as f32, 0.0, 0.0], [0.0; 4], source, channels(color)], RUN, 0.0);
+    }
+
+    /// Finds or loads cached printable-ASCII metrics for `key`, returning its slot in `ascii_fonts`.
+    #[cfg(windows)]
+    pub(crate) fn ascii_font(&mut self, key: (isize, crate::text::Face, i32), load: impl FnOnce() -> Option<AsciiFont>) -> Option<usize> {
+        if let Some(index) = self.ascii_fonts.iter().rposition(|font| font.key == key) {
+            return Some(index);
+        }
+        let font = load()?;
+        if self.ascii_fonts.len() >= 32 {
+            self.ascii_fonts.remove(0);
+        }
+        self.ascii_fonts.push(font);
+        Some(self.ascii_fonts.len() - 1)
+    }
+
+    /// Cached printable-ASCII metrics at `index` (from `ascii_font`).
+    #[cfg(windows)]
+    #[inline]
+    pub(crate) fn ascii_metrics(&self, index: usize) -> &AsciiFont {
+        &self.ascii_fonts[index]
+    }
+
+    /// Records one non-solid bounding box for a batch of glyph quads in `covers`, merging
+    /// adjacent spans on the same row so `solid_under` stays O(lines).
+    #[cfg(windows)]
+    pub(crate) fn cover_box(&mut self, area: [i32; 4]) {
+        if area[0] >= area[2] || area[1] >= area[3] {
+            return;
+        }
+        let box_ = area.map(|side| side as f32);
+        if let Some(Cover::Box(prev)) = self.covers.last_mut()
+            && prev[1] == box_[1]
+            && prev[3] == box_[3]
+            && (prev[2] == box_[0] || box_[2] == prev[0])
+        {
+            (prev[0], prev[2]) = (prev[0].min(box_[0]), prev[2].max(box_[2]));
+            return;
+        }
+        self.covers.push(Cover::Box(box_));
+    }
+
     /// A run of text as `run`, but drawn by `draw` on the opaque colour `under`, and laid as it
     /// is where it differs from that. Recorded only where all it changes lies on that colour now
     /// (`solid_under`): says whether it was.
@@ -421,28 +534,37 @@ impl DrawList {
 
     /// The opaque colour all of `area` (window pixels) shows so far, if one does: the last quad
     /// drawn over any of it, if that is a solid colour over all of it (a rectangle, or a
-    /// rounded one away from its corners). Only the last `LOOKED_BACK` quads are looked at.
+    /// rounded one away from its corners). Only the last `LOOKED_BACK` entries are looked at.
     #[cfg(windows)]
     pub(crate) fn solid_under(&self, area: [i32; 4]) -> Option<Color> {
-        let [left, top, right, bottom] = area.map(|side| side as f32);
+        let area = area.map(|side| side as f32);
+        self.covers.iter().rev().take(LOOKED_BACK).find_map(|&item| self.solid_at(item, area)).flatten()
+    }
+
+    /// Checks one `covers` entry against `area`: `None` if it does not overlap (keep scanning),
+    /// `Some(Some(color))` if it covers `area` in one opaque colour, `Some(None)` otherwise.
+    #[cfg(windows)]
+    fn solid_at(&self, item: Cover, [left, top, right, bottom]: [f32; 4]) -> Option<Option<Color>> {
         let covers = |r: [f32; 4]| r[0] <= left && r[1] <= top && r[2] >= right && r[3] >= bottom;
-        for quad in self.quads.iter().rev().take(LOOKED_BACK) {
-            let ([x0, y0, x1, y1], kind, color) = (quad.rows[0], quad.rows[5][0], quad.rows[4]);
-            if x1 <= left || x0 >= right || y1 <= top || y0 >= bottom {
-                continue;
-            }
-            let ([radius, thick, ..], [sx0, sy0, sx1, sy1]) = (quad.rows[2], quad.rows[1]);
-            // A border whose hole holds all of it draws nothing on it.
-            let (hole, inner) = ([sx0 + thick, sy0 + thick, sx1 - thick, sy1 - thick], (radius - thick).max(0.0));
-            if kind == RING && thick >= 0.0 && (covers([hole[0] + inner, hole[1], hole[2] - inner, hole[3]]) || covers([hole[0], hole[1] + inner, hole[2], hole[3] - inner])) {
-                continue;
-            }
-            let filled = kind == RING && thick < 0.0 && (covers([x0 + radius, y0, x1 - radius, y1]) || covers([x0, y0 + radius, x1, y1 - radius]));
-            let solid = color[3] == 255.0 && (kind == SOLID || filled) && covers([x0, y0, x1, y1]);
-            let [red, green, blue, _] = color.map(|part| part as u32);
-            return solid.then_some(Color(0xff00_0000 | red << 16 | green << 8 | blue));
+        let quad = match item {
+            Cover::Box([x0, y0, x1, y1]) if x1 <= left || x0 >= right || y1 <= top || y0 >= bottom => return None,
+            Cover::Box(_) => return Some(None),
+            Cover::Quad(index) => &self.quads[index],
+        };
+        let ([x0, y0, x1, y1], kind, color) = (quad.rows[0], quad.rows[5][0], quad.rows[4]);
+        if x1 <= left || x0 >= right || y1 <= top || y0 >= bottom {
+            return None;
         }
-        None
+        let ([radius, thick, ..], [sx0, sy0, sx1, sy1]) = (quad.rows[2], quad.rows[1]);
+        // A border whose hole holds all of it draws nothing on it.
+        let (hole, inner) = ([sx0 + thick, sy0 + thick, sx1 - thick, sy1 - thick], (radius - thick).max(0.0));
+        if kind == RING && thick >= 0.0 && (covers([hole[0] + inner, hole[1], hole[2] - inner, hole[3]]) || covers([hole[0], hole[1] + inner, hole[2], hole[3] - inner])) {
+            return None;
+        }
+        let filled = kind == RING && thick < 0.0 && (covers([x0 + radius, y0, x1 - radius, y1]) || covers([x0, y0 + radius, x1, y1 - radius]));
+        let solid = color[3] == 255.0 && (kind == SOLID || filled) && covers([x0, y0, x1, y1]);
+        let [red, green, blue, _] = color.map(|part| part as u32);
+        Some(solid.then_some(Color(0xff00_0000 | red << 16 | green << 8 | blue)))
     }
 
     /// Room for `size` texels in this part's patch texture: where they go in it, and where in
@@ -738,9 +860,10 @@ fn premultiply_pixel(c: u32, cover: u32) -> u32 {
     if a == 0 {
         return 0;
     }
-    let rb = ((c & 0x00ff_00ff) * a + 0x007f_007f) / 255;
+    let r = (((c >> 16) & 0xff) * a + 127) / 255;
     let g = (((c >> 8) & 0xff) * a + 127) / 255;
-    (a << 24) | (rb & 0x00ff_00ff) | (g << 8)
+    let b = ((c & 0xff) * a + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
 }
 
 /// Premultiplies straight-alpha `0xAARRGGBB` `src` pixels into `dst`, applying rounded-corner
@@ -1351,5 +1474,37 @@ pub(crate) mod tests {
         assert_eq!(Drawing::chosen(true, false, Some("GPU")), Drawing::Always);
         assert_eq!(Drawing::chosen(false, true, Some("cpu")), Drawing::Never);
         assert!(Drawing::Large.takes([0, 0, 800, 600]) && !Drawing::Large.takes([0, 0, 300, 40]));
+    }
+
+    #[test]
+    fn cache_pressure_triggers_past_80_percent_and_reset_cache_clears_state() {
+        let mut list = DrawList::default();
+        list.begin([200, 200]);
+        assert!(!list.cache_pressure(), "empty cache has no pressure");
+        // Fill cache shelves past 80% of SIDE (2048 * 4 / 5 = 1638) using 2048x256 strips.
+        let mut key = 1u64;
+        while !list.cache_pressure() {
+            assert!(list.kept(key, [SIDE, 256]).is_some());
+            key += 1;
+        }
+        assert!(list.cache_room.y > SIDE * 4 / 5);
+        assert!(!list.cache.is_empty());
+        list.reset_cache();
+        assert!(!list.cache_pressure(), "reset_cache clears pressure");
+        assert!(list.cache.is_empty() && list.extents.is_empty() && list.cache_room.y == 0);
+        // Subsequent allocations succeed from the top of the cache texture again.
+        let (at, fresh) = list.kept(1, [32, 32]).expect("cache accepts fresh entries after reset");
+        assert_eq!(([at[0], at[1]], fresh.is_some()), ([0, 0], true));
+    }
+
+    #[test]
+    fn premultiply_pixel_keeps_channels_isolated() {
+        assert_eq!(premultiply_pixel(0x80ff_0000, 255), 0x8080_0000, "translucent red must not leak into blue");
+        assert_eq!(premultiply_pixel(0x7f01_0000, 255), 0x7f00_0000, "small red must not leak into blue");
+        assert_eq!(premultiply_pixel(0x8000_ff00, 255), 0x8000_8000);
+        assert_eq!(premultiply_pixel(0x8000_00ff, 255), 0x8000_0080);
+        assert_eq!(premultiply_pixel(0xffff_0000, 128), 0x8080_0000);
+        assert_eq!(premultiply_pixel(0x00ff_ffff, 255), 0);
+        assert_eq!(premultiply_pixel(0xffff_8040, 255), 0xffff_8040);
     }
 }

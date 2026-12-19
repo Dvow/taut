@@ -9,7 +9,7 @@
 //!   being how much of each channel is covered. Everything else blends as premultiplied
 //!   colour over what is there.
 use crate::color::Color;
-use crate::gpu_draw::{DrawList, Fast, SHADING, SIDE};
+use crate::gpu_draw::{AsciiFont, DrawList, Fast, SHADING, SIDE};
 #[cfg(feature = "video")]
 use crate::gpu_frames::ImportedFrames;
 #[cfg(feature = "video")]
@@ -26,10 +26,25 @@ use std::ptr::{null, null_mut};
 #[cfg(feature = "video")]
 use std::sync::Arc;
 
+/// Win32 `ABC` glyph width structure filled by `GetCharABCWidthsW`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Abc {
+    a: i32,
+    b: u32,
+    c: i32,
+}
+
+/// Horizontal and vertical padding (in pixels) around a rasterized ASCII glyph box for
+/// ClearType subpixel fringes and vertical hinting.
+const FRINGE_X: i32 = 3;
+const FRINGE_Y: i32 = 2;
+
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn GetTextExtentPoint32W(dc: HANDLE, text: *const u16, length: i32, size: *mut [i32; 2]) -> i32;
     fn GetTextExtentPointI(dc: HANDLE, glyphs: *const u16, length: i32, size: *mut [i32; 2]) -> i32;
+    fn GetCharABCWidthsW(dc: HANDLE, first: u32, last: u32, abc: *mut Abc) -> i32;
 }
 
 /// `D3DCompile`, as d3dcompiler.h declares it.
@@ -417,12 +432,16 @@ pub(crate) struct Strip {
 }
 
 /// A line of text in GDI's `handle` (`font` at `px` pixels), as UTF-16 units or (`true`)
-/// glyphs, its top left at `at` in window pixels, recorded as a run, drawn by GDI into the strip once and kept. On a solid colour
-/// (`DrawList::run_on`) it is drawn on that colour: the pixels GDI gives the CPU. On anything
-/// else (`DrawList::run`), black on white for dark ink, white on black for light, each channel's
-/// distance from the background being how much it covers: GDI's contrast is then lost.
+/// glyphs, its top left at `at` in window pixels, recorded as a run, drawn by GDI into the strip once and kept. Printable ASCII runs use a per-glyph ClearType atlas fast path when dual-source
+/// blending is available (`!list.no_runs`), avoiding whole-line GDI thrashing. On a solid colour
+/// (`DrawList::run_on`) non-ASCII/shaped runs are drawn on that colour: the pixels GDI gives the
+/// CPU. On anything else (`DrawList::run`), black on white for dark ink, white on black for light,
+/// each channel's distance from the background being how much it covers.
 #[allow(clippy::too_many_arguments)] // (What GDI's own drawing takes, and the list.)
 pub(crate) fn run(list: &mut DrawList, strip: &Strip, handle: HANDLE, font: Font, px: i32, (units, glyphs): (&[u16], bool), at: [i32; 2], ink: Color, clip: [i32; 4]) {
+    if !glyphs && !units.is_empty() && !list.no_runs && units.iter().all(|&u| (0x20..=0x7e).contains(&u)) && run_ascii(list, strip, handle, font, px, units, at, ink, clip) {
+        return;
+    }
     let mut size = [0i32; 2];
     // SAFETY: the strip's DC is alive; the font is a live GDI font; the text is as long as said.
     unsafe {
@@ -463,12 +482,175 @@ pub(crate) fn run(list: &mut DrawList, strip: &Strip, handle: HANDLE, font: Font
     list.run(hash.finish(), corner, whole, ink, clip, |texels| drawn(strip, handle, (units, glyphs), pad, whole, how, texels));
 }
 
+/// Queries GDI cell height and `ABC` widths for printable ASCII (`0x20..=0x7e`) of `handle`.
+/// Returns `None` for non-TrueType fonts or fonts taller than the cache texture.
+fn load_ascii_font(dc: HANDLE, handle: HANDLE, font: Font, px: i32) -> Option<AsciiFont> {
+    let (mut size, mut abcs, space) = ([0i32; 2], [Abc::default(); 95], [0x20u16]);
+    // SAFETY: `dc` and `handle` are live GDI objects; `abcs` holds all 95 entries (`0x20..=0x7e`).
+    let ok = unsafe {
+        SelectObject(dc, handle);
+        GetTextExtentPoint32W(dc, space.as_ptr(), 1, &mut size) != 0 && GetCharABCWidthsW(dc, 0x20, 0x7e, abcs.as_mut_ptr()) != 0
+    };
+    if !ok || size[1] <= 0 || size[1] + 2 * FRINGE_Y > SIDE {
+        return None;
+    }
+    let (mut glyphs, mut max_left, mut max_right) = ([[0i32; 3]; 95], FRINGE_X, FRINGE_X);
+    for (slot, abc) in glyphs.iter_mut().zip(abcs) {
+        let (a, b, adv) = (abc.a, abc.b as i32, abc.a + abc.b as i32 + abc.c);
+        *slot = [a, b, adv];
+        max_left = max_left.max(FRINGE_X - a);
+        max_right = max_right.max(a + b + FRINGE_X - adv);
+    }
+    Some(AsciiFont { key: (handle, font.face, px), height: size[1], max_left, max_right, glyphs })
+}
+
+/// Per-glyph ClearType GPU atlas fast path for printable ASCII (`0x20..=0x7e`). Each unique glyph
+/// is rasterized by GDI once into the persistent cache texture and blended per channel via `RUN`;
+/// spaces advance the pen without emitting a quad. Returns `false` if the font has no TrueType ABC
+/// widths so the caller falls back to the whole-run path.
+#[allow(clippy::too_many_arguments)]
+fn run_ascii(list: &mut DrawList, strip: &Strip, handle: HANDLE, font: Font, px: i32, units: &[u16], at: [i32; 2], ink: Color, clip: [i32; 4]) -> bool {
+    let Some(font_idx) = list.ascii_font((handle, font.face, px), || load_ascii_font(strip.dc, handle, font, px)) else {
+        return false;
+    };
+    let (height, max_left, max_right, line_w) = {
+        let metrics = list.ascii_metrics(font_idx);
+        let line_w = units.iter().map(|&u| metrics.glyphs[(u - 0x20) as usize][2]).sum::<i32>();
+        (metrics.height, metrics.max_left, metrics.max_right, line_w)
+    };
+    if at[1] - FRINGE_Y >= clip[3] || at[1] + height + FRINGE_Y <= clip[1] || at[0] - max_left >= clip[2] || at[0] + line_w + max_right <= clip[0] {
+        return true;
+    }
+    if strip.pixels.is_null() || strip.width <= 0 || strip.rows <= 0 {
+        list.failed = true;
+        return true;
+    }
+    let ink = Color(ink.0 | 0xff00_0000);
+    let line_shown = [at[0].max(clip[0]), at[1].max(clip[1]), (at[0] + line_w).min(clip[2]), (at[1] + height).min(clip[3])];
+    let mid_y = (at[1] + height / 2).clamp(clip[1], clip[3]);
+    let probe = [line_shown[0], mid_y, line_shown[2], (mid_y + 1).min(clip[3])];
+    let under = (probe[0] < probe[2] && probe[1] < probe[3]).then(|| list.solid_under(probe)).flatten();
+    let (base, bg, fg) = glyph_style(font, px, ink, under);
+    let (mut i, mut pen, mut drew) = (0, at[0], false);
+    while i < units.len() {
+        let [_, b, adv] = list.ascii_metrics(font_idx).glyphs[(units[i] - 0x20) as usize];
+        if units[i] == 0x20 || b <= 0 {
+            (i, pen) = (i + 1, pen + adv);
+            continue;
+        }
+        let pen_start = pen;
+        let (end, next_pen, left, right) = ascii_cluster(list.ascii_metrics(font_idx), units, i, pen);
+        let (x, w, cluster) = (left - FRINGE_X, right - left + 2 * FRINGE_X, &units[i..end]);
+        (i, pen) = (end, next_pen);
+        if x + w <= clip[0] || x >= clip[2] {
+            continue;
+        }
+        let (pad, size) = ([pen_start - x, FRINGE_Y], [w, height + 2 * FRINGE_Y]);
+        list.glyph_run(cluster_key(base, cluster), [x, at[1] - FRINGE_Y], size, ink, clip, |texels| drawn_glyph(strip, handle, cluster, pad, size, bg, fg, texels));
+        drew = true;
+        if list.failed {
+            return true;
+        }
+    }
+    if drew {
+        list.cover_box(line_shown);
+    }
+    true
+}
+
+/// Extends an ASCII glyph cluster starting at `units[start]` (at `pen`) across any following
+/// non-space glyphs whose black box overlaps the current cluster's black box (`next_left < right`),
+/// so ClearType subpixel filtering on touching pairs (e.g. `"xt"`, italics) matches GDI `TextOutW`.
+#[inline]
+fn ascii_cluster(metrics: &AsciiFont, units: &[u16], start: usize, mut pen: i32) -> (usize, i32, i32, i32) {
+    let [a, b, adv] = metrics.glyphs[(units[start] - 0x20) as usize];
+    let (mut left, mut right, mut end) = (pen + a, pen + a + b, start + 1);
+    pen += adv;
+    while end < units.len() && units[end] != 0x20 {
+        let [na, nb, nadv] = metrics.glyphs[(units[end] - 0x20) as usize];
+        let (nl, nr) = (pen + na, pen + na + nb);
+        if nb <= 0 || nl >= right || nr.max(right) - nl.min(left) + 2 * FRINGE_X > SIDE {
+            break;
+        }
+        (left, right, pen, end) = (left.min(nl), right.max(nr), pen + nadv, end + 1);
+    }
+    (end, pen, left, right)
+}
+
+/// Cache key for a single ASCII glyph or an overlapping glyph cluster, extending `base`.
+#[inline]
+fn cluster_key(mut hash: Fast, cluster: &[u16]) -> u64 {
+    if cluster.len() == 1 {
+        hash.write_u64(cluster[0] as u64);
+        return hash.finish();
+    }
+    hash.write_u64(0x8000_0000 | cluster.len() as u64);
+    cluster.iter().for_each(|&u| hash.write_u64(u as u64));
+    hash.finish()
+}
+
+/// Base hash and GDI `(bg, fg)` rasterization colours for one ASCII glyph line: exact ClearType
+/// contrast on solid `under`, or black-on-white / white-on-black coverage otherwise.
+#[inline]
+fn glyph_style(font: Font, px: i32, ink: Color, under: Option<Color>) -> (Fast, Color, Color) {
+    if let Some(under) = under {
+        let text = (ink.0 >> 16 & 0xff) | (ink.0 & 0xff00) | (ink.0 & 0xff) << 16;
+        let mut base = Fast(0x676c_6f6e);
+        (font.face, px, under.0, text).hash(&mut base);
+        return (base, under, ink);
+    }
+    let dark = (ink.0 >> 16 & 255) * 299 + (ink.0 >> 8 & 255) * 587 + (ink.0 & 255) * 114 < 128_000;
+    let mut base = Fast(0x676c_7970);
+    (font.face, px, dark).hash(&mut base);
+    let (bg, fg) = if dark { (Color(0xffff_ffff), Color(0xff00_0000)) } else { (Color(0xff00_0000), Color(0xffff_ffff)) };
+    (base, bg, fg)
+}
+
+/// Per-channel effective coverage (`0..=255`) so dual-source blending `fg` over `bg` reproduces
+/// GDI's ClearType gamma-corrected `out`.
+#[inline]
+fn channel_cover(out: u32, bg: u32, fg: u32) -> u32 {
+    if fg == bg || out == bg {
+        return 0;
+    }
+    let (num, den) = if fg > bg { (out as i32 - bg as i32, (fg - bg) as i32) } else { (bg as i32 - out as i32, (bg - fg) as i32) };
+    if num <= 0 {
+        return 0;
+    }
+    ((num * 255 + den / 2) / den).min(255) as u32
+}
+
+/// Rasterizes one ASCII glyph or overlapping glyph cluster by GDI in `fg` on `bg` and extracts its
+/// per-channel effective ClearType coverage into `texels`.
+#[allow(clippy::too_many_arguments)]
+fn drawn_glyph(strip: &Strip, handle: HANDLE, cluster: &[u16], pad: [i32; 2], whole: [i32; 2], bg: Color, fg: Color, texels: &mut [u32]) {
+    let text = (fg.0 >> 16 & 0xff) | (fg.0 & 0xff00) | (fg.0 & 0xff) << 16;
+    let (bg_rgb, bg_r, bg_g, bg_b) = (bg.0 & 0x00ff_ffff, bg.0 >> 16 & 255, bg.0 >> 8 & 255, bg.0 & 255);
+    let (fg_r, fg_g, fg_b) = (fg.0 >> 16 & 255, fg.0 >> 8 & 255, fg.0 & 255);
+    drawn_with(strip, handle, (cluster, false), pad, whole, bg.0, text, texels, |pixel| {
+        if pixel & 0x00ff_ffff == bg_rgb {
+            return 0;
+        }
+        let r = channel_cover(pixel >> 16 & 255, bg_r, fg_r);
+        let g = channel_cover(pixel >> 8 & 255, bg_g, fg_g);
+        let b = channel_cover(pixel & 255, bg_b, fg_b);
+        r << 16 | g << 8 | b
+    });
+}
+
 /// Has GDI draw `units` (glyphs, where so marked) in `handle`, `pad` in from the top left, on a
 /// background `whole` big; and reads the pixels back into `texels`. `how` is the background,
 /// the text's colour, and what each pixel is xor-ed and or-ed with. A run larger than the strip
 /// is drawn a strip-sized tile at a time.
 fn drawn(strip: &Strip, handle: HANDLE, (units, glyphs): (&[u16], bool), pad: [i32; 2], whole: [i32; 2], how: [u32; 4], texels: &mut [u32]) {
-    let ([wide, high], [background, text, flip, set]) = (whole.map(|side| side as usize), how);
+    let [background, text, flip, set] = how;
+    drawn_with(strip, handle, (units, glyphs), pad, whole, background, text, texels, |pixel| ((pixel ^ flip) & 0x00ff_ffff) | set);
+}
+
+/// Shared tiled GDI rasterizer into `strip`, converting each pixel with `convert` into `texels`.
+#[allow(clippy::too_many_arguments)]
+fn drawn_with(strip: &Strip, handle: HANDLE, (units, glyphs): (&[u16], bool), pad: [i32; 2], whole: [i32; 2], background: u32, text: u32, texels: &mut [u32], convert: impl Fn(u32) -> u32) {
+    let [wide, high] = whole.map(|side| side as usize);
     let [tile_wide, tile_high] = [strip.width as usize, strip.rows as usize];
     // SAFETY: the strip holds `rows` rows of `width` pixels; nothing else uses them now.
     let pixels = unsafe { std::slice::from_raw_parts_mut(strip.pixels, tile_wide * tile_high) };
@@ -492,7 +674,7 @@ fn drawn(strip: &Strip, handle: HANDLE, (units, glyphs): (&[u16], bool), pad: [i
             GdiFlush();
         }
         let rows = pixels.chunks_exact(tile_wide).zip(texels[top * wide..].chunks_exact_mut(wide)).take(h);
-        rows.for_each(|(row, texels)| texels[left..left + w].iter_mut().zip(row).for_each(|(texel, pixel)| *texel = ((pixel ^ flip) & 0x00ff_ffff) | set));
+        rows.for_each(|(row, texels)| texels[left..left + w].iter_mut().zip(row).for_each(|(texel, pixel)| *texel = convert(*pixel)));
     }
 }
 
@@ -575,6 +757,146 @@ pub(crate) mod tests {
             assert!(!list.failed && list.quads.iter().any(|quad| matches!(quad.rows[5][0], crate::gpu_draw::PATCH | crate::gpu_draw::KEPT)), "the layer laid by the GPU");
             let gpu = drawn(device, context, &mut pipeline, &list, scene.size, &scene.under);
             compare(&scene, &gpu, &format!("Direct3D 11 (WARP), a kept layer, at {scale}"));
+        }
+        unsafe { [context, device].into_iter().for_each(|object| release(object)) };
+    }
+
+    /// Creates a real GDI memory DC, top-down 32-bit DIB section, and ClearType font for tests.
+    fn test_gdi(face: &str, px: i32, width: i32, rows: i32) -> (Strip, HANDLE, HANDLE) {
+        use crate::windows::sys::{BITMAPINFO, CreateCompatibleDC, CreateDIBSection, CreateFontW};
+        let mut name: Vec<u16> = face.encode_utf16().collect();
+        name.push(0);
+        let info = BITMAPINFO { size: 40, width, height: -rows, planes: 1, bits: 32, ..BITMAPINFO::default() };
+        let mut pixels = null_mut();
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            let dib = CreateDIBSection(dc, &info, 0, &mut pixels, 0, 0);
+            SelectObject(dc, dib);
+            let font = CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, name.as_ptr());
+            assert!(dc != 0 && dib != 0 && font != 0 && !pixels.is_null());
+            (Strip { dc, pixels, width, rows }, dib, font)
+        }
+    }
+
+    fn free_gdi(strip: Strip, dib: HANDLE, font: HANDLE) {
+        use crate::windows::sys::{DeleteDC, DeleteObject};
+        unsafe {
+            DeleteDC(strip.dc);
+            DeleteObject(dib);
+            DeleteObject(font);
+        }
+    }
+
+    #[test]
+    fn ascii_per_glyph_caches_once_and_uploads_zero_on_lines_100_to_200() {
+        let (strip, dib, handle) = test_gdi("Consolas", 16, 512, 64);
+        let mut list = DrawList::default();
+        let font = Font::new(16.0).mono();
+        let clip = [0, 0, 1920, 2400];
+        let bg = Color::rgb(0x1e1e1e);
+        let fg = Color::rgb(0xd4d4d4);
+        // Warm up with 100 unique ASCII lines covering all printable characters used later.
+        list.begin([1920, 2400]);
+        list.rect(crate::geom::rect(0.0, 0.0, 1920.0, 2400.0), bg, 1.0, clip);
+        let alphabet: Vec<u16> = (0x20u16..=0x7eu16).collect();
+        run(&mut list, &strip, handle, font, 16, (&alphabet, false), [8, 4], fg, clip);
+        for i in 0..100 {
+            let line = format!("line {i:03}: fn compute_value(x: i32) -> i32 {{ x * 2 + {i} }}");
+            let units: Vec<u16> = line.encode_utf16().collect();
+            run(&mut list, &strip, handle, font, 16, (&units, false), [8, 24 + i * 20], fg, clip);
+        }
+        assert!(!list.failed, "warmup must succeed on GPU");
+        assert!(!list.uploads.is_empty(), "warmup uploads the cached glyphs once");
+        assert!(list.uploads.len() <= 95, "at most 95 printable ASCII glyphs uploaded, got {}", list.uploads.len());
+        // Next frame: 100 brand-new unique ASCII lines (100..200) must upload 0 bytes!
+        list.begin([1920, 2400]);
+        list.rect(crate::geom::rect(0.0, 0.0, 1920.0, 2400.0), bg, 1.0, clip);
+        for i in 100..200 {
+            let line = format!("line {i:03}: let result_{i} = compute_value({i}) + 42; // unique #{i}");
+            let units: Vec<u16> = line.encode_utf16().collect();
+            run(&mut list, &strip, handle, font, 16, (&units, false), [8, 4 + (i - 100) * 20], fg, clip);
+        }
+        assert!(!list.failed, "cached lines must succeed on GPU");
+        assert!(list.uploads.is_empty(), "lines 100..200 must upload 0 glyphs, got {}", list.uploads.len());
+        assert!(list.staging.is_empty(), "lines 100..200 must stage 0 bytes, got {}", list.staging.len());
+        assert!(list.quads.len() > 2000, "lines 100..200 must emit per-glyph quads (got {})", list.quads.len());
+        // Verify solid_under still finds the background after thousands of glyph quads.
+        assert_eq!(list.solid_under([8, 2200, 100, 2216]), Some(bg));
+        // Also verify non-solid background path (no background rect) uploads 0 bytes on lines 100..200.
+        list.begin([1920, 2400]);
+        run(&mut list, &strip, handle, font, 16, (&alphabet, false), [8, 4], fg, clip);
+        for i in 0..100 {
+            let line = format!("non-solid line {i:03}: x = {i} * 3 + 7;");
+            let units: Vec<u16> = line.encode_utf16().collect();
+            run(&mut list, &strip, handle, font, 16, (&units, false), [8, 24 + i * 20], fg, clip);
+        }
+        assert!(!list.failed && list.uploads.len() <= 95);
+        list.begin([1920, 2400]);
+        for i in 100..200 {
+            let line = format!("non-solid unique {i:03}: y = {i} + 99; // cached");
+            let units: Vec<u16> = line.encode_utf16().collect();
+            run(&mut list, &strip, handle, font, 16, (&units, false), [8, 4 + (i - 100) * 20], fg, clip);
+        }
+        assert!(!list.failed && list.uploads.is_empty() && list.staging.is_empty());
+        free_gdi(strip, dib, handle);
+    }
+
+    #[test]
+    fn ascii_per_glyph_matches_cpu_gdi_within_tolerance() {
+        let (device, context) = warp();
+        let mut pipeline = Pipeline::new(device).expect("pipeline");
+        let (w, h) = (320, 120);
+        let clip = [0, 0, w, h];
+        for (face_name, font, px, bg, fg, sample) in [
+            ("Segoe UI", Font::new(13.0), 13, Color::rgb(0x0f1115), Color::rgb(0xe6e8ee), "Pressed 0 times"),
+            ("Segoe UI", Font::new(13.0), 13, Color::rgb(0x1b1f2a), Color::rgb(0xe6e8ee), "Press"),
+            ("Segoe UI", Font::new(13.0), 13, Color::rgb(0x151821), Color::rgb(0xe6e8ee), "Typed text"),
+            ("Segoe UI", Font::new(14.0), 14, Color::rgb(0xf4f1ea), Color::rgb(0x18181b), "Pressed 0 times  Press  Typed text"),
+            ("Consolas", Font::new(14.0).mono(), 14, Color::rgb(0x1e1e1e), Color::rgb(0xd4d4d4), "fn main() { let x = 42; }"),
+        ] {
+            let (strip, dib, handle) = test_gdi(face_name, px, w, h);
+            let units: Vec<u16> = sample.encode_utf16().collect();
+            let mut list = DrawList::default();
+            list.begin([w, h]);
+            list.rect(crate::geom::rect(0.0, 0.0, w as f32, h as f32), bg, 1.0, clip);
+            run(&mut list, &strip, handle, font, px, (&units, false), [12, 20], fg, clip);
+            assert!(!list.failed);
+            let under = vec![bg.0; (w * h) as usize];
+            let gpu = drawn(device, context, &mut pipeline, &list, [w, h], &under);
+            // CPU GDI reference via TextOutW directly into the strip.
+            let cpu = unsafe {
+                let pixels = std::slice::from_raw_parts_mut(strip.pixels, (w * h) as usize);
+                pixels.fill(bg.0);
+                let text = (fg.0 >> 16 & 0xff) | (fg.0 & 0xff00) | (fg.0 & 0xff) << 16;
+                SelectObject(strip.dc, handle);
+                SetBkMode(strip.dc, 1);
+                SetTextColor(strip.dc, text);
+                crate::windows::sys::TextOutW(strip.dc, 12, 20, units.as_ptr(), units.len() as i32);
+                GdiFlush();
+                pixels.to_vec()
+            };
+            let off = |a: u32, b: u32| [16, 8, 0].map(|s| (a >> s & 255).abs_diff(b >> s & 255)).into_iter().max().unwrap_or(0);
+            let mut most = 0;
+            let mut worst = (0, 0, 0u32, 0u32);
+            for (i, (&c, &g)) in cpu.iter().zip(&gpu).enumerate() {
+                let d = off(c, g);
+                if d > most {
+                    most = d;
+                    worst = (i % w as usize, i / w as usize, c, g);
+                }
+            }
+            free_gdi(strip, dib, handle);
+            assert!(
+                most <= crate::gpu_draw::tests::TOLERANCE,
+                "{face_name} bg={:06x} fg={:06x}: max diff {most} > {} at ({}, {}) cpu={:08x} gpu={:08x}",
+                bg.0 & 0xffffff,
+                fg.0 & 0xffffff,
+                crate::gpu_draw::tests::TOLERANCE,
+                worst.0,
+                worst.1,
+                worst.2,
+                worst.3,
+            );
         }
         unsafe { [context, device].into_iter().for_each(|object| release(object)) };
     }

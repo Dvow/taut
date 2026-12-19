@@ -42,7 +42,7 @@ use std::ffi::{CStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The Windows functions this library calls, declared here.
 #[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
@@ -230,6 +230,46 @@ pub(crate) mod sys {
         pub work: RECT,
         pub flags: u32,
     }
+    /// `MONITORINFOEXW`: `MONITORINFO` followed by the display device name (`CCHDEVICENAME` = 32).
+    #[repr(C)]
+    pub struct MONITORINFOEXW {
+        pub base: MONITORINFO,
+        pub device: [u16; 32],
+    }
+    /// `DEVMODEW`: display mode settings filled by `EnumDisplaySettingsW`.
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct DEVMODEW {
+        pub device_name: [u16; 32],
+        pub spec_version: u16,
+        pub driver_version: u16,
+        pub size: u16,
+        pub driver_extra: u16,
+        pub fields: u32,
+        pub position: POINT,
+        pub display_orientation: u32,
+        pub display_fixed_output: u32,
+        pub color: i16,
+        pub duplex: i16,
+        pub y_resolution: i16,
+        pub tt_option: i16,
+        pub collate: i16,
+        pub form_name: [u16; 32],
+        pub log_pixels: u16,
+        pub bits_per_pel: u32,
+        pub pels_width: u32,
+        pub pels_height: u32,
+        pub display_flags: u32,
+        pub display_frequency: u32,
+        pub icm_method: u32,
+        pub icm_intent: u32,
+        pub media_type: u32,
+        pub dither_type: u32,
+        pub reserved1: u32,
+        pub reserved2: u32,
+        pub panning_width: u32,
+        pub panning_height: u32,
+    }
     /// `IDataObject`: a pointer to its vtable.
     #[repr(C)]
     pub struct IDataObject {
@@ -258,6 +298,9 @@ pub(crate) mod sys {
         pub fn GetLocalTime(time: *mut [u16; 8]);
         pub fn GetLogicalDrives() -> u32;
         pub fn SetThreadErrorMode(mode: u32, was: *mut u32) -> i32;
+        pub fn SetWaitableTimer(timer: HANDLE, due_time: *const i64, period: i32, completion: usize, arg: *mut core::ffi::c_void, resume: i32) -> i32;
+        pub fn CancelWaitableTimer(timer: HANDLE) -> i32;
+        pub fn CloseHandle(handle: usize) -> i32;
     }
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -279,6 +322,8 @@ pub(crate) mod sys {
         pub fn DestroyWindow(hwnd: HANDLE) -> i32;
         pub fn DefWindowProcW(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> isize;
         pub fn GetMessageW(msg: *mut MSG, hwnd: HANDLE, min: u32, max: u32) -> i32;
+        pub fn PeekMessageW(msg: *mut MSG, hwnd: HANDLE, min: u32, max: u32, how: u32) -> i32;
+        pub fn MsgWaitForMultipleObjectsEx(count: u32, handles: *const HANDLE, millis: u32, wake_mask: u32, flags: u32) -> u32;
         pub fn TranslateMessage(msg: *const MSG) -> i32;
         pub fn DispatchMessageW(msg: *const MSG) -> isize;
         pub fn PostQuitMessage(code: i32);
@@ -298,6 +343,7 @@ pub(crate) mod sys {
         pub fn GetWindowPlacement(hwnd: HANDLE, place: *mut [i32; 11]) -> i32;
         pub fn SetWindowPlacement(hwnd: HANDLE, place: *const [i32; 11]) -> i32;
         pub fn GetMonitorInfoW(screen: HANDLE, info: *mut MONITORINFO) -> i32;
+        pub fn EnumDisplaySettingsW(device: *const u16, mode: u32, settings: *mut DEVMODEW) -> i32;
         pub fn EnumDisplayMonitors(dc: HANDLE, clip: *const RECT, each: unsafe extern "system" fn(HANDLE, HANDLE, *mut RECT, isize) -> i32, with: isize) -> i32;
         pub fn EnableWindow(hwnd: HANDLE, on: i32) -> i32;
         pub fn ShutdownBlockReasonCreate(hwnd: HANDLE, why: *const u16) -> i32;
@@ -447,6 +493,7 @@ const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
+const WM_QUIT: u32 = 0x0012;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_GETMINMAXINFO: u32 = 0x0024;
@@ -492,6 +539,15 @@ const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 /// A frameless, non-resizable window's style: `WS_POPUP` (0x8000_0000), minimizable, with a
 /// system menu.
 const WS_PLAIN: u32 = 0x800A_0000;
+/// `MsgWaitForMultipleObjectsEx` wake mask (`QS_ALLINPUT`) and flag (`MWMO_INPUTAVAILABLE`).
+const QS_ALLINPUT: u32 = 0x04FF;
+const MWMO_INPUTAVAILABLE: u32 = 0x0004;
+/// `CreateWaitableTimerExW` high-resolution flag (Windows 10 1803+) and full timer access.
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+/// Wakes shorter than this use the high-resolution waitable timer instead of `SetTimer`'s
+/// 15.6 ms kernel tick.
+const HIGH_RES_THRESHOLD: Duration = Duration::from_millis(25);
 
 pub(crate) fn wide(text: &str) -> Vec<u16> {
     let mut units = Vec::with_capacity(text.len() + 1);
@@ -1386,6 +1442,9 @@ struct Open {
     hwnd: HANDLE,
     /// The interface's id for a second window. (The first is the interface itself.)
     id: Id,
+    /// The monitor this window was last seen on, to detect monitor moves without re-querying
+    /// `EnumDisplaySettingsW` on every pixel of drag.
+    monitor: HANDLE,
     scale: f32,
     /// Client width in pixels.
     wide: i32,
@@ -1601,6 +1660,101 @@ fn styles_of(hwnd: HANDLE) -> Option<[u32; 2]> {
     unsafe { (GetWindowLongPtrW(hwnd, 0) == 0).then(|| [GetWindowLongPtrW(hwnd, -16) as u32, GetWindowLongPtrW(hwnd, -20) as u32]) }
 }
 
+/// The refresh rate in Hz of `screen`, or 60 Hz if Windows reports none (or an implausible
+/// value, such as 0 or 1 on a virtual or remote display).
+fn screen_refresh_hz(screen: HANDLE) -> f32 {
+    if screen == 0 {
+        return 60.0;
+    }
+    let mut info = MONITORINFOEXW { base: MONITORINFO { size: size_of::<MONITORINFOEXW>() as u32, all: RECT::default(), work: RECT::default(), flags: 0 }, device: [0; 32] };
+    let mut mode = DEVMODEW { size: size_of::<DEVMODEW>() as u16, ..DEVMODEW::default() };
+    // SAFETY: `info.base.size` tells `GetMonitorInfoW` it is a `MONITORINFOEXW`;
+    // `EnumDisplaySettingsW` (`ENUM_CURRENT_SETTINGS`, `u32::MAX`) reads the null-terminated
+    // device name and fills `mode`.
+    let ok = unsafe { GetMonitorInfoW(screen, (&raw mut info).cast()) != 0 && EnumDisplaySettingsW(info.device.as_ptr(), u32::MAX, &mut mode) != 0 };
+    if ok && (30..=360).contains(&mode.display_frequency) { mode.display_frequency as f32 } else { 60.0 }
+}
+
+/// The refresh rate in Hz of the display `hwnd` is mostly on, or 60 Hz if unavailable.
+fn monitor_refresh_hz(hwnd: HANDLE) -> f32 {
+    // SAFETY: `MONITOR_DEFAULTTONEAREST` (2) returns the monitor `hwnd` is mostly on.
+    screen_refresh_hz(unsafe { MonitorFromWindow(hwnd, 2) })
+}
+
+/// Converts a wait duration to Win32 relative `SetWaitableTimer` 100 ns units (negative, at
+/// least -1 so a zero wait still arms as a relative due time).
+fn due_time_100ns(wait: Duration) -> i64 {
+    -((wait.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64)
+}
+
+/// High-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for sub-25 ms
+/// animation wakes, bypassing `SetTimer`'s 15.6 ms kernel tick quantization. Created lazily on
+/// the first short wake and closed when the window state is dropped.
+#[derive(Default)]
+struct HighResTimer {
+    /// `None` before the first attempt; `Some(0)` if unavailable; `Some(handle)` when live.
+    handle: Option<HANDLE>,
+    armed: bool,
+}
+
+impl HighResTimer {
+    fn create() -> HANDLE {
+        type Make = unsafe extern "system" fn(*const core::ffi::c_void, *const u16, u32, u32) -> HANDLE;
+        let at = function_in(system_library("kernel32.dll"), c"CreateWaitableTimerExW");
+        if at == 0 {
+            return 0;
+        }
+        // SAFETY: `CreateWaitableTimerExW` in `kernel32.dll` has this exact signature. Try
+        // the Windows 10 1803+ high-resolution flag first, then fall back to a regular
+        // waitable timer.
+        unsafe {
+            let make = std::mem::transmute::<usize, Make>(at);
+            let high = make(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if high != 0 { high } else { make(std::ptr::null(), std::ptr::null(), 0, TIMER_ALL_ACCESS) }
+        }
+    }
+
+    /// Arms the waitable timer for `wait` (relative), returning whether it was armed.
+    fn arm(&mut self, wait: Duration) -> bool {
+        let handle = *self.handle.get_or_insert_with(Self::create);
+        if handle == 0 {
+            return false;
+        }
+        let due = due_time_100ns(wait);
+        // SAFETY: `handle` is a live waitable timer owned by `self`; `SetWaitableTimer` resets
+        // any prior signaled state to nonsignaled and arms it for `due`.
+        let ok = unsafe { SetWaitableTimer(handle, &due, 0, 0, std::ptr::null_mut(), 0) != 0 };
+        self.armed = ok;
+        ACTIVE_TIMER.set(if ok { handle } else { 0 });
+        ok
+    }
+
+    /// Cancels the waitable timer if armed and clears the message loop's active timer handle.
+    fn disarm(&mut self) {
+        let handle = self.handle.unwrap_or(0);
+        if handle != 0 && ACTIVE_TIMER.get() == handle {
+            ACTIVE_TIMER.set(0);
+        }
+        if std::mem::replace(&mut self.armed, false) && handle != 0 {
+            // SAFETY: `handle` is a live waitable timer owned by `self`.
+            unsafe { CancelWaitableTimer(handle) };
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        let handle = self.handle.unwrap_or(0);
+        if handle != 0 {
+            if ACTIVE_TIMER.get() == handle {
+                ACTIVE_TIMER.set(0);
+            }
+            // SAFETY: `handle` was created by `CreateWaitableTimerExW` and is owned here alone.
+            unsafe { CloseHandle(handle as usize) };
+        }
+    }
+}
+
 /// The person's screens as Windows has them now, main one first.
 fn screens() -> Vec<Screen> {
     let mut found = Vec::new();
@@ -1739,6 +1893,7 @@ impl Open {
             let mut made = Open {
                 hwnd,
                 id,
+                monitor: MonitorFromWindow(hwnd, 2),
                 scale: dpi as f32 / 96.0,
                 wide: 0,
                 min_size,
@@ -2026,6 +2181,8 @@ struct State {
     start: Instant,
     /// Whether a timer is set to run the interface again.
     timer: bool,
+    /// High-resolution waitable timer for sub-25 ms animation wakes.
+    high_res: HighResTimer,
     /// Whether OLE (for drag and drop) is initialized for the windows; nothing while none has
     /// asked for drops.
     ole: Option<bool>,
@@ -2077,20 +2234,51 @@ impl State {
         if self.ui.listening && uia::nobody_left() {
             self.ui.set_screen_reader(false);
         }
-        // A blinking cursor or a due tooltip, in any window: the interface asks to run again
-        // later.
+        // A blinking cursor, animation frame, or due tooltip, in any window: the interface
+        // asks to run again later.
         let (first, wait) = (self.windows[0].hwnd, self.ui.wake_in());
-        // SAFETY: sets, moves or kills the one timer, the first window's.
-        match wait {
-            Some(wait) => _ = unsafe { SetTimer(first, 1, (wait.as_millis() as u32).max(1), 0) },
-            None if self.timer => _ = unsafe { KillTimer(first, 1) },
-            None => {}
-        }
-        self.timer = wait.is_some();
+        self.schedule_wake(first, wait);
         if self.ui.quitting() {
             // SAFETY: asks the first window to close, as its close button does.
             unsafe { PostMessageW(first, WM_CLOSE, 0, 0) };
         }
+    }
+
+    /// Arms or cancels the wake timer for `first`: a high-resolution waitable timer (with a
+    /// slightly later `SetTimer` fallback for modal loops) for waits under 25 ms, plain
+    /// `SetTimer` for longer waits, and both cancelled when idle.
+    fn schedule_wake(&mut self, first: HANDLE, wait: Option<Duration>) {
+        match wait {
+            Some(wait) if wait < HIGH_RES_THRESHOLD && self.high_res.arm(wait) => {
+                // Keep `SetTimer` slightly later as a fallback for Windows' own modal loops
+                // (resize/move, system menu, OLE drag) without firing ahead of the high-res
+                // timer during normal frames.
+                let fallback = (wait.as_millis() as u32).saturating_add(20);
+                // SAFETY: sets or resets timer 1 on the live first window.
+                unsafe { SetTimer(first, 1, fallback, 0) };
+            }
+            Some(wait) => {
+                self.high_res.disarm();
+                // SAFETY: sets or moves timer 1 on the live first window.
+                unsafe { SetTimer(first, 1, (wait.as_millis() as u32).max(1), 0) };
+            }
+            None if self.timer => {
+                self.high_res.disarm();
+                // SAFETY: kills timer 1 on the live first window.
+                unsafe { KillTimer(first, 1) };
+            }
+            None => self.high_res.disarm(),
+        }
+        self.timer = wait.is_some();
+    }
+
+    /// Updates window `at`'s display refresh rate from the monitor it currently lies on.
+    fn update_refresh_hz(&mut self, at: usize) {
+        // SAFETY: `MONITOR_DEFAULTTONEAREST` (2) returns the monitor the live window is mostly on.
+        let screen = unsafe { MonitorFromWindow(self.windows[at].hwnd, 2) };
+        self.windows[at].monitor = screen;
+        let hz = screen_refresh_hz(screen);
+        self.in_window(at, |ui, _| ui.set_refresh_hz(hz));
     }
 
     /// Does what a run left window `at`: places to redraw, a title, whether to accept drops
@@ -2218,6 +2406,7 @@ impl State {
         let how = if self.windows.iter().any(|window| window.hwnd == front) { 1 } else { 4 };
         let mut news = false;
         for at in kept..self.windows.len() {
+            self.update_refresh_hz(at);
             news |= self.fit(at) == Some(true);
             if shown {
                 // SAFETY: the new window is alive.
@@ -2239,9 +2428,17 @@ impl State {
                 // first, so Windows returns focus to it.
                 self.keep_blocked();
                 #[cfg(feature = "gpu")]
-                self.device.as_mut().map(crate::gpu_windows::Device::idle);
+                self.idle_gpu();
                 self.windows.remove(at).destroy();
             }
+        }
+    }
+
+    /// Waits for in-flight GPU work before tearing down a swapchain.
+    #[cfg(feature = "gpu")]
+    fn idle_gpu(&mut self) {
+        if let Some(device) = &mut self.device {
+            device.idle();
         }
     }
 
@@ -2351,6 +2548,9 @@ impl State {
     /// the app to hear.
     #[cold]
     fn screens_changed(&mut self) {
+        for at in 0..self.windows.len() {
+            self.update_refresh_hz(at);
+        }
         #[cfg(feature = "hdr")]
         self.follow_screens();
         if self.ui.set_screens(screens()) {
@@ -2569,6 +2769,12 @@ impl State {
     }
     /// Window `at` moved: its interface is told and runs, so its app hears.
     fn moved(&mut self, at: usize) {
+        // SAFETY: `MONITOR_DEFAULTTONEAREST` (2) returns the monitor the live window is mostly on.
+        let screen = unsafe { MonitorFromWindow(self.windows[at].hwnd, 2) };
+        if std::mem::replace(&mut self.windows[at].monitor, screen) != screen {
+            let hz = screen_refresh_hz(screen);
+            self.in_window(at, |ui, _| ui.set_refresh_hz(hz));
+        }
         if self.fit(at) == Some(true) {
             self.run();
         }
@@ -3131,6 +3337,8 @@ unsafe fn state_of<'a>(hwnd: HANDLE) -> Option<(&'a mut State, usize)> {
 thread_local! {
     /// Whether this thread is inside the handling of one of the windows' messages.
     static ANSWERING: Cell<bool> = const { Cell::new(false) };
+    /// The armed high-resolution waitable timer handle for this thread's message loop (0 if idle).
+    static ACTIVE_TIMER: Cell<HANDLE> = const { Cell::new(0) };
 }
 
 unsafe extern "system" fn window_proc(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> isize {
@@ -3261,6 +3469,7 @@ unsafe fn answer(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> Option<isize> {
             // SAFETY: `l` points at the place Windows suggests on the new screen.
             let to = unsafe { *(l as *const RECT) };
             unsafe { SetWindowPos(hwnd, 0, to.left, to.top, to.right - to.left, to.bottom - to.top, 0x0014) };
+            state.update_refresh_hz(at);
             state.resized(at);
         }
         // A second window's close button: the app is told, and closes the window by no longer
@@ -3363,6 +3572,58 @@ unsafe fn first_destroyed(hwnd: HANDLE, state: &mut State) {
     }
 }
 
+/// Runs any file dialog answer or queued drag-out after a message or timer wake.
+fn after_message() {
+    if let Some(dialog) = DIALOG.get() {
+        (dialog.answer)();
+    }
+    if let Some(out) = OUTWARD.get() {
+        (out.run_queued)();
+    }
+}
+
+/// Waits for the next window message, returning `false` on `WM_QUIT` or error. When a
+/// high-resolution animation timer is armed, sleeps on both the timer and the message queue
+/// (`MsgWaitForMultipleObjectsEx`) so frames wake at sub-millisecond precision instead of
+/// `SetTimer`'s 15.6 ms kernel tick, while draining queued messages first so input never
+/// starves.
+///
+/// # Safety
+/// Called on the windows' thread from `run`'s message loop; `hwnd` is the first window.
+unsafe fn next_message(hwnd: HANDLE, msg: &mut MSG) -> bool {
+    loop {
+        if ACTIVE_TIMER.get() == 0 {
+            // SAFETY: blocking wait for the next message on this thread's queue.
+            return unsafe { GetMessageW(msg, 0, 0, 0) > 0 };
+        }
+        // Drain any already-queued message before sleeping so input, paints and `WM_QUIT` are
+        // never starved by a fast animation timer. (`PM_REMOVE` = 1.)
+        // SAFETY: removes one message from this thread's queue if present.
+        if unsafe { PeekMessageW(msg, 0, 0, 0, 1) != 0 } {
+            return msg.message != WM_QUIT;
+        }
+        // `PeekMessageW` dispatches incoming sent messages, which may have disarmed the timer
+        // or destroyed the window; re-check before waiting on the handle.
+        let timer = ACTIVE_TIMER.get();
+        if timer == 0 {
+            continue;
+        }
+        // SAFETY: `timer` is the live handle in `ACTIVE_TIMER`; `INFINITE` (`u32::MAX`) sleeps
+        // with 0% CPU until either the timer fires (`WAIT_OBJECT_0` = 0) or input arrives.
+        let woke = unsafe { MsgWaitForMultipleObjectsEx(1, &timer, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        if woke == 0 {
+            ACTIVE_TIMER.set(0);
+            // SAFETY: invokes the window's wake handler on its own thread; the synchronization
+            // timer was auto-reset by `MsgWaitForMultipleObjectsEx`.
+            unsafe { window_proc(hwnd, WM_WAKE, 0, 0) };
+            after_message();
+        } else if woke == u32::MAX {
+            // Unexpected wait failure: fall back to `GetMessageW` instead of spinning.
+            ACTIVE_TIMER.set(0);
+        }
+    }
+}
+
 /// Opens the window and runs the app in it, and in the second windows it describes, until the
 /// window is closed.
 pub fn run(window: Window, app: impl FnMut(&mut Ui) + 'static) {
@@ -3377,15 +3638,10 @@ pub fn run(window: Window, app: impl FnMut(&mut Ui) + 'static) {
             _ => _ = ShowWindow(hwnd, if filling { 3 } else { 1 }),
         }
         let mut msg = MSG::default();
-        while hwnd != 0 && GetMessageW(&mut msg, 0, 0, 0) > 0 {
+        while hwnd != 0 && next_message(hwnd, &mut msg) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if let Some(dialog) = DIALOG.get() {
-                (dialog.answer)();
-            }
-            if let Some(out) = OUTWARD.get() {
-                (out.run_queued)();
-            }
+            after_message();
         }
     }
 }
@@ -3479,8 +3735,9 @@ pub(crate) fn open(window: Window, app: Box<dyn FnMut(&mut Ui)>) -> HANDLE {
         ui.set_native_file_dialog(true);
         ui.set_preferences(crate::preferences::of_windows());
         ui.set_screens(found);
+        ui.set_refresh_hz(monitor_refresh_hz(hwnd));
         #[rustfmt::skip]
-        let mut state = Box::new(State { ui, app, strip, windows: vec![first], start: Instant::now(), timer: false, ole: None, #[cfg(feature = "gpu")] device: None, #[cfg(feature = "gpu")] coming: None });
+        let mut state = Box::new(State { ui, app, strip, windows: vec![first], start: Instant::now(), timer: false, high_res: HighResTimer::default(), ole: None, #[cfg(feature = "gpu")] device: None, #[cfg(feature = "gpu")] coming: None });
         // The interface knows its window's size before the window shows: one starting minimized
         // has no size to tell until restored.
         state.fit(0);
@@ -4005,7 +4262,6 @@ pub(crate) mod tests {
         fn GetGuiResources(process: HANDLE, which: u32) -> u32;
         fn IsWindow(hwnd: HANDLE) -> i32;
         fn GetWindowTextW(hwnd: HANDLE, text: *mut u16, room: i32) -> i32;
-        fn PeekMessageW(msg: *mut MSG, hwnd: HANDLE, min: u32, max: u32, how: u32) -> i32;
         fn SetKeyboardState(keys: *const [u8; 256]) -> i32;
         fn GetUpdateRect(hwnd: HANDLE, area: *mut RECT, erase: i32) -> i32;
         fn PrintWindow(hwnd: HANDLE, dc: HANDLE, how: u32) -> i32;
@@ -4181,7 +4437,6 @@ pub(crate) mod tests {
         fn WaitForSingleObject(of: usize, millis: u32) -> u32;
         fn GetExitCodeProcess(process: usize, code: *mut u32) -> i32;
         fn TerminateProcess(process: usize, code: u32) -> i32;
-        fn CloseHandle(handle: usize) -> i32;
     }
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -7291,5 +7546,74 @@ RadioButton [Two] picked: True";
         unsafe { DestroyWindow(hwnd) };
         assert_ne!(WINDOW.load(std::sync::atomic::Ordering::Relaxed), hwnd);
         Waker.wake();
+    }
+
+    #[test]
+    fn devmode_and_monitor_info_ex_match_win32_layout() {
+        assert_eq!(size_of::<MONITORINFOEXW>(), 104);
+        assert_eq!(std::mem::offset_of!(MONITORINFOEXW, device), 40);
+        assert_eq!(size_of::<DEVMODEW>(), 220);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, size), 68);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, fields), 72);
+        assert_eq!(std::mem::offset_of!(DEVMODEW, display_frequency), 184);
+    }
+
+    #[test]
+    fn monitor_refresh_hz_returns_plausible_rate_and_updates_ui() {
+        assert_eq!(screen_refresh_hz(0), 60.0);
+        let fallback = monitor_refresh_hz(0);
+        assert!((30.0..=360.0).contains(&fallback), "unexpected refresh rate {fallback}");
+
+        let hwnd = open(Window::default(), Box::new(|ui: &mut Ui| _ = ui.label("Hz")));
+        assert_ne!(hwnd, 0);
+        let expected = monitor_refresh_hz(hwnd);
+        assert!((30.0..=360.0).contains(&expected), "unexpected window refresh rate {expected}");
+        assert_eq!(state(hwnd).ui.refresh_hz(), expected);
+
+        // Display change re-queries the monitor's refresh rate.
+        state(hwnd).ui.set_refresh_hz(if (expected - 30.0).abs() > 1.0 { 30.0 } else { 120.0 });
+        unsafe { window_proc(hwnd, WM_DISPLAYCHANGE, 32, 0) };
+        assert_eq!(state(hwnd).ui.refresh_hz(), expected);
+
+        // Moving onto another monitor (simulated by clearing cached handle) re-queries too.
+        state(hwnd).ui.set_refresh_hz(if (expected - 30.0).abs() > 1.0 { 30.0 } else { 120.0 });
+        kept(hwnd).monitor = 0;
+        unsafe { window_proc(hwnd, WM_MOVE, 0, 0) };
+        assert_eq!(state(hwnd).ui.refresh_hz(), expected);
+
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn high_res_timer_due_time_and_arm_disarm_lifecycle() {
+        assert_eq!(due_time_100ns(Duration::ZERO), -1);
+        assert_eq!(due_time_100ns(Duration::from_nanos(50)), -1);
+        assert_eq!(due_time_100ns(Duration::from_micros(4_167)), -41_670);
+        assert_eq!(due_time_100ns(Duration::from_millis(16)), -160_000);
+
+        let mut timer = HighResTimer::default();
+        assert!(timer.arm(Duration::from_millis(2)), "waitable timer should arm on Windows");
+        let handle = ACTIVE_TIMER.get();
+        assert_ne!(handle, 0);
+        // Wait for the timer to expire cleanly via `MsgWaitForMultipleObjectsEx`.
+        let woke = unsafe { MsgWaitForMultipleObjectsEx(1, &handle, 1_000, 0, 0) };
+        assert_eq!(woke, 0, "expected WAIT_OBJECT_0 from waitable timer, got {woke}");
+        timer.disarm();
+        assert_eq!(ACTIVE_TIMER.get(), 0);
+        drop(timer);
+
+        // Verify `State::schedule_wake` switches cleanly between high-res, long `SetTimer`, and idle.
+        let hwnd = open(Window::default(), Box::new(|ui: &mut Ui| _ = ui.label("Wake")));
+        assert_ne!(hwnd, 0);
+        state(hwnd).schedule_wake(hwnd, Some(Duration::from_millis(4)));
+        assert!(state(hwnd).timer && ACTIVE_TIMER.get() != 0);
+        state(hwnd).schedule_wake(hwnd, Some(Duration::from_millis(50)));
+        assert!(state(hwnd).timer && ACTIVE_TIMER.get() == 0);
+        state(hwnd).schedule_wake(hwnd, None);
+        assert!(!state(hwnd).timer && ACTIVE_TIMER.get() == 0);
+        state(hwnd).schedule_wake(hwnd, Some(Duration::from_millis(4)));
+        assert_ne!(ACTIVE_TIMER.get(), 0);
+        unsafe { DestroyWindow(hwnd) };
+        assert_eq!(ACTIVE_TIMER.get(), 0);
     }
 }

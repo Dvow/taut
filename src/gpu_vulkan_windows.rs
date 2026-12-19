@@ -107,9 +107,6 @@ struct Owner {
     device: Object,
 }
 
-/// The Vulkan device a program's windows are shown with, on the first GPU that presents to
-/// windows: its queue, the one command buffer every frame is recorded in, its fence, and the
-/// two semaphores between taking a swap chain image, copying into it and presenting it.
 /// How many submits may be in flight at once without stalling the CPU.
 const FRAMES: usize = 2;
 

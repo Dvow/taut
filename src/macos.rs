@@ -319,6 +319,21 @@ fn screens() -> Vec<Screen> {
     }
 }
 
+/// The maximum refresh rate of the screen `window` lies on (macOS 12+: ProMotion 120 Hz, etc.).
+fn refresh_hz(window: Obj) -> Option<f32> {
+    // SAFETY: `window` answers its screen (+0, nil if offscreen); `NSScreen` answers `mainScreen`
+    // and, from macOS 12 on, `maximumFramesPerSecond` (`NSInteger`).
+    let fps = unsafe {
+        let screen: Obj = send(window, c"screen", ());
+        let screen = if screen.is_null() { send(class(c"NSScreen"), c"mainScreen", ()) } else { screen };
+        if screen.is_null() || send::<Bool>(screen, c"respondsToSelector:", (sel(c"maximumFramesPerSecond"),)) == 0 {
+            return None;
+        }
+        send::<isize>(screen, c"maximumFramesPerSecond", ())
+    };
+    (30..=360).contains(&fps).then_some(fps as f32)
+}
+
 // ---- the view ----
 
 /// The library's view class: input, text input, and the window's delegate.
@@ -339,7 +354,7 @@ pub(crate) fn view_class() -> Obj {
         c"mouseEntered:",
     ];
     let mut methods: Vec<(&CStr, *const c_void, String)> = pointer.into_iter().map(|name| (name, pointed as *const c_void, event.clone())).collect();
-    let heard_of: [(&CStr, *const c_void); 18] = [
+    let heard_of: [(&CStr, *const c_void); 19] = [
         (c"scrollWheel:", scrolled as *const c_void),
         (c"magnifyWithEvent:", magnified as *const c_void),
         (c"keyDown:", key_down as *const c_void),
@@ -348,6 +363,7 @@ pub(crate) fn view_class() -> Obj {
         (c"cursorUpdate:", cursor_update as *const c_void),
         (c"windowDidResize:", window_resized as *const c_void),
         (c"windowDidChangeBackingProperties:", window_rescaled as *const c_void),
+        (c"windowDidChangeScreen:", window_rescaled as *const c_void),
         (c"windowDidMove:", window_moved as *const c_void),
         (c"windowDidEnterFullScreen:", window_moved as *const c_void),
         (c"windowDidExitFullScreen:", window_moved as *const c_void),
@@ -1034,6 +1050,9 @@ impl<App: FnMut(&mut Ui)> Host<App> {
         }
         ui.set_preferences(preferences());
         ui.set_screens(screens());
+        if let Some(hz) = refresh_hz(first.window) {
+            ui.set_refresh_hz(hz);
+        }
         ui.set_native_file_dialog(true);
         #[cfg(feature = "gpu")]
         let metal = crate::gpu_metal::Metal::new(window.renderer);
@@ -1081,7 +1100,10 @@ impl<App: FnMut(&mut Ui)> Host<App> {
     fn take(&mut self, what: Heard) {
         let at = self.window_of(what.view());
         match (what, at) {
-            (Heard::Looks, _) => self.rerun |= self.ui.set_preferences(preferences()) | self.ui.set_screens(screens()),
+            (Heard::Looks, _) => {
+                self.rerun |= self.ui.set_preferences(preferences()) | self.ui.set_screens(screens());
+                (0..self.windows.len()).for_each(|at| self.sync_refresh(at));
+            }
             (Heard::Locale, _) => {
                 crate::locale::changed();
                 self.rerun = true;
@@ -1091,11 +1113,21 @@ impl<App: FnMut(&mut Ui)> Host<App> {
             (_, None) => {}
             (Heard::Event(_, event), Some(at)) => self.hear(at, event),
             (Heard::Close(_), Some(at)) => self.closed(at),
-            (Heard::Resized(_), Some(at)) => self.rerun |= self.windows[at].measure(),
+            (Heard::Resized(_), Some(at)) => {
+                self.rerun |= self.windows[at].measure();
+                self.sync_refresh(at);
+            }
             (Heard::Moved(_), Some(at)) => self.place(at),
             (Heard::Minimized(_, down), Some(at)) => self.minimized(at, down),
             (Heard::Focused(_, on), Some(at)) => self.hear(at, Event::Focused(on)),
             (Heard::Other(_, work), Some(at)) => self.rerun |= within(&mut self.ui, self.windows[at].known, work) == Some(true),
+        }
+    }
+
+    /// Updates a window's interface with its screen's refresh rate, if reported.
+    fn sync_refresh(&mut self, at: usize) {
+        if let Some(hz) = refresh_hz(self.windows[at].window) {
+            within(&mut self.ui, self.windows[at].known, |ui| ui.set_refresh_hz(hz));
         }
     }
 
@@ -1231,6 +1263,9 @@ impl<App: FnMut(&mut Ui)> Host<App> {
                 kind: opens.kind,
             };
             let shown = Shown::open(opening);
+            if let Some(hz) = refresh_hz(shown.window) {
+                self.ui.in_window(known, |ui| ui.set_refresh_hz(hz));
+            }
             if self.ui.listening {
                 self.ui.in_window(known, |ui| ui.set_screen_reader(true));
             }

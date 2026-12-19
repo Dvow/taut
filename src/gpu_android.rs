@@ -362,6 +362,12 @@ impl Gpu {
             _ => return false,
         };
         let mut list = std::mem::take(&mut **list);
+        if list.cache_pressure() {
+            if let Gpu::Vulkan(gpu) = self {
+                gpu.idle();
+            }
+            list.reset_cache();
+        }
         list.record(ui, area, size);
         let drawn = match (&mut *self, shows) {
             (Gpu::Vulkan(gpu), Shows::Vulkan(shows)) if !list.failed => gpu.draw(shows, &list, place),

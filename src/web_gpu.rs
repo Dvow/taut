@@ -256,6 +256,9 @@ impl Gpu {
             return false;
         }
         let mut list = std::mem::take(&mut *self.list);
+        if list.cache_pressure() {
+            list.reset_cache();
+        }
         list.record(ui, area.snap_to_pixels(ui.scale()), self.size);
         let made = self.pipeline.get_or_insert_with(|| crate::gpu_draw_opengl::Pipeline::new(&mut found, false).map(Box::new));
         let drawn = !list.failed && made.as_mut().is_some_and(|pipeline| pipeline.draw(self.texture, self.size, &list, place));

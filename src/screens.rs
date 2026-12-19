@@ -14,6 +14,13 @@
 //! its owner, where nobody sees either.
 use crate::geom::{Point, Rect, pt, rect};
 use crate::ui::Ui;
+use std::time::Duration;
+
+/// Fallback display refresh rate when the system does not report one.
+pub(crate) const DEFAULT_REFRESH_HZ: f32 = 60.0;
+/// Lower and upper bounds for plausible display refresh rates (Hz).
+const MIN_REFRESH_HZ: f32 = 30.0;
+const MAX_REFRESH_HZ: f32 = 360.0;
 
 /// One of the person's screens, as the system has it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -26,6 +33,61 @@ pub struct Screen {
     /// Pixels per unit: 1 at 100%, 1.5 at 150%. A window moved onto it is drawn at this scale
     /// and keeps its size in units.
     pub scale: f32,
+}
+
+impl Screen {
+    /// This screen's refresh rate in Hz (e.g. 60, 120, 144, or 240), queried from the system
+    /// where available and defaulting to 60 Hz otherwise.
+    #[must_use]
+    pub fn refresh_hz(&self) -> f32 {
+        refresh_hz(self.rect)
+    }
+
+    /// Target interval between frames on this screen (e.g. ~16.67 ms at 60 Hz, ~8.33 ms at
+    /// 120 Hz, ~4.17 ms at 240 Hz).
+    #[must_use]
+    pub fn frame_period(&self) -> Duration {
+        frame_period_for(self.refresh_hz())
+    }
+}
+
+/// Clamps a reported refresh rate to a sane display range, defaulting non-finite or non-positive
+/// values to [`DEFAULT_REFRESH_HZ`].
+pub(crate) fn clamp_refresh_hz(hz: f32) -> f32 {
+    if hz.is_finite() && hz > 0.0 { hz.clamp(MIN_REFRESH_HZ, MAX_REFRESH_HZ) } else { DEFAULT_REFRESH_HZ }
+}
+
+/// Target frame duration for a display running at `hz` Hz.
+pub(crate) fn frame_period_for(hz: f32) -> Duration {
+    Duration::from_micros((1_000_000.0 / clamp_refresh_hz(hz)).round() as u64)
+}
+
+/// Refresh rate in Hz for the display covering `area`, queried from the OS where available and
+/// falling back to [`DEFAULT_REFRESH_HZ`] (60 Hz).
+pub(crate) fn refresh_hz(area: Rect) -> f32 {
+    clamp_refresh_hz(os_refresh_hz(area).unwrap_or(DEFAULT_REFRESH_HZ))
+}
+
+#[cfg(windows)]
+fn os_refresh_hz(area: Rect) -> Option<f32> {
+    use crate::windows::sys::{DEVMODEW, EnumDisplaySettingsW, GetMonitorInfoW, MONITORINFO, MONITORINFOEXW, MonitorFromRect, RECT};
+    if area.is_empty() {
+        return None;
+    }
+    let bounds = RECT { left: area.x.round() as i32, top: area.y.round() as i32, right: area.right().round() as i32, bottom: area.bottom().round() as i32 };
+    let mut info = MONITORINFOEXW { base: MONITORINFO { size: size_of::<MONITORINFOEXW>() as u32, all: RECT::default(), work: RECT::default(), flags: 0 }, device: [0; 32] };
+    let mut mode = DEVMODEW { size: size_of::<DEVMODEW>() as u16, ..DEVMODEW::default() };
+    // SAFETY: `bounds` is a valid RECT; `info` and `mode` carry their exact Win32 struct sizes.
+    let ok = unsafe {
+        let monitor = MonitorFromRect(&bounds, 0);
+        monitor != 0 && GetMonitorInfoW(monitor, (&raw mut info).cast()) != 0 && EnumDisplaySettingsW(info.device.as_ptr(), u32::MAX, &mut mode) != 0
+    };
+    (ok && mode.display_frequency > 1).then_some(mode.display_frequency as f32)
+}
+
+#[cfg(not(windows))]
+fn os_refresh_hz(_area: Rect) -> Option<f32> {
+    None
 }
 
 /// Where an app asked a window to open, as handed on by whoever shows it.
@@ -227,5 +289,32 @@ mod tests {
         let mut fewer = desk();
         fewer.pop();
         assert!(ui.set_screens(fewer) && ui.screens().len() == 2);
+    }
+
+    #[test]
+    fn frame_period_matches_display_refresh_rate_and_clamps_invalid_values() {
+        assert_eq!(frame_period_for(60.0), Duration::from_micros(16_667));
+        assert_eq!(frame_period_for(120.0), Duration::from_micros(8_333));
+        assert_eq!(frame_period_for(144.0), Duration::from_micros(6_944));
+        assert_eq!(frame_period_for(240.0), Duration::from_micros(4_167));
+        assert_eq!(clamp_refresh_hz(10.0), 30.0);
+        assert_eq!(clamp_refresh_hz(1000.0), 360.0);
+        assert_eq!(clamp_refresh_hz(0.0), DEFAULT_REFRESH_HZ);
+        assert_eq!(clamp_refresh_hz(-60.0), DEFAULT_REFRESH_HZ);
+        assert_eq!(clamp_refresh_hz(f32::NAN), DEFAULT_REFRESH_HZ);
+        assert_eq!(clamp_refresh_hz(f32::INFINITY), DEFAULT_REFRESH_HZ);
+        // Empty or off-desktop screen falls back cleanly to 60 Hz.
+        let offscreen = Screen { rect: rect(-90_000.0, -90_000.0, 100.0, 100.0), work_area: Rect::EMPTY, scale: 1.0 };
+        assert_eq!(offscreen.refresh_hz(), DEFAULT_REFRESH_HZ);
+        assert_eq!(offscreen.frame_period(), Duration::from_micros(16_667));
+        assert_eq!(Screen::default().refresh_hz(), DEFAULT_REFRESH_HZ);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_display_structs_match_win32_abi_sizes() {
+        assert_eq!(size_of::<crate::windows::sys::MONITORINFOEXW>(), 104);
+        assert_eq!(size_of::<crate::windows::sys::DEVMODEW>(), 220);
+        assert_eq!(std::mem::offset_of!(crate::windows::sys::DEVMODEW, display_frequency), 184);
     }
 }

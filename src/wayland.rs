@@ -1030,13 +1030,22 @@ impl Shown {
     /// Before the compositor says which output the window is on (most say so only once it
     /// shows), the largest output's, so a window is not first drawn blurred and then again. (A
     /// fractional scale is rounded up where the window cannot show one.)
-    fn scale_now(&self, forced: Option<f32>, outputs: &[(u32, u32, i32)]) -> f32 {
-        let on = self.on.iter().filter_map(|output| outputs.iter().find(|(id, ..)| id == output)).map(|(.., scale)| *scale).max();
-        let on = on.or(outputs.iter().map(|(.., scale)| *scale).max());
+    fn scale_now(&self, forced: Option<f32>, outputs: &[(u32, u32, i32, f32)]) -> f32 {
+        let on = self.on.iter().filter_map(|output| outputs.iter().find(|(id, ..)| id == output)).map(|(_, _, scale, _)| *scale).max();
+        let on = on.or(outputs.iter().map(|(_, _, scale, _)| *scale).max());
         // No screen has more than eight pixels per unit: a larger scale is the compositor's
         // mistake, and text and pictures drawn at it would take all the memory there is.
         let scale = forced.or(self.finer).unwrap_or(self.whole.or(on).unwrap_or(1) as f32).clamp(0.25, 8.0);
         if self.sheet.viewport == 0 { scale.ceil() } else { scale }
+    }
+
+    /// The refresh rate in Hz of the outputs this window is on (the highest where it spans more
+    /// than one, or of all outputs before the compositor says which it is on). None until an
+    /// output reports a current mode.
+    fn refresh_now(&self, outputs: &[(u32, u32, i32, f32)]) -> Option<f32> {
+        let rate = |hz: f32| (hz >= 30.0).then_some(hz);
+        let on = self.on.iter().filter_map(|output| outputs.iter().find(|(id, ..)| id == output)).filter_map(|(_, _, _, hz)| rate(*hz)).reduce(f32::max);
+        on.or_else(|| outputs.iter().filter_map(|(_, _, _, hz)| rate(*hz)).reduce(f32::max))
     }
 
     /// Destroys the window and everything of it.
@@ -1245,8 +1254,8 @@ struct Host<App> {
     ui: Ui,
     text: SharedText,
     windows: Vec<Shown>,
-    /// The outputs: object, global name, and integer scale each.
-    outputs: Vec<(u32, u32, i32)>,
+    /// The outputs: object, global name, integer scale, and refresh rate in Hz each.
+    outputs: Vec<(u32, u32, i32, f32)>,
     pointer: Pointer,
     keys: Keys,
     typing: Typing,
@@ -1305,7 +1314,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
         if window.transparent {
             ui.theme.bg = Color::NONE;
         }
-        let outputs = outputs.into_iter().map(|(id, name)| (id, name, 1)).collect();
+        let outputs = outputs.into_iter().map(|(id, name)| (id, name, 1, 0.0)).collect();
         let (keys, pointer, typing, drag_over) = (Keys::default(), Pointer::default(), Typing::default(), DragOver::default());
         let mut host = Host {
             link,
@@ -1476,12 +1485,13 @@ impl<App: FnMut(&mut Ui)> Host<App> {
     fn listed(&mut self, mut message: Message) {
         let (name, link) = (message.uint(), self.link.clone());
         if message.opcode == 1 {
-            return self.outputs.retain(|(_, named, _)| *named != name);
+            self.outputs.retain(|(_, named, ..)| *named != name);
+            return (0..self.windows.len()).for_each(|at| self.sync_refresh(at));
         }
         let (interface, version) = (message.text(), message.uint());
         if interface == "wl_output" && version >= 2 {
             let id = link.wire.bind(link.has.registry, name, &interface, version.min(4), Interface::Output);
-            self.outputs.push((id, name, 1));
+            self.outputs.push((id, name, 1, 0.0));
         }
     }
 
@@ -1568,7 +1578,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
     }
 
     /// A surface entered or left an output, or the compositor states its preferred integer
-    /// scale: a window's scale may change.
+    /// scale: a window's scale or refresh rate may change.
     fn surfaced(&mut self, mut message: Message) {
         let Some((at, false)) = self.window_of(message.object) else { return };
         let (shown, said) = (&mut self.windows[at], message.uint());
@@ -1579,6 +1589,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
             _ => return,
         }
         self.rescale(at);
+        self.sync_refresh(at);
     }
 
     /// The compositor's preferred fractional scale for a window.
@@ -1588,12 +1599,27 @@ impl<App: FnMut(&mut Ui)> Host<App> {
         self.rescale(at);
     }
 
-    /// An output's integer scale. Windows on it may redraw at a new scale.
+    /// An output's current mode (refresh rate) or integer scale. Windows on it update to match.
     fn output(&mut self, mut message: Message) {
         let Some(output) = self.outputs.iter_mut().find(|(id, ..)| *id == message.object) else { return };
         if message.opcode == 3 {
             output.2 = message.int().max(1);
-            (0..self.windows.len()).for_each(|at| self.rescale(at));
+            return (0..self.windows.len()).for_each(|at| self.rescale(at));
+        }
+        if message.opcode != 1 {
+            return;
+        }
+        let (flags, _, _, refresh) = (message.uint(), message.int(), message.int(), message.int());
+        if flags & 1 != 0 && refresh > 0 {
+            output.3 = refresh as f32 / 1000.0;
+            (0..self.windows.len()).for_each(|at| self.sync_refresh(at));
+        }
+    }
+
+    /// Updates a window's interface with the refresh rate of the outputs it lies on.
+    fn sync_refresh(&mut self, at: usize) {
+        if let Some(hz) = self.windows[at].refresh_now(&self.outputs) {
+            within(&mut self.ui, self.windows[at].known, |ui| ui.set_refresh_hz(hz));
         }
     }
 
@@ -2301,6 +2327,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
             let opening =
                 Opening { known: Some(known), title: &title, size, min_size, position, frameless: opens.frameless, transparent: false, maximized: false, minimized: false, icons: &self.icons };
             self.windows.push(Shown::open(&link, &text, opening));
+            self.sync_refresh(self.windows.len() - 1);
             self.rerun = true;
         }
     }

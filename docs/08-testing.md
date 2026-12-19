@@ -192,8 +192,8 @@ for event in [Event::Move(pt(30.0, 22.0)), Event::Press(Button::Left, Mods::NONE
     step(&mut ui, &mut screen, &mut on, Some(event));
 }
 assert!(on);
-// The knob is on its way over: the interface wants to run again a sixtieth of a second on.
-assert_eq!(ui.wake_in(), Some(Duration::from_millis(16)));
+// The knob is on its way over: the interface wants to run again one frame later (1/60 s by default).
+assert_eq!(ui.wake_in(), Some(ui.frame_period()));
 ui.set_time(Duration::from_millis(500));
 step(&mut ui, &mut screen, &mut on, None);
 // It has arrived, and asks for nothing more.

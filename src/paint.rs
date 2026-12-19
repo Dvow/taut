@@ -419,7 +419,7 @@ pub(crate) fn backdrop_blur(painter: &mut Painter<'_>, seen: &[VisibleBox], at: 
         crate::canvas::blur_pixels(buf, &mut cache.tmp, w, h, r_px);
         #[cfg(feature = "gpu-draw")]
         let (gpu_key, steady) = {
-            let key = blur_gpu_key(area, r_px, radius, buf);
+            let key = blur_gpu_key(area, r_px, radius * scale, buf);
             (key, prev_key == key && key != 0)
         };
         #[cfg(feature = "gpu-draw")]

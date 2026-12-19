@@ -121,12 +121,14 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
   of other inks and shapes of over 256 edges in 16 rows are drawn by the CPU (into patches).
   Steady 1:1 pictures, `El::opacity` layers and `El::backdrop_blur` patches up to 512×512 are
   kept in the persistent GPU cache texture across frames (larger or uncached ones stream through
-  the patch texture without triggering full-window CPU fallback). GDI's text off one solid colour
-  loses GDI's contrast (up to 13 levels in the walk). Direct3D 12 and Windows Vulkan pipeline two
-  in-flight frames with double-buffered command allocators, upload buffers and descriptor tables;
-  Linux/Android Vulkan waits per part. Tested on WARP, SwiftShader, llvmpipe, lavapipe and an RTX
-  2080 Ti; Wayland's drawing not run (no device here exports a dmabuf). On Windows, OpenGL's
-  walk can't be pictured on a private desktop.
+  the patch texture without triggering full-window CPU fallback). On Windows, ASCII runs cache
+  individual ClearType glyphs in the persistent GPU atlas (matching GDI within 1/255), and every
+  `gpu-draw` host resets the cache cleanly between frames after draining in-flight GPU work once
+  occupancy exceeds 80%. Direct3D 12 and Windows Vulkan pipeline two in-flight frames with
+  double-buffered command allocators, upload buffers and descriptor tables; Linux/Android Vulkan
+  waits per part. Tested on WARP, SwiftShader, llvmpipe, lavapipe and an RTX 2080 Ti; Wayland's
+  drawing not run (no device here exports a dmabuf). On Windows, OpenGL's walk can't be pictured on
+  a private desktop.
 - `gpu` on Windows: the first frames are the CPU's until the device is made (0.3–0.9 s here). A
   window the GPU showed can't go back to GDI: a GPU lost for good leaves it to Direct3D 11's
   software device (WARP). Direct3D 12's device loss is tested for real (`RemoveDevice`), the

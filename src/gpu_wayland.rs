@@ -915,6 +915,11 @@ impl Vulkan {
             return false;
         }
         let (Some(mut pipeline), mut list) = (self.pipeline.take(), std::mem::take(&mut *self.list)) else { return false };
+        if list.cache_pressure() {
+            // SAFETY: Vulkan's documented call on the live device.
+            unsafe { (self.on.vkDeviceWaitIdle)(self.device) };
+            list.reset_cache();
+        }
         list.begin(shows.size);
         let mut canvas = Canvas::recording(&mut list, shows.size[0] as usize, shows.size[1] as usize, (0, 0), scale);
         canvas.clip(area.snap_to_pixels(scale));

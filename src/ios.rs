@@ -630,6 +630,21 @@ fn screens() -> Vec<Screen> {
     }
 }
 
+/// The maximum refresh rate of the screen `window` lies on (ProMotion 120 Hz, etc.).
+fn refresh_hz(window: Obj) -> Option<f32> {
+    // SAFETY: `window` answers its screen (+0, nil if away); `UIScreen` answers `mainScreen` and
+    // `maximumFramesPerSecond` (`NSInteger`, iOS 10.3+).
+    let fps = unsafe {
+        let screen: Obj = if window.is_null() { std::ptr::null_mut() } else { send(window, c"screen", ()) };
+        let screen = if screen.is_null() { send(class(c"UIScreen"), c"mainScreen", ()) } else { screen };
+        if screen.is_null() || send::<Bool>(screen, c"respondsToSelector:", (sel(c"maximumFramesPerSecond"),)) == 0 {
+            return None;
+        }
+        send::<isize>(screen, c"maximumFramesPerSecond", ())
+    };
+    (30..=360).contains(&fps).then_some(fps as f32)
+}
+
 // ---- the view ----
 
 /// The view controller's class: the status bar's text dark or light, as the page is.
@@ -1147,6 +1162,9 @@ fn open(window: Obj, session: Obj) {
     let mut ui = Ui::new(Box::new(text), Box::new(SystemClipboard));
     ui.set_preferences(preferences(first.view));
     ui.set_screens(screens());
+    if let Some(hz) = refresh_hz(first.window) {
+        ui.set_refresh_hz(hz);
+    }
     ui.set_native_file_dialog(true);
     crate::ui_accessibility::listen_if_running(first.view);
     HOST.set(Some(Host { app, ui, windows: vec![first], renderer, asked: Vec::new(), rerun: true, start: Instant::now() }));
@@ -1451,7 +1469,10 @@ impl Host {
     fn take(&mut self, view: Obj, what: Heard) {
         let at = self.window_of(view);
         match (what, at) {
-            (Heard::Looks, _) => self.rerun |= self.ui.set_preferences(preferences(self.windows[0].view)) | self.ui.set_screens(screens()),
+            (Heard::Looks, _) => {
+                self.rerun |= self.ui.set_preferences(preferences(self.windows[0].view)) | self.ui.set_screens(screens());
+                (0..self.windows.len()).for_each(|at| self.sync_refresh(at));
+            }
             (Heard::Locale, _) => {
                 crate::locale::changed();
                 self.rerun = true;
@@ -1466,13 +1487,24 @@ impl Host {
             (Heard::SessionDiscarded(session), _) => self.discarded(session),
             (_, None) => {}
             (Heard::Event(event), Some(at)) => self.hear(at, event),
-            (Heard::Resized, Some(at)) => self.rerun |= self.windows[at].measure(),
+            (Heard::Resized, Some(at)) => {
+                self.rerun |= self.windows[at].measure();
+                self.sync_refresh(at);
+            }
             (Heard::Keyboard(covered), Some(at)) => {
                 self.windows[at].keyboard = covered;
                 self.rerun |= self.windows[at].measure();
             }
             (Heard::Active(on), Some(at)) => self.hear(at, Event::Focused(on)),
             (Heard::Other(work), Some(at)) => self.rerun |= within(&mut self.ui, self.windows[at].known, work) == Some(true),
+        }
+    }
+
+    /// Updates a window's interface with its screen's refresh rate, if reported.
+    fn sync_refresh(&mut self, at: usize) {
+        let shown = &self.windows[at];
+        if let Some(hz) = (!shown.away()).then(|| refresh_hz(shown.window)).flatten() {
+            within(&mut self.ui, shown.known, |ui| ui.set_refresh_hz(hz));
         }
     }
 
@@ -1535,6 +1567,9 @@ impl Host {
         let title = self.title_of(id);
         let mut shown = Shown::open(window, Some(id), session, title, self.renderer);
         shown.measure();
+        if let Some(hz) = refresh_hz(shown.window) {
+            self.ui.in_window(id, |ui| ui.set_refresh_hz(hz));
+        }
         self.windows.push(shown);
         self.rerun = true;
     }
@@ -1545,6 +1580,7 @@ impl Host {
         let shown = &mut self.windows[at];
         shown.show_in(window);
         shown.measure();
+        self.sync_refresh(at);
         self.rerun = true;
     }
 

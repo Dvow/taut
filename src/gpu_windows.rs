@@ -255,6 +255,10 @@ impl Shown {
         if !drawn && refuses_frames(&device.made) {
             list.takes_frames = false;
         }
+        if drawn && list.cache_pressure() {
+            device.idle();
+            list.reset_cache();
+        }
         #[cfg(test)]
         tests::DRAWN.set(tests::DRAWN.get() + drawn as u32);
         drawn
@@ -1135,5 +1139,38 @@ pub(crate) mod tests {
     fn with_the_feature_the_test_program_carries_the_gpu_path() {
         // The scan `windows::tests` makes without the feature, shown to find it with.
         assert!(crate::windows::tests::has_device_creation());
+    }
+
+    #[test]
+    #[cfg(feature = "gpu-draw")]
+    fn cache_pressure_resets_between_frames_without_failing() {
+        fake(Faked { software: true, ..Faked::default() });
+        let Some(mut device) = Device::gpu(Renderer::Direct3D12, false) else {
+            fake(Faked::default());
+            return;
+        };
+        let hwnd = open(Window { renderer: Renderer::Cpu, ..Window::default() }, Box::new(|_| {}));
+        let mut shown = Shown::new(&mut device, hwnd, [64, 64]).expect("WARP D3D12 shown");
+        let mut list = std::mem::take(&mut device.list);
+        let mut cover = vec![0u8; crate::gpu_draw::SIDE as usize * 256];
+        let mut resets = 0u32;
+        for frame in 1u8..=16 {
+            list.begin([64, 64]);
+            cover[0] = frame;
+            list.mask(0, 0, crate::gpu_draw::SIDE as usize, &cover, Color::BLACK, [0, 0, 64, 64]);
+            assert!(!list.failed, "frame {frame}: cache must not overflow mid-frame");
+            let pressured = list.cache_pressure();
+            assert!(shown.draw(&mut device, &mut list, [0, 0, 64, 64]), "frame {frame}: draw must succeed");
+            if pressured {
+                assert!(!list.cache_pressure(), "frame {frame}: cache must reset after pressure");
+                resets += 1;
+            }
+        }
+        assert!(resets >= 2, "expected multiple pressure resets across 16 strips, got {resets}");
+        device.idle();
+        drop(shown);
+        drop(device);
+        unsafe { DestroyWindow(hwnd) };
+        fake(Faked::default());
     }
 }

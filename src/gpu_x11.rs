@@ -161,10 +161,26 @@ impl Gpu {
     /// bottom), where it draws such a part itself (see `gpu_draw`): OpenGL and Vulkan do.
     #[cfg(feature = "gpu-draw")]
     pub(crate) fn drawing(&mut self, area: [c_int; 4]) -> Option<&mut crate::gpu_draw::DrawList> {
+        let pressured = match self {
+            Gpu::OpenGL(gpu) if gpu.drawing.takes(area) => gpu.list.cache_pressure(),
+            Gpu::Vulkan(gpu) if gpu.drawing.takes(area) => gpu.list.cache_pressure(),
+            _ => return None,
+        };
+        if pressured {
+            if let Gpu::Vulkan(gpu) = self {
+                gpu.idle();
+            }
+            self.list_mut().reset_cache();
+        }
+        Some(self.list_mut())
+    }
+
+    /// The device's recorded paint list.
+    #[cfg(feature = "gpu-draw")]
+    fn list_mut(&mut self) -> &mut crate::gpu_draw::DrawList {
         match self {
-            Gpu::OpenGL(gpu) if gpu.drawing.takes(area) => Some(&mut *gpu.list),
-            Gpu::Vulkan(gpu) if gpu.drawing.takes(area) => Some(&mut *gpu.list),
-            _ => None,
+            Gpu::OpenGL(gpu) => &mut *gpu.list,
+            Gpu::Vulkan(gpu) => &mut *gpu.list,
         }
     }
 

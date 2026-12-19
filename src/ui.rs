@@ -62,6 +62,8 @@ pub(crate) const PAGE_ID: Id = 1;
 pub(crate) const LINE: f32 = 16.0;
 /// The height of a layer over every panel: a menu, a tooltip, a dialog.
 const OVER: u64 = 1 << 32;
+/// Salt separating [`Ui::memo`] slot ids from sibling box ids.
+const MEMO_SALT: u64 = 0x6d65_6d6f_5f73_6c6f;
 
 /// A small shape drawn in the surrounding text colour, given as an SVG path.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -629,6 +631,55 @@ impl Tween {
     }
 }
 
+/// Side-effect snapshot taken around a [`Ui::memo`] miss: any delta marks the subtree uncacheable
+/// so timers, popups, tables, custom shapes, HDR brightness, or unbalanced boxes stay live.
+#[derive(PartialEq, Eq)]
+struct MemoSnap {
+    open: usize,
+    id_scopes: usize,
+    layers: usize,
+    popups: usize,
+    wake_calls: u32,
+    again: bool,
+    rovers: usize,
+    tracks: usize,
+    follows: usize,
+    measures: usize,
+    bar: usize,
+    typed_in: Option<u32>,
+    shapes_used: usize,
+    pointer_shown: bool,
+    moves_wanted: bool,
+    title_bar: Id,
+    takes_tab: [Id; 2],
+    dialog_escape: Option<Id>,
+    touch_dragged: usize,
+    touch_zooms: usize,
+    asks_lists: usize,
+    scroll_requests: usize,
+    into_view: Id,
+    seconds: usize,
+    notified: usize,
+    docks: usize,
+    dock_bars: usize,
+    pan_zoom: usize,
+    held_asked: bool,
+    enabled: bool,
+    join_next: bool,
+    cells_next: bool,
+    cursor: Cursor,
+    notes: usize,
+    dragging: Option<(Id, u64)>,
+    title_set: bool,
+    quit: bool,
+    on_top_set: bool,
+    forward: bool,
+    file_ask_set: bool,
+    announced: usize,
+    #[cfg(feature = "hdr")]
+    hdr_bright: usize,
+}
+
 /// The interface of one window: what an app describes its window to whenever something happens,
 /// and what reports what the user does with each box. See the guide.
 ///
@@ -782,6 +833,8 @@ pub struct Ui {
     /// happening.
     pub(crate) now: Duration,
     pub(crate) wake: Option<Duration>,
+    /// Current display refresh rate in Hz (default 60 Hz; updated by the platform when known).
+    refresh_hz: f32,
     /// Hit-testing, visibility and scrolling, as of the last time anything moved.
     pub(crate) visible_boxes: VisibleBoxes,
     /// The focusable boxes in description order, which is Tab order: each one's layer, id and
@@ -955,6 +1008,11 @@ pub struct Ui {
     /// A box was hidden this run ([`El::hidden`](crate::El::hidden)): what keeps focus out of
     /// it, set by that box and reached no other way.
     pub(crate) hiding: Option<fn(&mut Ui)>,
+    /// Flat subtree memoization cache ([`Ui::memo`]) and pointer position at the end of the last run.
+    memo: crate::memo::MemoCache,
+    prev_pointer: Option<Point>,
+    /// Count of [`Ui::wake_after`] calls in the current pass, used by [`Ui::memo`] to detect timers.
+    wake_calls: u32,
 }
 
 impl std::fmt::Debug for Ui {
@@ -986,7 +1044,8 @@ impl Ui {
         const CODE_WORDS: [&str; 11] = ["Find", "Replace with", "Match case", "Whole word", "Replace", "Replace all", "Go to line", "of", "Next", "Previous", "Close"];
         const NUMBER_WORDS: [&str; 3] = ["Not a number", "At least", "At most"];
         let text = crate::bidi::ordered(crate::emoji::in_colour(text));
-        let asks = Default::default();
+        let mut asks: Box<crate::scroll::Asks> = Default::default();
+        asks.smooth.set_enabled(false);
         #[cfg_attr(not(feature = "translations"), allow(unused_mut))]
         let mut ui = Ui {
             theme: Theme::dark(),
@@ -1051,6 +1110,7 @@ impl Ui {
             input: Input::default(),
             now: Duration::ZERO,
             wake: None,
+            refresh_hz: 60.0,
             visible_boxes: VisibleBoxes::default(),
             reachable: Vec::new(),
             reached: Vec::new(),
@@ -1156,6 +1216,9 @@ impl Ui {
             creative_state: None,
             gamepad_state: None,
             hiding: None,
+            memo: crate::memo::MemoCache::default(),
+            prev_pointer: None,
+            wake_calls: 0,
             stops: Vec::new(),
         };
         // (With the feature `translations`: the user's language.)
@@ -1477,8 +1540,10 @@ impl Ui {
             self.finish_windows();
         }
         self.forget_answer();
+        self.finish_memo();
         if !self.seconds.is_empty() {
             self.each_window(Ui::forget_answer);
+            self.each_window(Ui::finish_memo);
         }
         // A request for a slider no longer there is dropped.
         self.reader_sets = None;
@@ -1519,7 +1584,7 @@ impl Ui {
         self.asks.begin();
         (self.shapes_used, self.enabled, self.join_next, self.cells_next, self.pointer_shown, self.moves_wanted, self.hiding) = (0, true, false, false, false, false, None);
         self.input.held_asked = false;
-        (self.again, self.cursor, self.wake, self.window_state.title_bar, self.takes_tab) = (false, Cursor::Arrow, None, 0, [0; 2]);
+        (self.again, self.cursor, self.wake, self.wake_calls, self.window_state.title_bar, self.takes_tab) = (false, Cursor::Arrow, None, 0, 0, [0; 2]);
         // A screen reader's selection request goes into the text box once it has focus: now, or
         // after the one run that moves focus there.
         match self.reader_selects.take() {
@@ -1615,6 +1680,7 @@ impl Ui {
             self.walk_bar();
         }
         self.lay_out_boxes();
+        self.memo.update_rects(&self.tree);
         self.reach_keyboard();
         self.mark();
         self.ime_area = None;
@@ -2193,56 +2259,114 @@ impl Ui {
         }
     }
 
+    /// Advances active smooth-scroll glides to `self.now` and schedules the next frame while moving.
+    #[cold]
+    fn step_smooth_scroll(&mut self) {
+        if self.preferences.current.reduced_motion {
+            self.asks.smooth.clear();
+            return;
+        }
+        let mut updates: Vec<(Id, [f32; 2])> = Vec::new();
+        let active = {
+            let Ui { tree, scrollers, scrolls, asks, now, .. } = self;
+            let mut offsets = |id: Id| {
+                let at = scrollers.iter().copied().find(|&at| tree.specs[at as usize].id == id)?;
+                let cur = scrolls.get(&id).copied().unwrap_or(tree.specs[at as usize].offset);
+                let max = [0, 1].map(|axis| if tree.scrolls(at, axis) { tree.scroll_end(at, axis) } else { 0.0 });
+                Some((cur, max))
+            };
+            asks.step_smooth(*now, &mut offsets, &mut |id, next| updates.push((id, next)))
+        };
+        for (id, offset) in updates {
+            let stored = self.scrolls.get(&id).copied();
+            self.set_scroll(id, stored, offset);
+        }
+        if active {
+            self.wake_after(self.frame_period());
+        }
+    }
+
     /// Scrolling: by the wheel (the innermost box under the pointer with more content, each
     /// axis separately) or by dragging a bar. Nothing scrolls past its end.
     fn scroll(&mut self) {
+        if self.asks.smooth.is_active() {
+            self.step_smooth_scroll();
+        }
         let (wheel, pointer) = (std::mem::take(&mut self.input.wheel), self.input.pointer);
         // Page Up and Down go a page (less two lines), Home and End to the end, where no part
         // asked for the key (least of all a text box). They scroll what the wheel would;
         // without the pointer over a scroll box, the first one.
         // (With nothing focused, Left and Right scroll sideways a line.)
-        let [up, down, home, end, left, right] = if self.input.strokes.is_empty() { [0.0; 6] } else { self.scroll_keys() };
-        let (key_x, key_y) = (left + right > 0.0, up + down + home + end > 0.0);
+        let keys = if self.input.strokes.is_empty() { [0.0; 6] } else { self.scroll_keys() };
+        let (key_x, key_y) = (keys[4] + keys[5] > 0.0, keys[0] + keys[1] + keys[2] + keys[3] > 0.0);
         let in_reach = &self.visible_boxes.scrollers[self.visible_boxes.covered.min(self.visible_boxes.scrollers.len())..];
         let under = |axis: usize| in_reach.iter().rev().find(|s| pointer.is_some_and(|p| s.visible.contains(p)) && self.tree.overflows(s.at, axis)).map(|s| s.at);
         let wheeled = [if wheel[0] != 0.0 || key_x { under(0) } else { None }, if wheel[1] != 0.0 || key_y { under(1) } else { None }];
         let first = |axis: usize| wheeled[axis].or_else(|| in_reach.iter().find(|s| self.tree.overflows(s.at, axis)).map(|s| s.at));
         let keyed = [if key_x { first(0) } else { None }, if key_y { first(1) } else { None }];
-        let paged = |room: f32| (down - up) * (room - 40.0).max(20.0) + (end - home) * f32::MAX / 2.0;
         let mouse = pointer.filter(|_| self.input.pressed[0] || self.input.down[0]);
+        let mut started_smooth = false;
         for i in 0..self.scrollers.len() {
             let at = self.scrollers[i];
-            let (id, was) = (self.tree.specs[at as usize].id, self.tree.specs[at as usize].offset);
-            let stored = if self.scrolls.is_empty() { None } else { self.scrolls.get(&id).copied() };
-            let mut offset = stored.unwrap_or(was);
-            // (Where the app asked it to go, if it did: see `scroll_state`.)
-            let asked = if self.asks.scroll_requests.is_empty() { None } else { self.asks.take_scroll_request(id) };
-            let drag = mouse.filter(|_| (0..2).any(|a| self.hot == bar_id(id, a) && self.input.pressed[0] || self.active == bar_id(id, a) && self.input.down[0]));
-            let lies = drag.and_then(|_| self.visible_boxes.scrollers.iter().find(|s| s.at == at).map(|s| s.rect));
-            for axis in 0..2 {
-                let held = lies.and_then(|r| bar(&self.tree, at, r, axis)).zip(drag).and_then(|(bar, p)| self.drag_bar(at, axis, bar, p));
-                // (Keys scroll the box they are for: sideways a line, down a page.)
-                let by_key = if keyed[axis] == Some(at) { [(right - left) * LINE, paged(self.tree.available(at, 1))][axis] } else { 0.0 };
-                let by_person = by_key + if wheeled[axis] == Some(at) { wheel[axis] } else { 0.0 };
-                let to = held.or(asked.and_then(|asked| asked.to(axis, by_person))).unwrap_or(offset[axis] + by_person);
-                // (`0.0 - shift`, not `-shift`: with no shift that would be -0.0, a different
-                // number, and a box scrolled back to its start would never be seen to settle. And
-                // `+ 0.0`: `min` and `max` of two zeros may give either, by how they are compiled.)
-                offset[axis] = to.min(self.tree.scroll_end(at, axis)).max(0.0 - self.tree.shift(at, axis)) + 0.0;
-            }
-            self.again |= offset != was || self.update_gutter(at);
-            if let Some(ended) = self.asks.ended {
-                ended(self, at, id, offset[1]);
-            }
-            // (Focus in a box a key pages goes onto what shows then.)
-            if keyed[1] == Some(at) {
-                self.paged = self.paged_to(at, id, offset == was, [up, down, home, end]);
-                self.again |= self.paged.is_some();
-            }
-            if offset != stored.unwrap_or_default() {
-                self.set_scroll(id, stored, offset);
-            }
+            started_smooth |= self.scroll_one(at, wheel, wheeled, keyed, keys, mouse);
         }
+        if started_smooth && self.asks.smooth.is_active() {
+            self.step_smooth_scroll();
+        }
+    }
+
+    /// Updates one scroll box `at` for drag, keys, app requests, and wheel (instant or smooth).
+    /// Returns `true` when a new smooth wheel glide was queued.
+    #[allow(clippy::too_many_arguments)]
+    fn scroll_one(&mut self, at: u32, wheel: [f32; 2], wheeled: [Option<u32>; 2], keyed: [Option<u32>; 2], keys: [f32; 6], mouse: Option<Point>) -> bool {
+        let [up, down, home, end, left, right] = keys;
+        let paged = |room: f32| (down - up) * (room - 40.0).max(20.0) + (end - home) * f32::MAX / 2.0;
+        let (id, was) = (self.tree.specs[at as usize].id, self.tree.specs[at as usize].offset);
+        let stored = if self.scrolls.is_empty() { None } else { self.scrolls.get(&id).copied() };
+        let mut offset = stored.unwrap_or(was);
+        // (Where the app asked it to go, if it did: see `scroll_state`.)
+        let asked = if self.asks.scroll_requests.is_empty() { None } else { self.asks.take_scroll_request(id) };
+        let drag = mouse.filter(|_| (0..2).any(|a| self.hot == bar_id(id, a) && self.input.pressed[0] || self.active == bar_id(id, a) && self.input.down[0]));
+        let lies = drag.and_then(|_| self.visible_boxes.scrollers.iter().find(|s| s.at == at).map(|s| s.rect));
+        let (mut wheel_delta, mut override_smooth) = ([0.0; 2], false);
+        for axis in 0..2 {
+            let held = lies.and_then(|r| bar(&self.tree, at, r, axis)).zip(drag).and_then(|(bar, p)| self.drag_bar(at, axis, bar, p));
+            // (Keys scroll the box they are for: sideways a line, down a page.)
+            let by_key = if keyed[axis] == Some(at) { [(right - left) * LINE, paged(self.tree.available(at, 1))][axis] } else { 0.0 };
+            let by_wheel = if wheeled[axis] == Some(at) { wheel[axis] } else { 0.0 };
+            let by_person = by_key + by_wheel;
+            let by_check = if offset[axis] != was[axis] && by_person == 0.0 { 1.0 } else { by_person };
+            let req = asked.and_then(|asked| asked.to(axis, by_check));
+            override_smooth |= held.is_some() || by_key != 0.0 || req.is_some();
+            wheel_delta[axis] = by_wheel;
+            let to = held.or(req).unwrap_or(offset[axis] + by_person);
+            // (`0.0 - shift`, not `-shift`: with no shift that would be -0.0, a different
+            // number, and a box scrolled back to its start would never be seen to settle. And
+            // `+ 0.0`: `min` and `max` of two zeros may give either, by how they are compiled.)
+            offset[axis] = to.min(self.tree.scroll_end(at, axis)).max(0.0 - self.tree.shift(at, axis)) + 0.0;
+        }
+        let mut started_smooth = false;
+        let shift = [self.tree.shift(at, 0), self.tree.shift(at, 1)];
+        if override_smooth && self.asks.smooth.is_active() {
+            self.asks.smooth.cancel(id);
+        } else if !override_smooth && self.asks.smooth.enabled() && wheel_delta != [0.0; 2] && shift == [0.0; 2] {
+            let max = [0, 1].map(|axis| if self.tree.scrolls(at, axis) { self.tree.scroll_end(at, axis) } else { 0.0 });
+            offset = self.asks.smooth_wheel(id, wheel_delta, stored.unwrap_or(was), max, self.preferences.current.reduced_motion);
+            started_smooth = true;
+        }
+        self.again |= offset != was || self.update_gutter(at);
+        if let Some(ended) = self.asks.ended {
+            ended(self, at, id, offset[1]);
+        }
+        // (Focus in a box a key pages goes onto what shows then.)
+        if keyed[1] == Some(at) {
+            self.paged = self.paged_to(at, id, offset == was, [up, down, home, end]);
+            self.again |= self.paged.is_some();
+        }
+        if offset != stored.unwrap_or_default() {
+            self.set_scroll(id, stored, offset);
+        }
+        started_smooth
     }
 
     /// A box scrolled vertically by a bar keeps the bar's track free of its content, so the bar
@@ -2465,8 +2589,221 @@ impl Ui {
     #[doc(alias("timer"))]
     pub fn wake_after(&mut self, wait: Duration) {
         // (`Duration::MAX` is never.)
+        self.wake_calls = self.wake_calls.wrapping_add(1);
         let at = self.now.saturating_add(wait);
         self.wake = Some(self.wake.map_or(at, |sooner| sooner.min(at)));
+    }
+    /// A handle that wakes this window's event loop from another thread.
+    #[must_use]
+    pub fn waker(&self) -> crate::Waker {
+        crate::Waker
+    }
+    /// Creates a multi-producer, single-consumer channel whose [`Sender`](crate::Sender) wakes
+    /// this window whenever background threads send updates.
+    #[must_use = "use the returned sender and channel"]
+    pub fn channel<T>(&self) -> (crate::Sender<T>, crate::Channel<T>) {
+        crate::channel(self.waker())
+    }
+    /// Turns display-synced smooth wheel scrolling on or off (off by default).
+    ///
+    /// When enabled, mouse-wheel notches glide smoothly at the display's refresh rate
+    /// ([`frame_period`](Self::frame_period)) and snap immediately under
+    /// [`reduced_motion`](Self::reduced_motion).
+    pub fn set_smooth_scroll(&mut self, on: bool) {
+        self.asks.smooth.set_enabled(on);
+    }
+    /// Whether display-synced smooth wheel scrolling is enabled.
+    #[must_use]
+    pub fn smooth_scroll(&self) -> bool {
+        self.asks.smooth.enabled()
+    }
+    /// Memoizes a pure UI subtree keyed by `key`.
+    ///
+    /// While `key` and ambient environment (scale, viewport size, theme, system preferences,
+    /// focus, enabled state, scroll offsets) are unchanged and neither pointer nor keyboard
+    /// interaction targets the subtree, `body` is skipped and its recorded boxes splice straight
+    /// into the frame. Subtrees with side effects (timers, animations, popups, active text input,
+    /// tables, custom shapes, or HDR brightness) fall back to running live.
+    pub fn memo(&mut self, key: impl std::hash::Hash, body: impl FnOnce(&mut Self)) {
+        let Some(around) = self.open.last() else {
+            body(self);
+            return;
+        };
+        if around.cells || around.row > 0.0 || self.join_next || self.cells_next {
+            body(self);
+            return;
+        }
+        let (parent, layer, id_seed, children) = (around.at, around.layer, around.id_seed, around.children);
+        let slot_id = stir(fold(id_seed, hash((children, MEMO_SALT))));
+        let (key_hash, env_hash) = (hash(key), self.memo_env_hash(layer));
+        if self.try_memo_hit(slot_id, key_hash, env_hash, parent, layer) {
+            return;
+        }
+        self.memo_miss(slot_id, key_hash, env_hash, body);
+    }
+    /// Attempts to splice the cached subtree for `slot_id`; returns `true` on cache hit.
+    fn try_memo_hit(&mut self, slot_id: Id, key_hash: u64, env_hash: u64, parent: u32, layer: u32) -> bool {
+        if self.listening || !self.files.is_empty() || self.crossing.text.is_some() {
+            return false;
+        }
+        let has_key = !self.input.strokes.is_empty() || self.input.tabbed.is_some();
+        if !self.memo.can_reuse(slot_id, key_hash, env_hash, self.input.pointer, self.prev_pointer, self.focus, has_key) {
+            return false;
+        }
+        let drag_id = self.dragging.map_or(0, |(id, _)| id);
+        if self.memo.contains_id(slot_id, self.active) || self.memo.contains_id(slot_id, self.hot) || self.memo.contains_id(slot_id, drag_id) {
+            return false;
+        }
+        if !self.memo.scrollers_match(slot_id, &self.scrolls, &self.gutters) {
+            return false;
+        }
+        let Ui { memo, tree, text_said, same_text, blends, icons, reachable, scrollers, .. } = self;
+        let Some(meta) = memo.splice_full(slot_id, tree, parent, text_said, same_text, blends, icons, reachable, scrollers, layer) else {
+            return false;
+        };
+        if let Some(around) = self.open.last_mut() {
+            around.children += 1;
+        }
+        self.layout_key = fold(self.layout_key, meta.layout_sig);
+        self.offsets_key = fold(self.offsets_key, meta.offsets_sig);
+        if meta.has_hidden {
+            self.hiding = Some(Ui::keep_from_hidden);
+        }
+        true
+    }
+    /// Runs `body` inside an isolated id scope on a cache miss and captures the subtree if pure.
+    fn memo_miss(&mut self, slot_id: Id, key_hash: u64, env_hash: u64, body: impl FnOnce(&mut Self)) {
+        let was_hovered_rect = self.input.pointer.is_some_and(|p| self.memo.rect_contains(slot_id, p));
+        self.push_id(slot_id);
+        let snap = self.memo_snap();
+        let guard = self.memo.begin_miss(slot_id, key_hash, env_hash, self.tree.specs.len(), self.text_said, self.blends.len(), self.layout_key, self.offsets_key, self.focus);
+        body(self);
+        let pure = self.memo_snap() == snap;
+        if self.open.len() == snap.open && self.id_scopes.len() == snap.id_scopes {
+            self.pop_id();
+        }
+        if !pure {
+            self.memo.invalidate(slot_id);
+            return;
+        }
+        let Some((layout_sig, offsets_sig)) = self.memo.capture_full(&guard, &self.tree, self.text_said, &self.blends, &self.icons, Rect::EMPTY) else {
+            return;
+        };
+        self.layout_key = fold(guard.saved_layout_key, layout_sig);
+        self.offsets_key = fold(guard.saved_offsets_key, offsets_sig);
+        if was_hovered_rect || self.memo.contains_id(slot_id, self.hot) || self.memo.contains_id(slot_id, self.active) {
+            self.memo.mark_captured_live(slot_id);
+        }
+    }
+    /// Captures all side-effect counters checked before and after a [`Ui::memo`] miss.
+    fn memo_snap(&self) -> MemoSnap {
+        MemoSnap {
+            open: self.open.len(),
+            id_scopes: self.id_scopes.len(),
+            layers: self.layers.len(),
+            popups: self.popups.len(),
+            wake_calls: self.wake_calls,
+            again: self.again,
+            rovers: self.rovers.len(),
+            tracks: self.tracks.len(),
+            follows: self.follows.len(),
+            measures: self.measures.len(),
+            bar: self.bar.len(),
+            typed_in: self.typed_in,
+            shapes_used: self.shapes_used,
+            pointer_shown: self.pointer_shown,
+            moves_wanted: self.moves_wanted,
+            title_bar: self.window_state.title_bar,
+            takes_tab: self.takes_tab,
+            dialog_escape: self.dialog_escape,
+            touch_dragged: self.touch.dragged.len(),
+            touch_zooms: self.touch.zooms.len(),
+            asks_lists: self.asks.lists.len(),
+            scroll_requests: self.asks.scroll_requests.len(),
+            into_view: self.asks.into_view,
+            seconds: self.seconds.len(),
+            notified: self.notified.len(),
+            docks: self.docks.len(),
+            dock_bars: self.dock_bars.len(),
+            pan_zoom: self.pan_zoom_views.this_run.len(),
+            held_asked: self.input.held_asked,
+            enabled: self.enabled,
+            join_next: self.join_next,
+            cells_next: self.cells_next,
+            cursor: self.cursor,
+            notes: self.notes.len(),
+            dragging: self.dragging,
+            title_set: self.title.is_some(),
+            quit: self.quit,
+            on_top_set: self.on_top.is_some(),
+            forward: self.forward,
+            file_ask_set: self.file_ask.is_some(),
+            announced: self.announced.len(),
+            #[cfg(feature = "hdr")]
+            hdr_bright: self.light.bright.len(),
+        }
+    }
+    /// Hashes ambient UI environment that can affect layout or painting of a memoized subtree.
+    fn memo_env_hash(&self, layer: u32) -> u64 {
+        let t = &self.theme;
+        let p = &self.preferences.current;
+        let colors = [
+            t.bg.0,
+            t.panel.0,
+            t.raised.0,
+            t.hover.0,
+            t.selected.0,
+            t.line.0,
+            t.line_strong.0,
+            t.text.0,
+            t.text_dim.0,
+            t.text_faint.0,
+            t.accent.0,
+            t.on_accent.0,
+            t.red.0,
+            t.amber.0,
+            t.green.0,
+            t.blue.0,
+        ];
+        let fonts = (
+            t.font.face.number(),
+            t.font.size.to_bits(),
+            t.font.decoration as u8,
+            t.small_font.face.number(),
+            t.small_font.size.to_bits(),
+            t.small_font.decoration as u8,
+            t.radius.to_bits(),
+            t.control_height.to_bits(),
+            t.gap.to_bits(),
+        );
+        let contrast = p.high_contrast.map(|hc| [hc.background.0, hc.text.0, hc.link.0, hc.disabled.0, hc.selected.0, hc.selected_text.0, hc.button.0, hc.button_text.0]);
+        let prefs = (p.dark, p.reduced_motion, p.text_scale.to_bits(), p.accent.map(|c| c.0), contrast);
+        let ambient =
+            (self.scale.to_bits(), self.size.w.to_bits(), self.size.h.to_bits(), self.window_focused, self.enabled, self.listening, layer, self.edit_room[0].to_bits(), self.edit_room[1].to_bits());
+        hash((colors, fonts, prefs, ambient))
+    }
+    /// End-of-run housekeeping for [`Ui::memo`]: saves pointer and evicts untouched slots.
+    fn finish_memo(&mut self) {
+        self.prev_pointer = self.input.pointer;
+        self.memo.retain_used();
+    }
+    /// Sets the window's current display refresh rate in Hz (clamped to 30–360 Hz).
+    #[allow(dead_code)]
+    pub(crate) fn set_refresh_hz(&mut self, hz: f32) {
+        if hz.is_finite() && hz > 0.0 {
+            self.refresh_hz = hz.clamp(30.0, 360.0);
+        }
+    }
+    /// The current display refresh rate in Hz (e.g. 60, 120, 144, or 240).
+    #[must_use]
+    pub fn refresh_hz(&self) -> f32 {
+        self.refresh_hz
+    }
+    /// Target interval between animation frames for the current display (e.g. 8.33 ms at 120 Hz,
+    /// 4.17 ms at 240 Hz).
+    #[must_use]
+    pub fn frame_period(&self) -> Duration {
+        Duration::from_micros((1_000_000.0 / self.refresh_hz.clamp(30.0, 360.0)).round() as u64)
     }
     /// A number easing to `target` over `over`, where it would otherwise jump: give it what a
     /// size or position should be, and use what comes back. `id` names the number. While it
@@ -2498,7 +2835,7 @@ impl Ui {
         tween.asked = true;
         let value = tween.at(now, over);
         if value != target {
-            self.wake_after(FRAME);
+            self.wake_after(self.frame_period());
         }
         value
     }
@@ -2528,7 +2865,7 @@ impl Ui {
         let moving = state.step(now, target, spring);
         let value = state.value;
         if moving {
-            self.wake_after(FRAME);
+            self.wake_after(self.frame_period());
         }
         value
     }
@@ -2898,6 +3235,7 @@ impl Ui {
     fn write_afresh(&mut self) {
         self.tree.forget_sizes();
         self.marks.clear();
+        self.memo.clear();
         (self.stale, self.again) = (true, true);
     }
 }
@@ -2995,5 +3333,247 @@ impl Ui {
         self.root(Spec { id, fill, frame, ..Default::default() }, anchor, blocks);
         self.join_next = true;
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Length;
+    use crate::platform::LocalClipboard;
+    use crate::preferences::Preferences;
+    use crate::surface::Surface;
+    use crate::text::BuiltInFont;
+
+    fn test_ui(w: f32, h: f32) -> Ui {
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w, h }, 1.0);
+        ui
+    }
+
+    #[test]
+    fn ui_channel_delivers_background_messages() {
+        let ui = test_ui(200.0, 120.0);
+        let (tx, rx) = ui.channel::<i32>();
+        let worker = std::thread::spawn(move || {
+            tx.send(10);
+            tx.send_many([20, 30]);
+        });
+        worker.join().unwrap();
+        assert_eq!(rx.drain(), vec![10, 20, 30]);
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn memo_skips_closure_and_layout_on_hit() {
+        let mut ui = test_ui(320.0, 200.0);
+        let mut calls = 0usize;
+        let run_frame = |ui: &mut Ui, calls: &mut usize, counter: usize| {
+            ui.run(&mut |ui| {
+                ui.column().pad(8.0).gap(6.0).open();
+                ui.memo("static-panel", |ui| {
+                    *calls += 1;
+                    let panel = ui.theme.panel;
+                    ui.column().pad(6.0).gap(4.0).fill(panel).radius(6.0).open();
+                    ui.label("Cached heading");
+                    ui.label("Cached body line");
+                    let _ = ui.button("Cached action");
+                    ui.close();
+                });
+                ui.label(&format!("Outside counter: {counter}"));
+                ui.close();
+            });
+        };
+
+        // Frame 1: cold miss builds and lays out the panel.
+        run_frame(&mut ui, &mut calls, 0);
+        assert_eq!(calls, 1);
+        let key_after_miss = ui.layout_key;
+
+        // Frame 2: identical state with pointer outside hits memo AND skips relayout!
+        ui.event(Event::Move(pt(300.0, 190.0)));
+        run_frame(&mut ui, &mut calls, 0);
+        assert_eq!(calls, 1, "memoized closure must be skipped on hit");
+        assert_eq!(ui.layout_key, key_after_miss, "layout_key must match between miss and hit");
+        assert!(!ui.boxes_moved, "layout-skip fast path must trigger on memo hit");
+
+        // Frame 3: sibling state outside memo changes; memoized panel STILL hits!
+        run_frame(&mut ui, &mut calls, 1);
+        assert_eq!(calls, 1, "unrelated sibling change must not invalidate memo");
+    }
+
+    #[test]
+    fn memo_reruns_on_key_change_pointer_and_focus() {
+        let mut ui = test_ui(320.0, 220.0);
+        let mut key = 1u64;
+        let mut calls = 0usize;
+        let mut panel_rect = Rect::EMPTY;
+        let mut button_id: Id = 0;
+
+        let run_frame = |ui: &mut Ui, key: u64, calls: &mut usize, panel_rect: &mut Rect, button_id: &mut Id| {
+            ui.run(&mut |ui| {
+                ui.column().pad(10.0).gap(8.0).open();
+                ui.memo(key, |ui| {
+                    *calls += 1;
+                    let panel = ui.theme.panel;
+                    let r = ui.column().size(140.0, 80.0).pad(6.0).fill(panel).sense().open();
+                    if !r.rect.is_empty() {
+                        *panel_rect = r.rect;
+                    }
+                    let btn = ui.button("Inside");
+                    *button_id = btn.id;
+                    ui.close();
+                });
+                let _ = ui.button("Outside");
+                ui.close();
+            });
+        };
+
+        // Frame 1 (miss) + Frame 2 (hit with pointer far away).
+        ui.event(Event::Move(pt(280.0, 200.0)));
+        run_frame(&mut ui, key, &mut calls, &mut panel_rect, &mut button_id);
+        assert_eq!(calls, 1);
+        run_frame(&mut ui, key, &mut calls, &mut panel_rect, &mut button_id);
+        assert_eq!(calls, 1);
+        assert_ne!(button_id, 0);
+
+        // Key change forces a miss, then stabilizes on hit again.
+        key = 2;
+        run_frame(&mut ui, key, &mut calls, &mut panel_rect, &mut button_id);
+        assert_eq!(calls, 2);
+        run_frame(&mut ui, key, &mut calls, &mut panel_rect, &mut button_id);
+        assert_eq!(calls, 2);
+
+        // Pointer enters the memoized panel -> must rerun live.
+        let inside = pt(40.0, 40.0);
+        ui.event(Event::Move(inside));
+        run_frame(&mut ui, key, &mut calls, &mut panel_rect, &mut button_id);
+        assert!(calls >= 3, "pointer entering cached rect must trigger miss");
+        let after_enter = calls;
+
+        // Pointer leaves the memoized panel -> must rerun live once so hover clears, then hit.
+        ui.event(Event::Move(pt(280.0, 200.0)));
+        run_frame(&mut ui, key, &mut calls, &mut panel_rect, &mut button_id);
+        assert!(calls > after_enter, "pointer leaving cached rect must rerun to clear hover");
+        let after_leave = calls;
+        run_frame(&mut ui, key, &mut calls, &mut panel_rect, &mut button_id);
+        assert_eq!(calls, after_leave, "panel should hit again after pointer left");
+
+        // Focusing a widget inside the memoized panel must rerun live, and losing focus reruns once.
+        ui.set_focus(button_id);
+        run_frame(&mut ui, key, &mut calls, &mut panel_rect, &mut button_id);
+        assert!(calls > after_leave, "focus inside memo must trigger miss");
+        let after_focus = calls;
+        ui.set_focus(0);
+        run_frame(&mut ui, key, &mut calls, &mut panel_rect, &mut button_id);
+        assert!(calls > after_focus, "focus leaving memo must trigger one live rebuild");
+        let after_blur = calls;
+        run_frame(&mut ui, key, &mut calls, &mut panel_rect, &mut button_id);
+        assert_eq!(calls, after_blur, "panel should hit again once focus left");
+    }
+
+    #[test]
+    fn memo_hit_renders_pixel_identical_to_unmemoized_rich_subtree() {
+        fn rich_panel(ui: &mut Ui) {
+            let t = ui.theme;
+            ui.column().pad(12.0).gap(8.0).fill(t.panel).radius(10.0).border(t.line_strong, 1.5).shadow(8.0).open();
+            ui.row().gap(8.0).pad(6.0).gradient_across(Color::rgb(0x224466), Color::rgb(0x553377)).radius(6.0).open();
+            ui.label("Memoized Header");
+            ui.spacer();
+            let _ = ui.button("Apply");
+            ui.close();
+            ui.row().gap(6.0).open();
+            ui.el().size(48.0, 28.0).fill(t.accent).radii([8.0, 2.0, 8.0, 2.0]).show();
+            ui.el().w(Length::Grow(1.0)).pad(4.0).border_sides(t.line, Insets::xy(2.0, 1.0)).text("Wrapped rich body text inside a memoized card.", t.font, t.text).wrap().show();
+            ui.close();
+            ui.close();
+        }
+
+        let mut plain = test_ui(320.0, 220.0);
+        plain.run(&mut |ui| {
+            ui.column().pad(10.0).open();
+            rich_panel(ui);
+            ui.close();
+        });
+        let expected = Surface::draw(&mut plain, 1024).pixels;
+
+        let mut memoized = test_ui(320.0, 220.0);
+        let mut calls = 0usize;
+        let run_memo = |ui: &mut Ui, calls: &mut usize| {
+            ui.run(&mut |ui| {
+                ui.column().pad(10.0).open();
+                ui.memo(42u64, |ui| {
+                    *calls += 1;
+                    rich_panel(ui);
+                });
+                ui.close();
+            });
+        };
+        // Frame 1: miss; Frame 2: hit (closure skipped).
+        run_memo(&mut memoized, &mut calls);
+        assert_eq!(calls, 1);
+        run_memo(&mut memoized, &mut calls);
+        assert_eq!(calls, 1, "second frame must be a memo hit");
+        let actual = Surface::draw(&mut memoized, 1024).pixels;
+
+        assert_eq!(actual, expected, "memo hit frame must render pixel-for-pixel identical to unmemoized subtree");
+    }
+
+    #[test]
+    fn smooth_scroll_glides_settles_and_respects_reduced_motion() {
+        let mut ui = test_ui(200.0, 120.0);
+        assert!(!ui.smooth_scroll(), "smooth scroll defaults to off for deterministic headless tests");
+        ui.set_smooth_scroll(true);
+        assert!(ui.smooth_scroll());
+        ui.set_refresh_hz(60.0);
+        let step = ui.frame_period();
+
+        let run_scroll = |ui: &mut Ui| {
+            let mut offset = 0.0f32;
+            ui.run(&mut |ui| {
+                let r = ui.column().size(180.0, 100.0).scroll().open();
+                offset = ui.scroll_state(&r).offset[1];
+                ui.el().size(160.0, 800.0).show();
+                ui.close();
+            });
+            offset
+        };
+
+        // Initial layout and pointer over the scroll box.
+        ui.set_time(Duration::ZERO);
+        let _ = run_scroll(&mut ui);
+        ui.event(Event::Move(pt(40.0, 40.0)));
+        ui.event(Event::Wheel(0.0, 120.0));
+        let scroll_offset = run_scroll(&mut ui);
+
+        // Immediately after the wheel event, smooth scroll starts gliding and schedules next frame.
+        assert_eq!(scroll_offset, 0.0, "smooth wheel starts gliding from current offset");
+        assert_eq!(ui.wake_in(), Some(step), "active glide wakes at frame_period()");
+
+        // Advance one frame_period: offset moves partway toward 120.0 and keeps waking.
+        let mut now = step;
+        ui.set_time(now);
+        let mut scroll_offset = run_scroll(&mut ui);
+        assert!(scroll_offset > 10.0 && scroll_offset < 110.0, "mid-glide offset was {scroll_offset}");
+        assert_eq!(ui.wake_in(), Some(step));
+
+        // Keep stepping until settled; once settled it must snap cleanly to 120.0 with wake_in() == None.
+        for _ in 0..60 {
+            if ui.wake_in().is_none() {
+                break;
+            }
+            now += step;
+            ui.set_time(now);
+            scroll_offset = run_scroll(&mut ui);
+        }
+        assert_eq!(scroll_offset, 120.0, "glide must snap to exact target");
+        assert_eq!(ui.wake_in(), None, "settled glide must stop waking (0% idle CPU)");
+
+        // Under reduced_motion, wheel snaps immediately with no follow-up wakeups.
+        ui.set_preferences(Preferences { reduced_motion: true, ..Preferences::default() });
+        ui.event(Event::Wheel(0.0, 80.0));
+        let scroll_offset = run_scroll(&mut ui);
+        assert_eq!(scroll_offset, 200.0, "reduced_motion must snap immediately");
+        assert_eq!(ui.wake_in(), None, "reduced_motion must schedule no glide wakeups");
     }
 }

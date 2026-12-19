@@ -68,6 +68,7 @@ compile_error!("taut runs on Windows, Linux, macOS, iOS and the web so far: its 
 #[cfg(test)]
 extern crate self as taut;
 mod accessibility;
+mod actions;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
@@ -252,6 +253,7 @@ mod macos_sys;
 mod markdown;
 mod markdown_pages;
 mod markdown_view;
+mod memo;
 mod node_graph;
 mod normalization;
 #[cfg_attr(target_os = "android", allow(dead_code))] // (Desktop back ends only.)
@@ -293,6 +295,7 @@ mod rich_editor;
 #[cfg(feature = "ruby")]
 mod rich_ruby;
 mod rich_text;
+mod rope;
 mod ruby;
 mod saved_layout;
 mod scene;
@@ -437,13 +440,14 @@ mod xcursor;
 mod xinput;
 
 pub use accessibility::{AccessNode, Role};
+pub use actions::{Channel, Keymap, Keystroke, Sender, channel};
 pub use animation::Animation;
 pub use bidi::BidiText;
 pub use canvas::Canvas;
 pub use cells::{CellEditor, CellValue, EditedCell};
 pub use chart::{Chart, ChartView, Series};
 pub use clock::Time;
-pub use code_editor::{CodeEditor, StringSyntax, Syntax, TokenKind};
+pub use code_editor::{CodeEditor, Diagnostic, GutterMark, InlayHint, SemanticToken, StringSyntax, Syntax, TokenKind};
 pub use color::Color;
 pub use color_picker::RecentColors;
 pub use creative::TimelineTrack;

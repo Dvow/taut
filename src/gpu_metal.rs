@@ -543,6 +543,11 @@ impl Gpu {
     fn drawn_by_gpu(&mut self, shows: &mut Shows, ui: &mut Ui, area: Rect, place: [i32; 4], size: [usize; 2]) -> bool {
         let Some(list) = self.drawing(place) else { return false };
         let mut list = std::mem::take(list);
+        if list.cache_pressure() {
+            // SAFETY: the last frame (or nil, which answers nothing) was committed.
+            unsafe { send::<()>(shows.last, c"waitUntilCompleted", ()) };
+            list.reset_cache();
+        }
         list.record(ui, area, size.map(|side| side as i32));
         self.draw(shows, list, place)
     }

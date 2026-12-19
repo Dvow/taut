@@ -3,6 +3,32 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## Unreleased
+
+- **High-refresh display pacing & smooth scroll:** queries real monitor refresh rates on Windows
+  (`EnumDisplaySettingsW`), macOS (`NSScreen.maximumFramesPerSecond`), iOS
+  (`UIScreen.maximumFramesPerSecond`), and Wayland (`wl_output::mode`), exposing
+  `Screen::refresh_hz`, `Screen::frame_period`, `Ui::refresh_hz`, and `Ui::frame_period`. Windows
+  uses `CreateWaitableTimerExW` (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for sub-millisecond
+  120/144/240 Hz animation pacing while keeping 0% idle CPU. Added opt-in frame-rate-independent
+  smooth wheel scrolling (`Ui::set_smooth_scroll`, respecting `reduced_motion`).
+- **Windows per-glyph ClearType GPU text atlas & race-free cache resets:** `gpu-draw` now caches
+  individual ASCII ClearType glyphs once per `(font, px)` via dual-source blending (matching CPU
+  GDI within 1/255, zero uploads when scrolling unique lines) and drains in-flight GPU work before
+  resetting the persistent 2048×2048 cache texture whenever occupancy passes 80% across all six
+  `gpu-draw` backends. Fixed `premultiply_pixel` channel isolation on translucent cached pictures.
+- **Subtree memoization, async channels & scoped keymaps:** added `Ui::memo(key, |ui| …)` to splice
+  untouched subtrees without re-running their describe closure (5.1× faster on a 2,000-row sidebar),
+  `channel` / `Ui::channel` (`Sender<T>`, `Channel<T>`) for zero-dependency background-to-UI wake
+  delivery, `Ui::waker`, and `Keystroke` / `Keymap<A>` for focus-context-scoped keybinding dispatch.
+- **Rope-backed `CodeEditor` with full IDE overlays:** migrated `CodeEditor` to a flat chunked
+  superblock `Rope` with O(1) single-line edits and LSP UTF-16 helpers (`len_bytes`, `line_text`,
+  `byte_to_utf16`, `utf16_to_byte`, `line_col_to_byte`, `byte_to_line_col`), plus `SemanticToken`
+  overrides, `Diagnostic` wavy underlines with hover tooltips, inline `InlayHint` badges,
+  Tab-to-accept `ghost_text` completions, and `GutterMark` diff bars / breakpoint dots.
+- **IDE & 4K benchmarks:** added 100k-line `CodeEditor`, 4K dense 3-pane text grid, and memoized
+  IDE workspace benchmarks to `examples/bench.rs`.
+
 ## 0.5.0 (2026-12-18)
 
 - **Faster CPU 2D & 3D rendering:** bit-exact radial gradients and flat-interior outer shadows,

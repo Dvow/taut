@@ -333,6 +333,23 @@ which waits for the GPU instead of presenting). taut / GPUI, µs (nothing new: n
 - Without text, GPUI's frames take about as long: the cost is boxes, not letters.
 - From run to run the PC varied up to 3×; the table keeps each side's quickest.
 
+### IDE, 4K text grid & memoized workspace (2026-12-19)
+
+`cargo run -p taut --example bench --release` on Windows 11 (Ryzen 5 5600X, `rustc 1.100.1`, best of N runs, ending at finished pixels):
+
+| Workload | Metric | Result |
+| --- | --- | ---: |
+| 100,000-line `CodeEditor` (3.95 MB Rust, Rope-backed, 1200×800) | Type 1 char to pixels | 286 µs |
+| 100,000-line `CodeEditor` (3.95 MB Rust, 1200×800) | Jump to line 50,000 (warm) | 592 µs |
+| 4K dense text grid (3840×2160, 3 panes × 104 unique rows = 312 rows) | Single-line edit to pixels | 207 µs |
+| 4K dense text grid (3840×2160) | Partial edit upload vs full frame | 10.2 KB vs 31.64 MB (3,190× less) |
+| 4K dense text grid (3840×2160) | Full 4K redraw (CPU alone) | 5.91 ms (169 FPS) |
+| Memoized IDE workspace (2,000 untouched sidebar rows + active pane) | `ui.run` plain → `ui.memo` hit | 464 µs → 91 µs (5.1× faster) |
+| Memoized IDE workspace (2,000 untouched sidebar rows + active pane) | `ui.memo` hit + redraw to pixels | 225 µs |
+
+- Under `gpu-draw` on Windows, ASCII text runs cache individual ClearType glyphs once per `(font, px)` in the persistent 2048×2048 GPU atlas (`RUN` dual-source blend, matching GDI within 1/255) so scrolling through unique code lines uploads zero new atlas bytes once glyphs are warm; all GPU backends reset the cache cleanly between frames after an idle fence once occupancy passes 80%.
+- Animations, springs and smooth wheel scrolling (`Ui::set_smooth_scroll`) pace to each monitor's native refresh rate (`Ui::refresh_hz` / `Ui::frame_period` at 60/120/144/240 Hz via Windows `CreateWaitableTimerExW` high-resolution timers, macOS/iOS `maximumFramesPerSecond`, and Wayland `wl_output::mode`), returning to 0% CPU the moment motion settles.
+
 ### Picture files
 
 PNG reading and writing are the library's own. Against libpng 1.6.57 and zlib 1.3.1 on Ubuntu,
