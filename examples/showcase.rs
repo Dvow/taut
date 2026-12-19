@@ -1,14 +1,16 @@
-//! All-in-one interactive showcase for taut: zero dependencies, live Phong-lit liquid-chrome 3D
-//! world, real frosted-glass backdrop blur, damped spring physics, live node graph driving the 3D
-//! scene, 10,000-row virtualized sortable table, streaming charts, Rust code editor, struct
-//! inspector, markdown, SVG drawing, smooth cubic-Bezier sketch pad, and PDF export.
+//! All-in-one interactive showcase for taut: zero dependencies, live Phong/Blinn-Phong textured
+//! and chrome 3D world, frosted-glass backdrop blur, damped springs, node graph, 10k editable
+//! sortable table, streaming & zoomable charts, Rust code editor, struct inspector, markdown,
+//! WYSIWYG rich editor, SVG & Bezier sketch pad, Dock/Tree/PanZoom/Drag-and-Drop workspace,
+//! floating panels, second OS window, command palette, gamepad nav, PDF export, and printing.
 //!   cargo run --release --example showcase
 #![windows_subsystem = "windows"]
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 use taut::{
-    Align, Camera, Chart, CodeEditor, Color, Column, Date, Drawing, Field, Flow, Font, Graph, Inspector, Key, Length, Markdown, Mesh, MeshInstance, Mods, Node, Paper, Path, Pen, RichDoc, Role,
-    Selection, Series, Shadow, Spring, Syntax, Table, Theme, Time, TimelineTrack, Ui, Window, geom::rect,
+    Align, Backdrop, Camera, CellEditor, CellValue, Chart, ChartView, CodeEditor, Color, Column, Date, Dock, Drawing, Field, FileDialog, Flow, Font, Graph, Inspector, Key, Length, Markdown, Mesh,
+    MeshInstance, Mods, Node, PanZoom, Panel, Paper, Path, Pen, Picture, PrintJob, PrintOutcome, RichDoc, Role, SecondWindow, Selection, Series, Severity, Shadow, Span, Spring, Syntax, Table, Theme,
+    Time, TimelineTrack, TreeItem, TreeView, Ui, Window, geom::rect,
 };
 
 #[derive(Clone, Copy)]
@@ -66,8 +68,8 @@ const PALETTES: [Palette; 4] = [
     },
 ];
 
-const TABS: [&str; 7] = ["3D & Springs", "Charts & 10k", "Node Graph", "Code & Inspect", "Widgets & PDF", "Vector & SVG", "Studio Lab"];
-const SCULPTURES: [&str; 3] = ["Torus Knot", "DNA Helix", "Crystal Star"];
+const TABS: [&str; 8] = ["3D & Springs", "Charts & 10k", "Node Graph", "Code & Inspect", "Widgets & PDF", "Vector & SVG", "Studio Lab", "Workspace"];
+const SCULPTURES: [&str; 4] = ["Torus Knot", "DNA Helix", "Crystal Star", "Holo Cube"];
 const GRID: usize = 38;
 const KNOT_SEGS: usize = 108;
 const KNOT_SIDES: usize = 20;
@@ -110,7 +112,7 @@ const SVG_EMBLEM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 </svg>"##;
 
 const TABLE_COLS: [Column; 4] =
-    [Column::new("Node ID").px(108.0), Column::new("Region").px(110.0), Column::new("Load %").px(84.0).align(Align::End), Column::new("Latency").px(92.0).align(Align::End)];
+    [Column::new("Node ID").px(108.0), Column::new("Region").px(110.0).editable(CellEditor::Text), Column::new("Load %").px(84.0).align(Align::End), Column::new("Latency").px(92.0).align(Align::End)];
 
 #[derive(Clone)]
 struct SceneConfig {
@@ -174,6 +176,8 @@ struct Meshes {
     knot: Mesh,
     helix: Mesh,
     star: Mesh,
+    cube: Mesh,
+    holo_tex: Picture,
     ring: Mesh,
     crystal: Mesh,
     core: Mesh,
@@ -191,7 +195,7 @@ struct Meshes {
 
 struct TableRow {
     id: u32,
-    region: &'static str,
+    region: String,
     load: u16,
     latency_us: u16,
 }
@@ -206,6 +210,7 @@ struct Showcase {
     zen: bool,
     paused: bool,
     tags_on: bool,
+    specular_on: bool,
     cfg: SceneConfig,
     sim_time: f32,
     cam_yaw: f32,
@@ -227,6 +232,7 @@ struct Showcase {
     // Studio tabs state
     history_a: Vec<f32>,
     history_b: Vec<f32>,
+    chart_view: ChartView,
     sample_accum: f32,
     table: Table,
     table_sel: Selection,
@@ -250,6 +256,28 @@ struct Showcase {
     w_time: Time,
     w_secret: String,
     w_busy: bool,
+    w_seg: usize,
+    w_fold: bool,
+    w_step: usize,
+    w_page: usize,
+    w_search: String,
+    w_tags: Vec<String>,
+    w_tag_draft: String,
+    w_rating: f32,
+    w_banner: bool,
+    w_filter_only: bool,
+    // Overlays, Workspace & Desktop extras
+    cmd_open: bool,
+    about_open: bool,
+    file_dialog: FileDialog,
+    print_job: Option<PrintJob>,
+    tools_panel: Panel,
+    second_win: SecondWindow,
+    dock: Dock,
+    tree: TreeView,
+    split_w: f32,
+    pan_zoom: PanZoom,
+    drag_bucket: Vec<&'static str>,
     // Vector & SVG tab state
     liss_fx: f32,
     liss_fy: f32,
@@ -283,7 +311,7 @@ impl Showcase {
         let mut table_rows = Vec::with_capacity(TABLE_ROWS);
         for i in 0..TABLE_ROWS {
             let h = (i as u64).wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            table_rows.push(TableRow { id: i as u32 + 1, region: regions[(h >> 56) as usize % regions.len()], load: ((h >> 32) % 100) as u16, latency_us: (12 + ((h >> 16) % 480)) as u16 });
+            table_rows.push(TableRow { id: i as u32 + 1, region: regions[(h >> 56) as usize % regions.len()].into(), load: ((h >> 32) % 100) as u16, latency_us: (12 + ((h >> 16) % 480)) as u16 });
         }
         let table_order = (0..TABLE_ROWS).collect();
 
@@ -297,6 +325,7 @@ impl Showcase {
             zen: false,
             paused: false,
             tags_on: true,
+            specular_on: true,
             cfg: SceneConfig { title: "taut Studio".into(), speed: 1.0, wave_height: 1.15, blur: 14.0, wireframe: false, waves_on: true, auto_orbit: true },
             sim_time: 0.0,
             cam_yaw: 0.45,
@@ -317,6 +346,7 @@ impl Showcase {
             viewport_h: 820.0,
             history_a: (0..28).map(|i| 45.0 + 25.0 * (i as f32 * 0.35).sin()).collect(),
             history_b: (0..28).map(|i| 30.0 + 18.0 * (i as f32 * 0.25).cos()).collect(),
+            chart_view: ChartView::default(),
             sample_accum: 0.0,
             table: Table::default(),
             table_sel: Selection::default(),
@@ -339,6 +369,27 @@ impl Showcase {
             w_time: Time::now(),
             w_secret: "zero-dependencies".into(),
             w_busy: true,
+            w_seg: 0,
+            w_fold: true,
+            w_step: 1,
+            w_page: 0,
+            w_search: String::new(),
+            w_tags: vec!["rust".into(), "zero-deps".into(), "gui".into()],
+            w_tag_draft: String::new(),
+            w_rating: 4.5,
+            w_banner: true,
+            w_filter_only: false,
+            cmd_open: false,
+            about_open: false,
+            file_dialog: FileDialog::default(),
+            print_job: None,
+            tools_panel: Panel { open: false, ..Panel::new(56.0, 96.0, 240.0, 210.0) },
+            second_win: SecondWindow { open: false, ..SecondWindow::new(360.0, 250.0) },
+            dock: Dock::of(&["Explorer"]).beside(Dock::of(&["Pan & Zoom", "Drag & Drop"]), 0.38),
+            tree: TreeView::default(),
+            split_w: 175.0,
+            pan_zoom: PanZoom::default(),
+            drag_bucket: vec!["Dropped shaders appear here"],
             liss_fx: 3.0,
             liss_fy: 4.0,
             strokes: Vec::new(),
@@ -413,7 +464,7 @@ impl Showcase {
         self.table_order.sort_by(|&a, &b| {
             let ord = match col {
                 0 => rows[a].id.cmp(&rows[b].id),
-                1 => rows[a].region.cmp(rows[b].region),
+                1 => rows[a].region.cmp(&rows[b].region),
                 2 => rows[a].load.cmp(&rows[b].load),
                 _ => rows[a].latency_us.cmp(&rows[b].latency_us),
             };
@@ -678,6 +729,57 @@ fn build_geodesic(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
     (pts, tris, cols)
 }
 
+struct TexturedMesh {
+    pts: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    uvs: Vec<[f32; 2]>,
+}
+
+fn build_holo_cube() -> TexturedMesh {
+    let s = 2.65f32;
+    let faces: [[[f32; 3]; 4]; 6] = [
+        [[-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s]],
+        [[s, -s, -s], [-s, -s, -s], [-s, s, -s], [s, s, -s]],
+        [[s, -s, s], [s, -s, -s], [s, s, -s], [s, s, s]],
+        [[-s, -s, -s], [-s, -s, s], [-s, s, s], [-s, s, -s]],
+        [[-s, s, s], [s, s, s], [s, s, -s], [-s, s, -s]],
+        [[-s, -s, -s], [s, -s, -s], [s, -s, s], [-s, -s, s]],
+    ];
+    let (mut pts, mut tris, mut uvs) = (Vec::with_capacity(24), Vec::with_capacity(12), Vec::with_capacity(24));
+    for [a, b, c, d] in faces {
+        let base = pts.len() as u32;
+        pts.extend([a, b, c, d]);
+        uvs.extend([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+        tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+    }
+    TexturedMesh { pts, tris, uvs }
+}
+
+fn build_holo_texture(pal: Palette) -> (usize, Vec<u32>) {
+    let n = 128usize;
+    let mut px = vec![0u32; n * n];
+    for y in 0..n {
+        let v = y as f32 / (n - 1) as f32;
+        for x in 0..n {
+            let u = x as f32 / (n - 1) as f32;
+            let checker = ((x / 16 + y / 16) % 2) == 0;
+            let edge = x < 4 || x >= n - 4 || y < 4 || y >= n - 4;
+            let grid = (x % 16) == 0 || (y % 16) == 0;
+            let dist = ((u - 0.5).hypot(v - 0.5) * 2.0).clamp(0.0, 1.0);
+            let base = if checker { pal.panel.lerp(pal.primary, 0.42) } else { pal.panel.lerp(pal.secondary, 0.34) };
+            let col = if edge {
+                pal.highlight
+            } else if grid {
+                pal.primary.lerp(Color::WHITE, 0.35)
+            } else {
+                base.lerp(pal.tertiary, (1.0 - dist) * 0.45)
+            };
+            px[y * n + x] = col.0;
+        }
+    }
+    (n, px)
+}
+
 fn terrain_topology() -> Vec<[u32; 3]> {
     let mut tris = Vec::with_capacity((GRID - 1) * (GRID - 1) * 2);
     for z in 0..(GRID - 1) {
@@ -717,7 +819,7 @@ fn fill_terrain(pts: &mut Vec<[f32; 3]>, cols: &mut Vec<Color>, time: f32, amp: 
 
 fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
     let pal = app.active_palette();
-    if let Some(meshes) = &app.meshes {
+    if let Some(meshes) = &mut app.meshes {
         if app.applied_palette != app.palette {
             let (_, _, r_cols) = build_ring(64, 10, 5.2, 0.075, pal);
             ui.color_mesh(meshes.ring, r_cols);
@@ -729,6 +831,8 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
             ui.color_mesh(meshes.core, o_cols);
             let (_, _, s_cols) = build_crystal(4, pal);
             ui.color_mesh(meshes.shard, s_cols);
+            let (tw, tpx) = build_holo_texture(pal);
+            meshes.holo_tex = ui.add_picture(tw, tpx);
             app.applied_palette = app.palette;
         }
         return;
@@ -755,6 +859,12 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
     let star = ui.add_mesh(st_pts, st_tris);
     ui.color_mesh(star, st_cols);
 
+    let cb = build_holo_cube();
+    let cube = ui.add_mesh(cb.pts, cb.tris);
+    ui.set_mesh_uvs(cube, cb.uvs);
+    let (tw, tpx) = build_holo_texture(pal);
+    let holo_tex = ui.add_picture(tw, tpx);
+
     let (r_pts, r_tris, r_cols) = build_ring(64, 10, 5.2, 0.075, pal);
     let ring_count = r_tris.len();
     let ring = ui.add_mesh(r_pts, r_tris);
@@ -777,7 +887,27 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
 
     let emblem = ui.add_drawing(SVG_EMBLEM).expect("embedded SVG parses");
     let total_tris = terrain_tris.len() + knot_count + ring_count * 2 + core_count + crystal_count * 6 + shard_count * 16;
-    app.meshes = Some(Meshes { terrain, knot, helix, star, ring, crystal, core, shard, emblem, terrain_tris, terrain_pts, terrain_cols, knot_geom, knot_cols, helix_geom, helix_cols, total_tris });
+    app.meshes = Some(Meshes {
+        terrain,
+        knot,
+        helix,
+        star,
+        cube,
+        holo_tex,
+        ring,
+        crystal,
+        core,
+        shard,
+        emblem,
+        terrain_tris,
+        terrain_pts,
+        terrain_cols,
+        knot_geom,
+        knot_cols,
+        helix_geom,
+        helix_cols,
+        total_tris,
+    });
     app.applied_palette = app.palette;
 }
 
@@ -848,10 +978,15 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
 
     ensure_meshes(app, ui);
     step_simulation(app, ui);
+    ui.poll_gamepad();
     ui.wake_after(Duration::from_millis(8));
 
-    // Global hotkeys (only when no text/code box is focused).
-    let typing = app.tab == 3 || app.tab == 4 || app.tab == 6;
+    if ui.key(Key::Char('k'), Mods::CTRL) {
+        app.cmd_open = !app.cmd_open;
+    }
+
+    // Global hotkeys (only when no text/code box or command palette is focused).
+    let typing = app.cmd_open || app.about_open || app.tab == 3 || app.tab == 4 || app.tab == 6;
     if !typing {
         if ui.key(Key::Space, Mods::NONE) {
             app.paused = !app.paused;
@@ -879,7 +1014,7 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     let center_mat = transform_3x4([0.0, bob, 0.0], [time * 0.55, time * 0.80, time * 0.34], 1.0 + app.burst_energy * 0.12);
     let amp = if app.cfg.waves_on { app.cfg.wave_height } else { 0.05 };
 
-    let (terrain_m, center_m, ring_m, crystal_m, core_m, shard_m, emblem, total_tris) = {
+    let (terrain_m, center_m, holo_tex, ring_m, crystal_m, core_m, shard_m, emblem, total_tris) = {
         let m = app.meshes.as_mut().unwrap();
         fill_terrain(&mut m.terrain_pts, &mut m.terrain_cols, time, amp, app.burst_energy, app.burst_radius, pal);
         ui.set_mesh(m.terrain, m.terrain_pts.clone(), m.terrain_tris.clone());
@@ -896,15 +1031,26 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
                 ui.color_mesh(m.helix, m.helix_cols.clone());
                 m.helix
             }
-            _ => m.star,
+            2 => m.star,
+            _ => m.cube,
         };
-        (m.terrain, chosen, m.ring, m.crystal, m.core, m.shard, m.emblem, m.total_tris)
+        (m.terrain, chosen, m.holo_tex, m.ring, m.crystal, m.core, m.shard, m.emblem, m.total_tris)
     };
 
     let mut instances: Vec<MeshInstance> = Vec::with_capacity(30);
     instances.push(terrain_m.filled(Color::WHITE).outlined(pal.wire.with_alpha(if app.cfg.wireframe { 0.30 } else { 0.10 })));
 
-    let mut center_inst = if app.sculpture < 2 { center_m.filled(Color::WHITE).transform(center_mat).unlit().one_sided() } else { center_m.filled(Color::WHITE).transform(center_mat).one_sided() };
+    let mut center_inst = match app.sculpture {
+        0 | 1 => center_m.filled(Color::WHITE).transform(center_mat).unlit().one_sided(),
+        2 => {
+            let inst = center_m.filled(Color::WHITE).transform(center_mat).one_sided();
+            if app.specular_on { inst.specular(0.85, 42.0) } else { inst }
+        }
+        _ => {
+            let inst = center_m.filled(Color::WHITE).textured(holo_tex).transform(center_mat).one_sided();
+            if app.specular_on { inst.specular(0.90, 44.0) } else { inst }
+        }
+    };
     if app.cfg.wireframe {
         center_inst = center_inst.outlined(pal.highlight.with_alpha(0.32));
     }
@@ -927,6 +1073,9 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
         *slot = pos;
         let mat = transform_3x4(pos, [time * 1.5 + frac * 4.0, -angle * 1.4, time * 0.9], 0.74);
         let mut c = crystal_m.filled(Color::WHITE).transform(mat).one_sided();
+        if app.specular_on {
+            c = c.specular(0.75, 36.0);
+        }
         if app.cfg.wireframe {
             c = c.outlined(pal.primary.with_alpha(0.55));
         }
@@ -965,6 +1114,33 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     {
         app.spawn_burst(ptr.x - scene_box.rect.x, ptr.y - scene_box.rect.y, 32, false);
     }
+    if let Some(files) = ui.files_dropped(&scene_box) {
+        ui.notice(&format!("Dropped {} file(s): {}", files.len(), files[0].display()));
+    }
+    if let Some(text) = ui.text_dropped(&scene_box) {
+        ui.notice(&format!("Dropped text: {}", text.chars().take(40).collect::<String>()));
+    }
+    if ui.context_menu(&scene_box) {
+        if ui.menu_item("Launch Burst\tB").clicked {
+            app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 56, true);
+        }
+        ui.menu_checkbox(&mut app.paused, "Pause Simulation\tSpace");
+        ui.menu_checkbox(&mut app.cfg.wireframe, "Wireframe Overlay");
+        ui.menu_checkbox(&mut app.specular_on, "Blinn-Phong Specular");
+        if ui.submenu("Sculpture") {
+            let mut pick = app.sculpture as u8;
+            for (idx, name) in SCULPTURES.iter().enumerate() {
+                ui.menu_radio(&mut pick, idx as u8, name);
+            }
+            app.sculpture = pick as usize;
+            ui.close();
+        }
+        ui.separator();
+        ui.menu_checkbox(&mut app.tools_panel.open, "Floating Tools Panel");
+        ui.menu_checkbox(&mut app.second_win.open, "Second OS Window");
+        ui.menu_checkbox(&mut app.devtools, "DevTools Inspector\tF12");
+        ui.close();
+    }
 
     // Layer 1..4 isolated inside `ui.scope` so dynamic FX/tags NEVER shift HUD button IDs!
     let (w, h) = (app.viewport_w, app.viewport_h);
@@ -978,9 +1154,10 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     ui.scope("fx", |ui| draw_particles_and_trail(ui, app, pal));
 
     // Layer 5: Frosted-Glass Studio HUD
-    ui.scope("hud", |ui| draw_studio_hud(ui, app, pal, emblem, total_tris));
+    ui.scope("hud", |ui| draw_studio_hud(ui, app, pal, emblem, holo_tex, total_tris));
 
     ui.close();
+    draw_global_overlays(ui, app, pal);
     ui.devtools_toggle(&mut app.devtools);
 }
 
@@ -1151,7 +1328,7 @@ fn catmull_rom_cubics(pts: &[[f32; 2]]) -> Vec<[[f32; 2]; 4]> {
     out
 }
 
-fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawing, total_tris: usize) {
+fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawing, holo_tex: Picture, total_tris: usize) {
     let t = ui.theme;
     let blur = app.cfg.blur;
     let zen_vis = ui.spring(ui.id("zen_vis"), if app.zen { 0.0 } else { 1.0 }, Spring::SNAPPY);
@@ -1175,6 +1352,34 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
     let pulse = 0.5 + 0.5 * (app.sim_time * 3.8).sin();
     ui.el().size(9.0, 9.0).radius(4.5).gradient_around(&[(0.0, pal.highlight), (0.55, pal.primary), (1.0, pal.primary.with_alpha(0.25 + 0.6 * pulse))]).show();
     ui.text(&app.cfg.title, t.font.bold(), Color::WHITE);
+    let menu_btn = ui.button("Menu");
+    ui.tooltip(&menu_btn, "File, Windows, Sculptures & View");
+    if menu_btn.clicked {
+        ui.open_popup(menu_btn.id, menu_btn.rect);
+    }
+    if ui.menu(menu_btn.id) {
+        if ui.menu_item("Command Palette…\tCtrl+K").clicked {
+            app.cmd_open = true;
+        }
+        if ui.menu_item("Open File Dialog…").clicked {
+            app.file_dialog.pick(".");
+        }
+        if ui.menu_item("Export PDF Report").clicked {
+            export_pdf_report(ui, app);
+        }
+        if ui.menu_item("Print Report…").clicked {
+            app.print_job = Some(taut::print(build_pdf_paper(app), "taut Studio Report"));
+        }
+        ui.separator();
+        ui.menu_checkbox(&mut app.tools_panel.open, "Floating Tools Panel");
+        ui.menu_checkbox(&mut app.second_win.open, "Second OS Window");
+        ui.menu_checkbox(&mut app.devtools, "DevTools Overlay\tF12");
+        ui.separator();
+        if ui.menu_item("About taut Studio…").clicked {
+            app.about_open = true;
+        }
+        ui.close();
+    }
     stat_pill(ui, &format!("{:.0} fps", app.fps_smooth), pal.primary);
     stat_pill(ui, &format!("{:.1} ms", app.frame_ms_smooth), pal.secondary);
     stat_pill(ui, &format!("{:.1}k tris", total_tris as f32 / 1000.0), pal.tertiary);
@@ -1243,10 +1448,15 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
         }
     }
     ui.el().size(1.0, 16.0).fill(Color::rgba(255, 255, 255, 28)).show();
-    if ui.button(if app.zen { "Show UI" } else { "Zen [Z]" }).clicked {
+    let cmd_btn = ui.button("Ctrl+K");
+    ui.tooltip(&cmd_btn, "Open Command Palette");
+    if cmd_btn.clicked {
+        app.cmd_open = true;
+    }
+    if ui.button(if app.zen { "Show UI" } else { "Zen" }).clicked {
         app.zen = !app.zen;
     }
-    if ui.primary_button("Burst [B]").clicked {
+    if ui.primary_button("Burst").clicked {
         app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 56, true);
     }
     ui.close();
@@ -1260,9 +1470,10 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
             1 => room_charts_and_table(ui, app, pal, room_blur, slide_y, zen_vis),
             2 => room_node_graph(ui, app, pal, room_blur, slide_y, zen_vis),
             3 => room_code_and_inspector(ui, app, pal, room_blur, slide_y, zen_vis),
-            4 => room_widgets_and_pdf(ui, app, pal, room_blur, slide_y, zen_vis),
+            4 => room_widgets_and_pdf(ui, app, pal, holo_tex, room_blur, slide_y, zen_vis),
             5 => room_vector_and_svg(ui, app, pal, emblem, room_blur, slide_y, zen_vis),
-            _ => room_studio_lab(ui, app, pal, room_blur, slide_y, zen_vis),
+            6 => room_studio_lab(ui, app, pal, room_blur, slide_y, zen_vis),
+            _ => room_workspace(ui, app, pal, room_blur, slide_y, zen_vis),
         });
     }
 }
@@ -1282,8 +1493,8 @@ fn room_3d_and_springs(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32,
     ui.text("drag · scroll · click", t.small_font, Color::rgba(255, 255, 255, 115));
     ui.close();
 
-    // Sculpture switcher
-    ui.row().gap(6.0).open();
+    // Sculpture switcher (2x2 grid for 4 sculptures including UV-textured Holo Cube)
+    ui.grid(2).gap(6.0).open();
     for (idx, name) in SCULPTURES.iter().enumerate() {
         let on = app.sculpture == idx;
         let b = ui
@@ -1310,10 +1521,11 @@ fn room_3d_and_springs(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32,
     slider_row(ui, "Waves", &mut app.cfg.wave_height, 0.0..=2.4, 1, "", pal.secondary);
     slider_row(ui, "Blur", &mut app.cfg.blur, 0.0..=32.0, 0, "px", pal.highlight);
 
-    ui.row().gap(6.0).open();
+    ui.wrapping_row().gap(6.0).open();
     let pause_lbl = if app.paused { "Play" } else { "Pause" };
     ui.toggle(&mut app.paused, pause_lbl);
     ui.toggle(&mut app.cfg.wireframe, "Wire");
+    ui.toggle(&mut app.specular_on, "Spec");
     ui.toggle(&mut app.cfg.auto_orbit, "Orbit");
     ui.toggle(&mut app.tags_on, "Tags");
     ui.close();
@@ -1376,23 +1588,29 @@ fn room_charts_and_table(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f3
         .opacity(vis.clamp(0.0, 1.0))
         .open();
 
-    // Left: Streaming live charts
-    glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).open();
-    ui.text("LIVE STREAMING CHARTS", t.small_font.bold(), pal.primary);
+    // Left: Streaming & interactive zoom/pan charts + sparklines
+    glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).scroll().open();
+    ui.row().align(Align::Spread, Align::Center).with(|ui| {
+        ui.text("LIVE STREAMING CHARTS (WHEEL ZOOM / DRAG PAN)", t.small_font.bold(), pal.primary);
+    });
     let series = [Series::area("Signal A", &app.history_a).color(pal.primary).smooth(), Series::line("Signal B", &app.history_b).color(pal.secondary).smooth()];
     let avail_w = (ui.available_size().w).max(240.0);
-    ui.chart(&Chart::of(&series), avail_w, 185.0);
+    ui.chart_view(&mut app.chart_view, &Chart::of(&series), avail_w, 170.0);
+    ui.row().gap(10.0).with(|ui| {
+        ui.plot_lines(&app.history_a, (avail_w * 0.5 - 8.0).max(110.0), 40.0);
+        ui.plot_bars(&app.history_b, (avail_w * 0.5 - 8.0).max(110.0), 40.0);
+    });
     ui.separator();
     ui.text("CLUSTER MIX (RING CHART)", t.small_font.bold(), pal.secondary);
     let share = [38.0, 27.0, 19.0, 16.0];
     let ring = [Series::ring("Load", &share)];
-    ui.chart(&Chart::of(&ring).categories(&["us-east", "eu-west", "ap-south", "other"]), avail_w, 130.0);
+    ui.chart(&Chart::of(&ring).categories(&["us-east", "eu-west", "ap-south", "other"]), avail_w, 120.0);
     ui.close();
 
-    // Right: 10,000-row virtualized sortable table over live 3D!
+    // Right: 10,000-row virtualized sortable & editable table over live 3D!
     glass_card(ui, pal, blur, Length::Px(460.0), Length::Grow(1.0)).open();
     ui.row().align(Align::Start, Align::Center).gap(8.0).open();
-    ui.text("10,000-ROW VIRTUALIZED TABLE", t.small_font.bold(), pal.primary);
+    ui.text("10,000-ROW EDITABLE TABLE (F2 / CTRL+C)", t.small_font.bold(), pal.primary);
     ui.spacer();
     ui.text(&format!("{} selected", app.table_sel.len()), t.small_font.mono(), pal.highlight);
     ui.close();
@@ -1402,13 +1620,37 @@ fn room_charts_and_table(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f3
     if tbl.changed {
         app.sort_table();
     }
+    let cells = |row: usize, col: usize| {
+        let r = &app.table_rows[app.table_order[row]];
+        match col {
+            0 => format!("node-{:05}", r.id),
+            1 => r.region.clone(),
+            2 => format!("{}%", r.load),
+            _ => format!("{} µs", r.latency_us),
+        }
+    };
+    for change in ui.cell_changes(&tbl, &TABLE_COLS, cells) {
+        if change.column == 1
+            && let CellValue::Text(v) = change.value
+        {
+            app.table_rows[app.table_order[change.row]].region = v;
+        }
+    }
+    let (rows_ref, order_ref) = (&app.table_rows, &app.table_order);
+    ui.copy_rows(
+        &tbl,
+        app.table_sel.iter().map(|row| {
+            let r = &rows_ref[order_ref[row]];
+            [format!("node-{:05}", r.id), r.region.clone(), format!("{}%", r.load), format!("{} µs", r.latency_us)]
+        }),
+    );
     for visible in ui.rows(TABLE_ROWS, 26.0) {
         let row = &app.table_rows[app.table_order[visible]];
         if ui.selectable_row(visible, app.table_sel.contains(visible)).clicked {
             app.table_sel.click(visible, ui.mods());
         }
         ui.text(&format!("node-{:05}", row.id), t.small_font.mono(), Color::WHITE);
-        ui.text(row.region, t.small_font, Color::rgba(255, 255, 255, 180));
+        ui.cell(&row.region);
         let col = if row.load > 80 {
             pal.secondary
         } else if row.load > 50 {
@@ -1501,23 +1743,24 @@ fn room_code_and_inspector(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: 
     ui.close();
 }
 
-fn room_widgets_and_pdf(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, slide_y: f32, vis: f32) {
+fn room_widgets_and_pdf(ui: &mut Ui, app: &mut Showcase, pal: Palette, holo_tex: Picture, blur: f32, slide_y: f32, vis: f32) {
     let t = ui.theme;
     ui.row()
         .place((Align::Center, Align::End))
         .offset(0.0, -18.0 + slide_y)
-        .w(Length::Px((app.viewport_w - 48.0).clamp(680.0, 1080.0)))
-        .h(Length::Px((app.viewport_h - 145.0).clamp(340.0, 500.0)))
+        .w(Length::Px((app.viewport_w - 48.0).clamp(680.0, 1140.0)))
+        .h(Length::Px((app.viewport_h - 140.0).clamp(340.0, 540.0)))
         .gap(14.0)
         .opacity(vis.clamp(0.0, 1.0))
         .open();
 
-    // Left: Sliders, Switches, Radios, Pickers
+    // Left: Sliders, Switches, Radios, Pickers, Segmented, Fold, Rich text
     glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).scroll().open();
-    ui.text("TACTILE WIDGETS", t.small_font.bold(), pal.primary);
-    ui.row().gap(14.0).open();
+    ui.text("TACTILE & FORM WIDGETS", t.small_font.bold(), pal.primary);
+    ui.row().gap(14.0).align(Align::Start, Align::Center).open();
     ui.switch(&mut app.w_switch, "Frosted glass");
     ui.checkbox(&mut app.w_check, "Glow trails");
+    ui.segmented(&mut app.w_seg, &["Fast", "Balanced", "Ultra"]);
     ui.close();
     app.cfg.blur = if app.w_switch { app.cfg.blur.max(12.0) } else { 0.0 };
 
@@ -1542,36 +1785,92 @@ fn room_widgets_and_pdf(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32
         ui.spinner();
     }
     ui.close();
+    if ui.fold(&mut app.w_fold, "Rich Text, Vertical CJK & Loading") {
+        let spans = [Span::text("Built with "), Span::text("zero crates").bold().color(pal.primary), Span::text(" — click "), Span::text("burst").link(), Span::text(" or try vertical text:")];
+        if ui.rich(&spans) == Some(3) {
+            app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 38, true);
+        }
+        ui.row().gap(14.0).align(Align::Start, Align::Center).with(|ui| {
+            ui.el().h(Length::Px(74.0)).pad(6.0).radius(8.0).fill(pal.bg.with_alpha(0.5)).with(|ui| {
+                ui.vertical_paragraph("縦書き日本語\nゼロ依存");
+            });
+            ui.column().grow().gap(6.0).with(|ui| {
+                ui.skeleton().show();
+                ui.skeleton().w(Length::Px(140.0)).show();
+            });
+        });
+    }
     ui.close();
 
-    // Right: Live Color Picker, Date/Time, Toasts, PDF Export!
+    // Right: Web/App Controls, Pickers, Popover, Split Button, Print & PDF
     glass_card(ui, pal, blur, Length::Grow(1.0), Length::Grow(1.0)).scroll().open();
-    ui.text("PICKERS, TOASTS & PDF EXPORT", t.small_font.bold(), pal.secondary);
+    ui.row().align(Align::Spread, Align::Center).with(|ui| {
+        ui.text("APP PARTS, PICKERS, PRINT & PDF", t.small_font.bold(), pal.secondary);
+        ui.row().gap(6.0).align(Align::Start, Align::Center).with(|ui| {
+            ui.avatar("taut Studio", Some(holo_tex), 26.0);
+            ui.shortcut("Ctrl+K");
+        });
+    });
+    if app.w_banner {
+        app.w_banner = !ui.banner(Severity::Info, "Tip: right-click the 3D scene or press Ctrl+K / F12").clicked;
+        if ui.button("Try F12").clicked {
+            app.devtools = !app.devtools;
+        }
+        ui.close();
+    }
+    if let Some(crumb) = ui.breadcrumbs(&["Studio", "Modules", "Showcase"]) {
+        ui.notice(&format!("Jumped to breadcrumb #{crumb}"));
+    }
+    ui.steps(&mut app.w_step, &["Design", "Benchmark", "Ship"]);
+    ui.row().gap(10.0).align(Align::Start, Align::Center).with(|ui| {
+        ui.rating(&mut app.w_rating, 5, 0.5);
+        ui.pagination(&mut app.w_page, 8);
+    });
+    ui.search(&mut app.w_search, "Filter modules…");
+    ui.tag_input(&mut app.w_tags, &mut app.w_tag_draft, "Add tag + Enter");
+
     ui.row().gap(10.0).align(Align::Start, Align::Center).open();
     ui.label("Live 3D Accent:");
     if ui.color_picker(&mut app.w_tint).changed {
         app.custom_accent = Some(app.w_tint);
         app.applied_palette = usize::MAX;
     }
-    ui.close();
-
-    ui.row().gap(10.0).open();
     ui.date(&mut app.w_date);
     ui.time(&mut app.w_time, false);
     ui.close();
 
     ui.separator();
-    ui.row().gap(8.0).open();
-    if ui.button("Launch Toast").clicked {
-        ui.notice("Zero dependencies, frosted glass, 60 FPS!");
+    ui.wrapping_row().gap(8.0).open();
+    let split = ui.split_button("Export PDF");
+    if split.clicked {
+        export_pdf_report(ui, app);
     }
-    if ui.primary_button("Export PDF Report").clicked {
-        let path = std::env::temp_dir().join("taut_showcase_report.pdf");
-        let pdf = build_pdf_snapshot(app);
-        match std::fs::write(&path, pdf) {
-            Ok(()) => ui.notice(&format!("Saved PDF -> {}", path.display())),
-            Err(e) => ui.notice(&format!("PDF write failed: {e}")),
+    if ui.menu(split.id) {
+        if ui.menu_item("Export PDF Report").clicked {
+            export_pdf_report(ui, app);
         }
+        if ui.menu_item("Print via System Dialog…").clicked {
+            app.print_job = Some(taut::print(build_pdf_paper(app), "taut Studio Report"));
+        }
+        ui.close();
+    }
+    let pop_btn = ui.button("Filter ▾");
+    if pop_btn.clicked {
+        ui.open_popup(pop_btn.id, pop_btn.rect);
+    }
+    if ui.popover(pop_btn.id) {
+        ui.checkbox(&mut app.w_filter_only, "Only GPU-accelerated");
+        ui.checkbox(&mut app.specular_on, "Blinn-Phong Specular");
+        ui.close();
+    }
+    if ui.button("Modal Dialog").clicked {
+        app.about_open = true;
+    }
+    if ui.button("File Dialog").clicked {
+        app.file_dialog.pick(".");
+    }
+    if ui.button("Toast").clicked {
+        ui.notice("Zero dependencies, frosted glass, 60 FPS!");
     }
     ui.close();
     ui.close();
@@ -1706,7 +2005,7 @@ fn stat_pill(ui: &mut Ui, text: &str, color: Color) {
     ui.close();
 }
 
-fn build_pdf_snapshot(app: &Showcase) -> Vec<u8> {
+fn build_pdf_paper(app: &Showcase) -> Paper {
     let pal = app.active_palette();
     let mut paper = Paper::new();
     paper.title = "taut Studio Snapshot".into();
@@ -1736,7 +2035,231 @@ fn build_pdf_snapshot(app: &Showcase) -> Vec<u8> {
     paper.end();
     paper.link(rect(64.0, 310.0, 200.0, 20.0), "https://github.com/Dvow/taut");
     paper.text("Generated with zero third-party crates by taut::Paper", 64.0, 316.0, Font::new(11.0), Color::rgb(0x2563eb));
-    paper.to_pdf()
+    paper
+}
+
+fn export_pdf_report(ui: &mut Ui, app: &Showcase) {
+    let path = std::env::temp_dir().join("taut_showcase_report.pdf");
+    match std::fs::write(&path, build_pdf_paper(app).to_pdf()) {
+        Ok(()) => ui.notice(&format!("Saved PDF -> {}", path.display())),
+        Err(e) => ui.notice(&format!("PDF write failed: {e}")),
+    }
+}
+
+fn workspace_tree_children(under: Option<usize>) -> Vec<TreeItem> {
+    match under {
+        None => vec![TreeItem::with_children(1, "src"), TreeItem::with_children(2, "examples"), TreeItem::new(3, "include/taut.h"), TreeItem::new(4, "Cargo.toml")],
+        Some(1) => vec![TreeItem::new(10, "canvas.rs"), TreeItem::new(11, "scene_raster.rs"), TreeItem::new(12, "creative.rs"), TreeItem::new(13, "rich_editor.rs"), TreeItem::new(14, "gamepad.rs")],
+        Some(2) => vec![TreeItem::new(20, "showcase.rs"), TreeItem::new(21, "overlay.rs"), TreeItem::new(22, "bench.rs")],
+        _ => Vec::new(),
+    }
+}
+
+fn room_workspace(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, slide_y: f32, vis: f32) {
+    let t = ui.theme;
+    glass_card(ui, pal, blur, Length::Px((app.viewport_w - 48.0).clamp(680.0, 1180.0)), Length::Px((app.viewport_h - 135.0).clamp(360.0, 560.0)))
+        .place((Align::Center, Align::End))
+        .offset(0.0, -18.0 + slide_y)
+        .opacity(vis.clamp(0.0, 1.0))
+        .with(|ui| {
+            ui.row().gap(8.0).align(Align::Start, Align::Center).with(|ui| {
+                ui.text("DOCK, TREE, PAN-ZOOM, DRAG & WINDOWS", t.small_font.bold(), pal.primary);
+                ui.spacer();
+                if ui.button(if app.tools_panel.open { "Hide Floating Panel" } else { "Floating Panel" }).clicked {
+                    app.tools_panel.open = !app.tools_panel.open;
+                }
+                if ui.button(if app.second_win.open { "Close 2nd Window" } else { "2nd OS Window" }).clicked {
+                    app.second_win.open = !app.second_win.open;
+                }
+                if ui.button("File Dialog").clicked {
+                    app.file_dialog.pick(".");
+                }
+                if ui.button("Ctrl+K Palette").clicked {
+                    app.cmd_open = true;
+                }
+            });
+            ui.text(
+                "Drag dock tabs to split or float · XInput gamepad D-pad/Stick/A/B/LB/RB active automatically · Drop external files onto the 3D viewport",
+                t.small_font,
+                Color::rgba(255, 255, 255, 145),
+            );
+
+            ui.dock(&mut app.dock);
+            if ui.docked(&mut app.dock, "Explorer") {
+                ui.row().grow().gap(6.0).with(|ui| {
+                    ui.column().w(Length::Px(app.split_w.clamp(110.0, 260.0))).h(Length::Grow(1.0)).with(|ui| {
+                        for row in ui.tree_view(&mut app.tree, 22.0, workspace_tree_children) {
+                            if ui.tree_row(&mut app.tree, row).double_clicked {
+                                let item = app.tree.item(row);
+                                ui.notice(&format!("Opened tree item #{item}"));
+                            }
+                            ui.close();
+                        }
+                        ui.close();
+                    });
+                    ui.splitter(&mut app.split_w, 110.0, 260.0);
+                    ui.column().grow().pad(8.0).gap(6.0).radius(8.0).fill(pal.bg.with_alpha(0.45)).with(|ui| {
+                        ui.text("Tree + Splitter", t.small_font.bold(), pal.secondary);
+                        ui.paragraph("Lazy TreeView only builds visible rows. Drag the splitter bar to resize this pane.");
+                    });
+                });
+                ui.close();
+            }
+            if ui.docked(&mut app.dock, "Pan & Zoom") {
+                ui.pan_zoom(&mut app.pan_zoom, "Architecture Blueprint", 0.25..=4.0);
+                let blocks = [
+                    (rect(24.0, 24.0, 170.0, 74.0), "Ui::describe", "Immediate API, 0 crates", pal.primary),
+                    (rect(230.0, 24.0, 170.0, 74.0), "Layout & Diff", "Only dirty rects redraw", pal.secondary),
+                    (rect(128.0, 134.0, 178.0, 74.0), "CPU / GPU / 3D", "Multi-core & GPU draw", pal.tertiary),
+                ];
+                for (r, title, sub, accent) in blocks {
+                    if ui.in_view(r) {
+                        ui.column().offset(r.x, r.y).size(r.w, r.h).pad(10.0).gap(4.0).radius(10.0).fill(pal.panel.with_alpha(0.92)).border(accent.with_alpha(0.8), 1.5).with(|ui| {
+                            ui.text(title, t.small_font.bold(), Color::WHITE);
+                            ui.text(sub, t.small_font, accent);
+                        });
+                    }
+                }
+                ui.close();
+                ui.close();
+            }
+            if ui.docked_closable(&mut app.dock, "Drag & Drop") {
+                const ITEMS: [&str; 4] = ["Bloom Shader", "Mica Glass", "Blinn-Phong Specular", "Spring Damper"];
+                ui.row().grow().gap(12.0).pad(8.0).with(|ui| {
+                    ui.column().w(Length::Px(190.0)).gap(6.0).with(|ui| {
+                        ui.text("DRAG ITEMS ->", t.small_font.bold(), pal.primary);
+                        for (idx, name) in ITEMS.iter().enumerate() {
+                            let item = ui.selectable(false, name);
+                            if ui.drag_source(&item, idx as u64 + 1) {
+                                ui.text(name, t.small_font.bold(), pal.highlight);
+                                ui.close();
+                            }
+                        }
+                    });
+                    let dragging = ui.drag_payload().is_some();
+                    let drop_zone = ui
+                        .column()
+                        .grow()
+                        .pad(12.0)
+                        .gap(6.0)
+                        .radius(10.0)
+                        .fill(if dragging { pal.primary.with_alpha(0.16) } else { pal.bg.with_alpha(0.45) })
+                        .border(if dragging { pal.primary } else { Color::rgba(255, 255, 255, 32) }, 1.5)
+                        .open();
+                    ui.text("DROP PIPELINE ZONE", t.small_font.bold(), pal.secondary);
+                    for entry in &app.drag_bucket {
+                        ui.label(entry);
+                    }
+                    ui.close();
+                    if let Some(id) = ui.dropped(&drop_zone)
+                        && let Some(&name) = ITEMS.get(id.saturating_sub(1) as usize)
+                    {
+                        app.drag_bucket.push(name);
+                        ui.notice(&format!("Added {name} to pipeline"));
+                    }
+                });
+                ui.close();
+            }
+            ui.close();
+        });
+}
+
+fn draw_global_overlays(ui: &mut Ui, app: &mut Showcase, pal: Palette) {
+    let t = ui.theme;
+    // Floating draggable & resizable Panel
+    if ui.panel(&mut app.tools_panel, "Quick Tools") {
+        ui.text("Floating Panel Layer", t.small_font.bold(), pal.primary);
+        slider_row(ui, "Speed", &mut app.cfg.speed, 0.0..=3.0, 1, "x", pal.primary);
+        slider_row(ui, "Blur", &mut app.cfg.blur, 0.0..=32.0, 0, "px", pal.secondary);
+        ui.checkbox(&mut app.specular_on, "Specular highlights");
+        if ui.primary_button("Burst!").clicked {
+            app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 48, true);
+        }
+        ui.close();
+    }
+
+    // Native Second OS Window sharing live app state!
+    if ui.window(&mut app.second_win, "taut Telemetry Pop-out") {
+        ui.column().grow().pad(14.0).gap(10.0).with(|ui| {
+            ui.text("SECOND NATIVE OS WINDOW", t.small_font.bold(), pal.primary);
+            ui.text(&format!("{:.0} fps · {:.1} ms frame", app.fps_smooth, app.frame_ms_smooth), t.font.mono(), Color::WHITE);
+            ui.plot_lines(&app.history_a, 320.0, 72.0);
+            ui.row().gap(10.0).align(Align::Start, Align::Center).with(|ui| {
+                ui.label("Accent:");
+                if ui.color_picker(&mut app.w_tint).changed {
+                    app.custom_accent = Some(app.w_tint);
+                    app.applied_palette = usize::MAX;
+                }
+            });
+            if ui.primary_button("Trigger Main Burst").clicked {
+                app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 56, true);
+            }
+        });
+        ui.close();
+    }
+
+    // Modal Dialog
+    if app.about_open {
+        let outside = ui.dialog();
+        ui.text("taut Studio — Zero-Dependency Rust GUI", t.font.bold(), pal.primary);
+        ui.paragraph("Single-crate Rust GUI with 3D textured/specular meshes, frosted glass, springs, 10k editable tables, charts, node graphs, WYSIWYG rich text, creative controls, docking, DevTools, gamepad navigation, PDF export, and printing.");
+        ui.row().gap(8.0).with(|ui| {
+            if ui.primary_button("Close").clicked || outside.clicked {
+                app.about_open = false;
+            }
+        });
+        ui.close();
+    }
+
+    // File Dialog
+    if let Some(path) = ui.file_dialog(&mut app.file_dialog) {
+        ui.notice(&format!("Picked file: {}", path.display()));
+    }
+
+    // Print Job status
+    if let Some(outcome) = app.print_job.as_ref().and_then(PrintJob::outcome) {
+        app.print_job = None;
+        let msg = match outcome {
+            PrintOutcome::Sent => "Report sent to printer",
+            PrintOutcome::Closed => "Print dialog cancelled",
+            _ => "Printing unavailable on this system",
+        };
+        ui.notice(msg);
+    }
+
+    // Command Palette (Ctrl+K)
+    const COMMANDS: [&str; 15] = [
+        "Room: 3D & Springs",
+        "Room: Charts & 10k Table",
+        "Room: Node Graph",
+        "Room: Code & Inspect",
+        "Room: Widgets & PDF",
+        "Room: Vector & SVG",
+        "Room: Studio Lab",
+        "Room: Workspace (Dock/Tree/PanZoom)",
+        "Action: Switch to UV-Textured Holo Cube",
+        "Action: Launch Particle Burst\tB",
+        "Action: Toggle Zen Mode\tZ",
+        "Action: Toggle Floating Tools Panel",
+        "Action: Toggle Second OS Window",
+        "Action: Toggle DevTools Overlay\tF12",
+        "Action: Export PDF Report",
+    ];
+    if let Some(cmd) = ui.command_palette(&mut app.cmd_open, &COMMANDS) {
+        match cmd {
+            0..=7 => app.tab = cmd,
+            8 => {
+                app.tab = 0;
+                app.sculpture = 3;
+            }
+            9 => app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 56, true),
+            10 => app.zen = !app.zen,
+            11 => app.tools_panel.open = !app.tools_panel.open,
+            12 => app.second_win.open = !app.second_win.open,
+            13 => app.devtools = !app.devtools,
+            _ => export_pdf_report(ui, app),
+        }
+    }
 }
 
 fn room_studio_lab(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, slide_y: f32, vis: f32) {
@@ -1809,7 +2332,7 @@ fn room_studio_lab(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, sli
 
 fn main() {
     let mut app = Showcase::new();
-    let window = Window { title: "taut Studio — All-in-One Live Showcase", width: 1320.0, height: 820.0, ..Default::default() };
+    let window = Window { title: "taut Studio — All-in-One Live Showcase", width: 1320.0, height: 820.0, backdrop: Backdrop::Mica, ..Default::default() };
     taut::run(window, move |ui| describe(&mut app, ui));
 }
 
@@ -1828,14 +2351,25 @@ mod tests {
         let mut surface = Surface::default();
         for tab in 0..TABS.len() {
             app.tab = tab;
+            app.sculpture = tab % SCULPTURES.len();
             ui.set_time(Duration::from_millis((tab as u64 + 1) * 32));
             let changed = ui.run(&mut |ui| describe(&mut app, ui));
             surface.redraw(&mut ui, changed);
             let _ = Surface::draw(&mut ui, 64);
         }
+        // Exercise Command Palette, Modal Dialog, Floating Panel, and Holo Cube textured 3D!
+        app.sculpture = 3;
+        app.tools_panel.open = true;
+        app.about_open = true;
+        app.cmd_open = true;
+        ui.set_time(Duration::from_millis(320));
+        let changed = ui.run(&mut |ui| describe(&mut app, ui));
+        surface.redraw(&mut ui, changed);
+        (app.tools_panel.open, app.about_open, app.cmd_open) = (false, false, false);
+
         // Switch to Charts & 10k table, hover over the table on the right, click, and scroll!
         app.tab = 1;
-        ui.set_time(Duration::from_millis(300));
+        ui.set_time(Duration::from_millis(350));
         let changed = ui.run(&mut |ui| describe(&mut app, ui));
         surface.redraw(&mut ui, changed);
         let table_pt = pt(980.0, 560.0);
