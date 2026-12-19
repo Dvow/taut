@@ -1085,7 +1085,8 @@ fn build_torus_knot() -> KnotGeom {
         for j in 0..KNOT_SIDES {
             let nj = (j + 1) % KNOT_SIDES;
             let (a, b, c, d) = ((i * KNOT_SIDES + j) as u32, (ni * KNOT_SIDES + j) as u32, (ni * KNOT_SIDES + nj) as u32, (i * KNOT_SIDES + nj) as u32);
-            tris.extend([[a, b, c], [a, c, d]]);
+            // Clockwise in screen space (y down) so the outer tube wall shows under `.one_sided()`.
+            tris.extend([[a, c, b], [a, d, c]]);
         }
     }
     KnotGeom { pts, norms, uvs, tris }
@@ -1120,7 +1121,8 @@ fn build_double_helix() -> KnotGeom {
             for j in 0..sides {
                 let nj = (j + 1) % sides;
                 let (a, b, c, d) = (base_idx + (i * sides + j) as u32, base_idx + ((i + 1) * sides + j) as u32, base_idx + ((i + 1) * sides + nj) as u32, base_idx + (i * sides + nj) as u32);
-                tris.extend([[a, b, c], [a, c, d]]);
+                // Clockwise in screen space (y down) so the outer helix wall shows under `.one_sided()`.
+                tris.extend([[a, c, b], [a, d, c]]);
             }
         }
     }
@@ -1182,7 +1184,7 @@ fn build_crystal(rings: usize, pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, V
     }
     for i in 0..rings {
         let (a, b) = ((2 + i) as u32, (2 + (i + 1) % rings) as u32);
-        tris.extend([[0, b, a], [1, a, b]]);
+        tris.extend([[0, a, b], [1, b, a]]);
     }
     (pts, tris, cols)
 }
@@ -1264,7 +1266,7 @@ fn build_geodesic(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
         let ca = pts.len() as u32;
         pts.push(mid(pts[c], pts[a]));
         let (a, b, c) = (a as u32, b as u32, c as u32);
-        tris.extend([[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]);
+        tris.extend([[a, ca, ab], [b, ab, bc], [c, bc, ca], [ab, ca, bc]]);
     }
     let cols = pts.iter().map(|p| pal.secondary.lerp(pal.highlight, (p[1] * 0.5 + 0.5).clamp(0.0, 1.0))).collect();
     (pts, tris, cols)
@@ -1744,7 +1746,7 @@ fn build_gold_shard() -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
     }
     for i in 0..rings {
         let (a, b) = ((2 + i) as u32, (2 + (i + 1) % rings) as u32);
-        tris.extend([[0, b, a], [1, a, b]]);
+        tris.extend([[0, a, b], [1, b, a]]);
     }
     (pts, tris, cols)
 }
@@ -5073,5 +5075,56 @@ mod tests {
         let _ = ui.run(&mut |ui| describe(&mut app, ui));
         let cam_ground = world_height(app.world.cam_pos[0], app.world.cam_pos[2]);
         assert!(app.world.cam_pos[1] >= cam_ground + 1.35, "Camera dipped below terrain: y={} ground={}", app.world.cam_pos[1], cam_ground);
+    }
+
+    #[test]
+    fn all_closed_3d_meshes_face_outward_under_one_sided_culling() {
+        // Under taut's screen-space CW convention, a closed outward-facing mesh has negative
+        // signed volume (`sum(dot(a, cross(b, c))) < 0`), and every tube triangle's cross product
+        // points opposite its outward vertex normal (`dot(cross(b - a, c - a), n) < 0`).
+        let signed_vol = |pts: &[[f32; 3]], tris: &[[u32; 3]]| -> f32 { tris.iter().map(|&[ia, ib, ic]| dot3(pts[ia as usize], cross3(pts[ib as usize], pts[ic as usize]))).sum() };
+        let check_tube = |name: &str, geom: &KnotGeom| {
+            let bad = geom
+                .tris
+                .iter()
+                .filter(|&&[ia, ib, ic]| {
+                    let (a, b, c) = (geom.pts[ia as usize], geom.pts[ib as usize], geom.pts[ic as usize]);
+                    let face = cross3([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+                    let n = geom.norms[ia as usize];
+                    dot3(face, n) >= 0.0
+                })
+                .count();
+            assert_eq!(bad, 0, "{name} has {bad} inverted (inside-out) triangles!");
+        };
+        let pal = PALETTES[0];
+        let knot = build_torus_knot();
+        check_tube("torus_knot", &knot);
+        assert!(signed_vol(&knot.pts, &knot.tris) < -1.0, "torus_knot signed volume must be negative");
+        let helix = build_double_helix();
+        check_tube("double_helix", &helix);
+
+        let (r_pts, r_tris, _) = build_ring(16, 6, 5.2, 0.2, pal);
+        assert!(signed_vol(&r_pts, &r_tris) < -1.0, "ring inverted");
+        let (c_pts, c_tris, _) = build_crystal(6, pal);
+        assert!(signed_vol(&c_pts, &c_tris) < -1.0, "crystal inverted");
+        let (g_pts, g_tris, _) = build_gold_shard();
+        assert!(signed_vol(&g_pts, &g_tris) < -1.0, "gold_shard inverted");
+        let (st_pts, st_tris, _) = build_star_crystal(pal);
+        assert!(signed_vol(&st_pts, &st_tris) < -1.0, "star_crystal inverted");
+        let (geo_pts, geo_tris, _) = build_geodesic(pal);
+        assert!(signed_vol(&geo_pts, &geo_tris) < -1.0, "geodesic inverted");
+        let cube = build_holo_cube();
+        assert!(signed_vol(&cube.pts, &cube.tris) < -1.0, "holo_cube inverted");
+        let (sp_pts, sp_tris) = build_shaded_sphere(5, 8);
+        assert!(signed_vol(&sp_pts, &sp_tris) < -0.1, "sphere inverted");
+        let (cp_pts, cp_tris) = build_capsule(7);
+        assert!(signed_vol(&cp_pts, &cp_tris) < -0.1, "capsule inverted");
+        let (ct_pts, ct_tris) = build_char_torso();
+        assert!(signed_vol(&ct_pts, &ct_tris) < -0.1, "char_torso inverted");
+        let (ch_pts, ch_tris) = build_char_head();
+        assert!(signed_vol(&ch_pts, &ch_tris) < -0.1, "char_head inverted");
+        let world = AetherWorld::new();
+        let stone = build_world_stone(&world.platforms);
+        assert!(signed_vol(&stone.pts, &stone.tris) < -1.0, "world_stone inverted");
     }
 }
