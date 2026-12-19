@@ -1340,7 +1340,10 @@ export class Page {
             made.fresh = true;
             this.wake(0);
         });
-        element.addEventListener("ended", () => Object.assign(made, { ended: true, wanted: false }));
+        element.addEventListener("ended", () => {
+            Object.assign(made, { ended: true, wanted: false, fresh: true });
+            this.wake(0);
+        });
         const tracksChanged = () => {
             made.tracksChanged = true;
             this.wake(0);
@@ -1507,7 +1510,7 @@ export class Page {
         if (!element || element.seeking || element.readyState < 2 || !element.videoWidth) {
             return 0;
         }
-        const time = made.shown >= 0 && !element.paused ? made.shown : element.currentTime;
+        const time = made.shown >= 0 && !element.paused && !element.ended ? made.shown : element.currentTime;
         if (!made.fresh && time === made.given) {
             return 0;
         }
