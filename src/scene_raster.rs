@@ -444,7 +444,8 @@ impl Frame<'_> {
         let last = self.pieces.len().saturating_sub(1);
         let mut prev_alone = false;
         for (number, piece) in self.pieces.iter().enumerate() {
-            let alone = piece.triangles.len() + piece.lines.len() < self.piece_alone || self.workers == 1;
+            let tex_big = piece.texture.is_some() && self.size[0] * self.size[1] >= 500_000;
+            let alone = (piece.triangles.len() + piece.lines.len() < self.piece_alone && !tex_big) || self.workers == 1;
             if !alone && prev_alone {
                 self.step.wait();
             }
@@ -1090,25 +1091,45 @@ fn draw_tex_span(
     (v, dv): (&mut f32, f32),
     (w, dw): (&mut f32, f32),
 ) {
-    for (pixel, kept) in pixels.iter_mut().zip(depth) {
-        if *z < *kept {
-            put_texel(pixel, kept, *z, tex, (tw, th, tw_f, th_f), (*u, *v, *w), shade, spec);
+    // 16-pixel affine sub-spans cut per-pixel float divisions by 16× while staying perspective-accurate.
+    const SUB: usize = 16;
+    let mut off = 0usize;
+    let len = pixels.len();
+    while off < len {
+        let n = (len - off).min(SUB);
+        let (u0, v0) = uv_at(*u, *v, *w);
+        let nf = n as f32;
+        let (un, vn, wn) = (*u + du * nf, *v + dv * nf, *w + dw * nf);
+        let (u1, v1) = uv_at(un, vn, wn);
+        let (step_u, step_v) = ((u1 - u0) / nf, (v1 - v0) / nf);
+        let (mut cu, mut cv) = (u0, v0);
+        for (pixel, kept) in pixels[off..off + n].iter_mut().zip(&mut depth[off..off + n]) {
+            if *z < *kept {
+                put_texel(pixel, kept, *z, tex, (tw, th, tw_f, th_f), (cu, cv), shade, spec);
+            }
+            (*z, cu, cv) = (*z + dz, cu + step_u, cv + step_v);
         }
-        (*z, *u, *v, *w) = (*z + dz, *u + du, *v + dv, *w + dw);
+        (*u, *v, *w) = (un, vn, wn);
+        off += n;
     }
+}
+
+#[inline(always)]
+fn uv_at(u: f32, v: f32, w: f32) -> (f32, f32) {
+    let inv = if w > 0.0 { 1.0 / w } else { 0.0 };
+    (u * inv, v * inv)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn put_texel(pixel: &mut u32, kept: &mut f32, z: f32, tex: &[u32], (tw, th, tw_f, th_f): (usize, usize, f32, f32), (u, v, w): (f32, f32, f32), shade: u32, spec: u32) {
-    let inv = if w > 0.0 { 1.0 / w } else { 0.0 };
-    let tx = (((u * inv).rem_euclid(1.0) * tw_f) as usize).min(tw - 1);
-    let ty = (((v * inv).rem_euclid(1.0) * th_f) as usize).min(th - 1);
+fn put_texel(pixel: &mut u32, kept: &mut f32, z: f32, tex: &[u32], (tw, th, tw_f, th_f): (usize, usize, f32, f32), (u, v): (f32, f32), shade: u32, spec: u32) {
+    let tx = (((u - u.floor()) * tw_f) as usize).min(tw - 1);
+    let ty = (((v - v.floor()) * th_f) as usize).min(th - 1);
     let texel = unsafe { *tex.get_unchecked(ty * tw + tx) };
     if texel >> 24 == 0 {
         return;
     }
-    let lit = add_spec(dimmed(texel, shade), spec);
+    let lit = if shade == 255 && spec == 0 { texel } else { add_spec(dimmed(texel, shade), spec) };
     if lit >> 24 == 255 {
         (*pixel, *kept) = (lit, z);
     } else {
@@ -1155,19 +1176,44 @@ impl Blend {
     fn row<const SOLID: bool>(&self, pixels: &mut [u32], depth: &mut [f32], [mut deep, step]: [f32; 2], first: [f32; 2]) {
         let [blue, green, red, solid, near] = &self.parts;
         let (mut b, mut g, mut r, mut w) = (blue.in_pixel(first[0], first[1]), green.in_pixel(first[0], first[1]), red.in_pixel(first[0], first[1]), near.in_pixel(first[0], first[1]));
-        let mut a = if SOLID { 0.0 } else { solid.in_pixel(first[0], first[1]) };
+        if SOLID {
+            let mut off = 0usize;
+            let len = pixels.len();
+            while off < len {
+                let n = (len - off).min(16);
+                let nf = n as f32;
+                let (bn, gn, rn, wn) = (b + blue.across * nf, g + green.across * nf, r + red.across * nf, w + near.across * nf);
+                let (f0, f1) = (1.0 / w, 1.0 / wn);
+                let (r0, g0, b0) = (r * f0, g * f0, b * f0);
+                let (dr, dg, db) = ((rn * f1 - r0) / nf, (gn * f1 - g0) / nf, (bn * f1 - b0) / nf);
+                solid_subspan(&mut pixels[off..off + n], &mut depth[off..off + n], (&mut deep, step), [r0, g0, b0], [dr, dg, db]);
+                (b, g, r, w) = (bn, gn, rn, wn);
+                off += n;
+            }
+            return;
+        }
+        let mut a = solid.in_pixel(first[0], first[1]);
         for (pixel, kept) in pixels.iter_mut().zip(depth) {
             if deep < *kept {
                 let far = 1.0 / w;
                 let rgb = ((r * far).clamp(0.0, 255.0) as u32) << 16 | ((g * far).clamp(0.0, 255.0) as u32) << 8 | (b * far).clamp(0.0, 255.0) as u32;
-                (*pixel, *kept) = if SOLID { (0xff00_0000 | rgb, deep) } else { (Color(((a * far).clamp(0.0, 255.0) as u32) << 24 | rgb).over(*pixel, 255), *kept) };
+                *pixel = Color(((a * far).clamp(0.0, 255.0) as u32) << 24 | rgb).over(*pixel, 255);
             }
             deep += step;
-            (b, g, r, w) = (b + blue.across, g + green.across, r + red.across, w + near.across);
-            if !SOLID {
-                a += solid.across;
-            }
+            (b, g, r, w, a) = (b + blue.across, g + green.across, r + red.across, w + near.across, a + solid.across);
         }
+    }
+}
+
+/// Fills up to 16 opaque Gouraud-interpolated pixels with zero per-pixel float divisions.
+#[inline(always)]
+fn solid_subspan(pixels: &mut [u32], depth: &mut [f32], (deep, step): (&mut f32, f32), [mut r, mut g, mut b]: [f32; 3], [dr, dg, db]: [f32; 3]) {
+    for (pixel, kept) in pixels.iter_mut().zip(depth) {
+        if *deep < *kept {
+            let rgb = (r.clamp(0.0, 255.0) as u32) << 16 | (g.clamp(0.0, 255.0) as u32) << 8 | b.clamp(0.0, 255.0) as u32;
+            (*pixel, *kept) = (0xff00_0000 | rgb, *deep);
+        }
+        (*deep, r, g, b) = (*deep + step, r + dr, g + dg, b + db);
     }
 }
 

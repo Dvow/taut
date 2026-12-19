@@ -187,10 +187,12 @@ struct Meshes {
     ship: Mesh,
     bolt: Mesh,
     track: Mesh,
-    unit_box: Mesh,
     sphere: Mesh,
     capsule: Mesh,
     char_torso: Mesh,
+    char_head: Mesh,
+    cape: Mesh,
+    gold_shard: Mesh,
     sword: Mesh,
     slash_arc: Mesh,
     shadow_disc: Mesh,
@@ -584,9 +586,10 @@ impl AetherWorld {
             ([26.0, 18.0], 1.3, false),
             ([4.2, -12.5], 1.05, true),
         ];
+        let spawn_y = ground_on_platforms(&platforms, 0.0, 5.8, 0.5);
         Self {
             px: 0.0,
-            py: 1.15,
+            py: spawn_y,
             pz: 5.8,
             vx: 0.0,
             vy: 0.0,
@@ -717,12 +720,12 @@ fn resolve_world_obstacles(trees: &[([f32; 2], f32, bool)], x: &mut f32, z: &mut
 
 fn world_height(x: f32, z: f32) -> f32 {
     let r = x.hypot(z);
-    // Keep central shrine plaza flat; gentle rolling hills outside; shallow pond basin to south.
+    // Flat central shrine plaza, gentle elevated sunlit meadows outside, and one deep Azure Pond south.
     let plaza_flat = ((r - 6.0) / 5.5).clamp(0.0, 1.0);
-    let hills = ((x * 0.09).sin() * (z * 0.085).cos() * 2.4 + ((x * 0.14 - z * 0.12).cos() * 1.1)) * plaza_flat;
+    let hills = (0.55 + (x * 0.09).sin() * (z * 0.085).cos() * 1.9 + ((x * 0.14 - z * 0.12).cos() * 0.85)) * plaza_flat;
     let north_ridge = ((-z - 14.0).max(0.0) * 0.14).min(3.4);
     let pond_d = (x - 2.0).hypot(z - 18.5);
-    let pond_dip = if pond_d < 8.5 { -((1.0 - pond_d / 8.5).powi(2)) * 1.35 } else { 0.0 };
+    let pond_dip = if pond_d < 9.2 { -((1.0 - pond_d / 9.2).powi(2)) * 2.15 } else { 0.0 };
     (hills + north_ridge + pond_dip).max(-1.1)
 }
 
@@ -1396,26 +1399,6 @@ fn build_highway(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
     (pts, tris, cols)
 }
 
-fn build_unit_box() -> TexturedMesh {
-    let s = 0.5f32;
-    let faces: [[[f32; 3]; 4]; 6] = [
-        [[-s, -s, s], [s, -s, s], [s, s, s], [-s, s, s]],
-        [[s, -s, -s], [-s, -s, -s], [-s, s, -s], [s, s, -s]],
-        [[s, -s, s], [s, -s, -s], [s, s, -s], [s, s, s]],
-        [[-s, -s, -s], [-s, -s, s], [-s, s, s], [-s, s, -s]],
-        [[-s, s, s], [s, s, s], [s, s, -s], [-s, s, -s]],
-        [[-s, -s, -s], [s, -s, -s], [s, -s, s], [-s, -s, s]],
-    ];
-    let (mut pts, mut tris, mut uvs) = (Vec::with_capacity(24), Vec::with_capacity(12), Vec::with_capacity(24));
-    for [a, b, c, d] in faces {
-        let base = pts.len() as u32;
-        pts.extend([a, b, c, d]);
-        uvs.extend([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
-        tris.extend([[base, base + 2, base + 1], [base, base + 3, base + 2]]);
-    }
-    TexturedMesh { pts, tris, uvs }
-}
-
 fn build_stone_texture() -> (usize, Vec<u32>) {
     let n = 128usize;
     let mut px = vec![0u32; n * n];
@@ -1724,6 +1707,48 @@ fn build_char_torso() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     (pts, tris)
 }
 
+fn build_char_head() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    // Smooth stylized rounded head (clean silhouette, 6×10 sphere).
+    let (mut pts, tris) = build_shaded_sphere(6, 10);
+    for p in &mut pts {
+        *p = [p[0] * 0.58, p[1] * 0.58, p[2] * 0.56];
+    }
+    (pts, tris)
+}
+
+fn build_cape() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    // Tapered flowing cloth cape anchored at top-center shoulder origin `(0, 0, 0)` and
+    // hanging downward along `-Y` with a graceful backward billow along `-Z`.
+    let rows: [(f32, f32, f32); 4] = [(0.00, 0.24, 0.00), (-0.34, 0.29, -0.04), (-0.70, 0.34, -0.09), (-1.04, 0.39, -0.14)];
+    let (mut pts, mut tris) = (Vec::with_capacity(12), Vec::with_capacity(12));
+    for (y, hw, z) in rows {
+        pts.extend([[-hw, y, z], [0.0, y, z - 0.03], [hw, y, z]]);
+    }
+    for r in 0..3u32 {
+        let a = r * 3;
+        let b = (r + 1) * 3;
+        tris.extend([[a, a + 1, b], [a + 1, b + 1, b], [a + 1, a + 2, b + 1], [a + 2, b + 2, b + 1]]);
+    }
+    (pts, tris)
+}
+
+fn build_gold_shard() -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
+    let rings = 6usize;
+    let (mut pts, mut cols, mut tris) = (Vec::with_capacity(rings + 2), Vec::with_capacity(rings + 2), Vec::with_capacity(rings * 2));
+    pts.extend([[0.0, 1.55, 0.0], [0.0, -1.55, 0.0]]);
+    cols.extend([Color::rgb(0xfffbeb), Color::rgb(0xd97706)]);
+    for i in 0..rings {
+        let a = (i as f32 / rings as f32) * TAU;
+        pts.push([a.cos() * 0.78, 0.0, a.sin() * 0.78]);
+        cols.push(Color::rgb(0xfacc15).lerp(Color::rgb(0xfef08a), (i % 2) as f32 * 0.5));
+    }
+    for i in 0..rings {
+        let (a, b) = ((2 + i) as u32, (2 + (i + 1) % rings) as u32);
+        tris.extend([[0, b, a], [1, a, b]]);
+    }
+    (pts, tris, cols)
+}
+
 fn build_world_static(trees: &[([f32; 2], f32, bool)], platforms: &[WorldPlatform]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
     // Single unified multi-core baked static world mesh:
     // 1) 360° Golden-hour twilight 3D Sky Dome + glowing sun halo (enables 100% opaque fast blit!)
@@ -1747,26 +1772,26 @@ fn build_world_static(trees: &[([f32; 2], f32, bool)], platforms: &[WorldPlatfor
         for gx in 0..n {
             let x = -half + gx as f32 * step;
             let h = world_height(x, z);
-            let is_water = h < -0.20;
-            pts.push([x, h.max(-0.22), z]);
+            let pond_d = (x - 2.0).hypot(z - 18.5);
+            let is_water = pond_d < 8.8 && h < -0.10;
+            pts.push([x, if is_water { -0.12 } else { h }, z]);
 
             let normal = if is_water { [0.0, 1.0, 0.0] } else { norm3([world_height(x - eps, z) - world_height(x + eps, z), 2.0 * eps, world_height(x, z - eps) - world_height(x, z + eps)]) };
             let ndl = dot3(normal, sun).clamp(0.0, 1.0);
             let slope = 1.0 - normal[1].clamp(0.0, 1.0);
             let r = x.hypot(z);
-            let pond_d = (x - 2.0).hypot(z - 18.5);
             let meadow_patch = ((x * 0.17).sin() * (z * 0.15).cos() * 0.5 + 0.5).clamp(0.0, 1.0);
 
             let albedo = if is_water {
-                water_shallow.lerp(water_deep, ((-h - 0.20) * 1.1).clamp(0.0, 1.0))
-            } else if pond_d < 9.6 && h < 0.18 {
+                water_shallow.lerp(water_deep, ((-h - 0.10) * 1.1).clamp(0.0, 1.0))
+            } else if pond_d < 10.2 && h < 0.28 {
                 sand
             } else if r < 8.4 || ((x - 2.0).abs() < 1.8 && z > 3.5 && z < 15.0) {
                 path_col.lerp(grass_sun, ((r - 6.0) / 3.0).clamp(0.0, 1.0) * 0.45)
             } else if slope > 0.16 || h > 2.8 {
                 grass_shade.lerp(cliff, ((slope * 3.8).max((h - 2.5) * 0.45)).clamp(0.0, 1.0))
             } else {
-                grass_shade.lerp(grass_sun, (h * 0.35 + 0.35).clamp(0.0, 1.0)).lerp(meadow_gold, meadow_patch * 0.32)
+                grass_shade.lerp(grass_sun, (h * 0.32 + 0.28).clamp(0.0, 1.0)).lerp(meadow_gold, meadow_patch * 0.30)
             };
 
             let mut lit = if is_water { albedo.lerp(Color::rgb(0xfcd34d), 0.14 + meadow_patch * 0.14) } else { albedo.lerp(sky_tint, 0.42).lerp(albedo.lerp(sun_tint, 0.22), 0.22 + ndl * 0.78) };
@@ -1892,7 +1917,7 @@ fn build_world_stone(platforms: &[WorldPlatform]) -> TexturedMesh {
     };
     for plat in platforms.iter().filter(|p| p.textured) {
         let is_sky = plat.top_y > 5.0;
-        let base_y = if is_sky { plat.top_y - 1.25 } else { world_height(plat.x, plat.z) - 0.65 };
+        let base_y = if is_sky { plat.top_y - 1.25 } else { world_height(plat.x, plat.z) - 1.55 };
         let h = (plat.top_y - base_y).max(0.45);
         add_box([plat.x, base_y + h * 0.5, plat.z], [plat.w, h, plat.d]);
     }
@@ -1900,8 +1925,9 @@ fn build_world_stone(platforms: &[WorldPlatform]) -> TexturedMesh {
         add_box([sx, 4.45, sz], [1.05, 0.28, 1.05]);
     }
     for ([rx, rz], h) in [([16.0f32, -11.5], 4.4f32), ([20.0, -7.5], 4.4), ([-7.5, -27.5], 5.2), ([-0.5, -27.5], 5.2)] {
-        let gy = world_height(rx, rz);
-        add_box([rx, gy + h * 0.5, rz], [0.95, h, 0.95]);
+        let gy = world_height(rx, rz) - 0.8;
+        let full_h = h + 0.8;
+        add_box([rx, gy + full_h * 0.5, rz], [0.95, full_h, 0.95]);
     }
     let arch_y = world_height(-4.0, -27.5) + 5.3;
     add_box([-4.0, arch_y, -27.5], [8.6, 0.9, 1.1]);
@@ -2032,15 +2058,19 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
     let track = ui.add_mesh(h_pts, h_tris);
     ui.color_mesh(track, h_cols);
 
-    let ub = build_unit_box();
-    let unit_box = ui.add_mesh(ub.pts, ub.tris);
-    ui.set_mesh_uvs(unit_box, ub.uvs);
     let (sp_pts, sp_tris) = build_shaded_sphere(5, 8);
     let sphere = ui.add_mesh(sp_pts, sp_tris);
     let (cp_pts, cp_tris) = build_capsule(7);
     let capsule = ui.add_mesh(cp_pts, cp_tris);
     let (ct_pts, ct_tris) = build_char_torso();
     let char_torso = ui.add_mesh(ct_pts, ct_tris);
+    let (ch_pts, ch_tris) = build_char_head();
+    let char_head = ui.add_mesh(ch_pts, ch_tris);
+    let (ca_pts, ca_tris) = build_cape();
+    let cape = ui.add_mesh(ca_pts, ca_tris);
+    let (gs_pts, gs_tris, gs_cols) = build_gold_shard();
+    let gold_shard = ui.add_mesh(gs_pts, gs_tris);
+    ui.color_mesh(gold_shard, gs_cols);
     let (sw_pts, sw_tris, sw_cols) = build_fantasy_sword();
     let sword = ui.add_mesh(sw_pts, sw_tris);
     ui.color_mesh(sword, sw_cols);
@@ -2076,10 +2106,12 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
         ship,
         bolt,
         track,
-        unit_box,
         sphere,
         capsule,
         char_torso,
+        char_head,
+        cape,
+        gold_shard,
         sword,
         slash_arc,
         shadow_disc,
@@ -2559,13 +2591,13 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
     let zen_vis = ui.spring(ui.id("zen_vis"), if app.zen { 0.0 } else { 1.0 }, Spring::SNAPPY);
     let room_blur = if zen_vis > 0.97 { blur } else { 0.0 };
 
-    // === TOP GLASS COMMAND BAR (concentric 12px outer / 8px inner radii, uniform modern height) ===
-    ui.row().w(Length::Grow(1.0)).place((Align::Start, Align::Start)).pad((16.0, 12.0)).gap(10.0).align(Align::Start, Align::Center).open();
+    // === TOP GLASS COMMAND BAR (concentric 12px outer / 8px inner radii, fits cleanly <= 1320px) ===
+    ui.row().w(Length::Grow(1.0)).place((Align::Start, Align::Start)).pad((12.0, 10.0)).gap(8.0).align(Align::Start, Align::Center).open();
 
-    // Brand + Menu + Compact Telemetry Bar (fits comfortably at >= 1000px width)
+    // Brand + Menu + Compact Telemetry Bar
     ui.row()
-        .pad((10.0, 5.0))
-        .gap(8.0)
+        .pad((8.0, 5.0))
+        .gap(6.0)
         .align(Align::Start, Align::Center)
         .radius(12.0)
         .shadow(bar_shadow)
@@ -2605,7 +2637,7 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
         }
         ui.close();
     }
-    stat_pill(ui, &format!("{:.0} fps · {:.1}ms", app.fps_smooth, app.frame_ms_smooth), pal.primary);
+    stat_pill(ui, &format!("{:.0}fps | {:.1}ms", app.fps_smooth, app.frame_ms_smooth), pal.primary);
     let _ = total_tris;
     ui.close();
 
@@ -2626,7 +2658,7 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
             let active = app.tab == idx;
             let pill = ui
                 .row()
-                .pad((10.0, 5.0))
+                .pad((8.0, 5.0))
                 .fill(if active { pal.primary.with_alpha(0.22) } else { Color::NONE })
                 .border(if active { pal.primary.with_alpha(0.75) } else { Color::NONE }, 1.0)
                 .radius(8.0)
@@ -3944,9 +3976,11 @@ fn push_character(instances: &mut Vec<MeshInstance>, m: &Meshes, p: &CharPose) {
     let bob = if p.airborne { 0.04 } else { (p.walk_phase * 2.0).sin().abs() * 0.07 * p.speed_norm };
     let leg_col = p.body.lerp(Color::rgb(0x0f172a), 0.38);
 
-    // Rounded capsule legs (2 draw calls)
-    for (side, swing) in [(-0.20f32, stride), (0.20f32, -stride)] {
-        let leg_m = transform_3x4_s(to_world(side, 0.42 + bob * 0.3, swing.sin() * 0.16), [swing + roll_pitch, p.yaw, 0.0], [0.27 * s, 0.84 * s, 0.27 * s]);
+    // Joint-pinned capsule legs (top pinned at hip `(side, 0.84, 0.0)`, foot swings forward on `+leg_ang`)
+    for (side, leg_ang) in [(-0.19f32, stride), (0.19f32, -stride)] {
+        let (sa, ca) = leg_ang.sin_cos();
+        let leg_pos = to_world(side, 0.84 + bob * 0.25 - 0.42 * ca, 0.42 * sa);
+        let leg_m = transform_3x4_s(leg_pos, [-leg_ang + roll_pitch, p.yaw, 0.0], [0.26 * s, 0.84 * s, 0.26 * s]);
         instances.push(m.capsule.filled(leg_col).specular(0.32, 18.0).transform(leg_m).one_sided());
     }
 
@@ -3955,40 +3989,42 @@ fn push_character(instances: &mut Vec<MeshInstance>, m: &Meshes, p: &CharPose) {
     let torso_m = transform_3x4_s(to_world(0.0, 1.16 + bob, 0.0), [lean, p.yaw, 0.0], [s, s, s]);
     instances.push(m.char_torso.filled(p.body).specular(0.75, 36.0).transform(torso_m).one_sided());
 
-    // Rounded head + glowing visor/eyes + optional Boss/Champion crown
-    let head_m = transform_3x4_s(to_world(0.0, 1.88 + bob, 0.02), [roll_pitch, p.yaw, 0.0], [0.58 * s, 0.58 * s, 0.56 * s]);
-    instances.push(m.sphere.filled(p.head).specular(0.55, 28.0).transform(head_m).one_sided());
-    let visor_m = transform_3x4_s(to_world(0.0, 1.90 + bob, 0.26), [roll_pitch, p.yaw, 0.0], [0.36 * s, 0.13 * s, 0.12 * s]);
+    // Smooth sculpted helmeted head + glowing visor + optional Boss/Champion crown
+    let head_m = transform_3x4_s(to_world(0.0, 1.88 + bob, 0.02), [roll_pitch, p.yaw, 0.0], [s, s, s]);
+    instances.push(m.char_head.filled(p.head).specular(0.55, 28.0).transform(head_m).one_sided());
+    let visor_m = transform_3x4_s(to_world(0.0, 1.90 + bob, 0.26), [roll_pitch, p.yaw, 0.0], [0.36 * s, 0.12 * s, 0.12 * s]);
     instances.push(m.capsule.filled(p.accent).transform(visor_m).unlit().one_sided());
     if p.has_crown {
-        let crown_m = transform_3x4_s(to_world(0.0, 2.30 + bob, 0.02), [roll_pitch, p.yaw, 0.0], [0.28 * s, 0.36 * s, 0.28 * s]);
-        instances.push(m.crystal.filled(Color::rgb(0xfacc15)).specular(0.95, 56.0).transform(crown_m).one_sided());
+        let crown_m = transform_3x4_s(to_world(0.0, 2.34 + bob, 0.02), [roll_pitch, p.yaw, 0.0], [0.26 * s, 0.34 * s, 0.26 * s]);
+        instances.push(m.gold_shard.filled(Color::WHITE).specular(0.95, 56.0).transform(crown_m).one_sided());
     }
 
-    // Flowing cape
+    // Tapered cloth cape anchored at the back of the shoulders, flowing gracefully BACKWARD (`+flap` pitch!)
     if p.has_cape {
-        let flap = 0.24 + p.speed_norm * 0.48 + (p.walk_phase * 1.6).sin() * 0.10;
-        let cape = transform_3x4_s(to_world(0.0, 1.06 + bob, -0.32 - flap * 0.24), [-flap + roll_pitch, p.yaw, 0.0], [0.58 * s, 0.96 * s, 0.08 * s]);
-        instances.push(m.unit_box.filled(p.accent.lerp(p.body, 0.45)).transform(cape).one_sided());
+        let flap = 0.18 + p.speed_norm * 0.44 + (p.walk_phase * 1.6).sin() * 0.08;
+        let cape_m = transform_3x4_s(to_world(0.0, 1.46 + bob, -0.22), [flap + roll_pitch, p.yaw, 0.0], [s, s, s]);
+        instances.push(m.cape.filled(p.accent.lerp(p.body, 0.42)).transform(cape_m));
     }
 
-    // Left arm + optional glowing NPC staff
-    let l_arm = -stride * 0.85;
-    let la_m = transform_3x4_s(to_world(-0.50, 1.12 + bob, l_arm.sin() * 0.16), [l_arm + roll_pitch, p.yaw, 0.12], [0.22 * s, 0.72 * s, 0.22 * s]);
+    // Joint-pinned left arm + optional glowing NPC staff
+    let l_ang = -stride * 0.80;
+    let (lsa, lca) = l_ang.sin_cos();
+    let la_m = transform_3x4_s(to_world(-0.48, 1.42 + bob - 0.36 * lca, 0.36 * lsa), [-l_ang + roll_pitch, p.yaw, 0.10], [0.22 * s, 0.72 * s, 0.22 * s]);
     instances.push(m.capsule.filled(p.body.lerp(p.head, 0.2)).specular(0.45, 22.0).transform(la_m).one_sided());
     if p.has_staff {
-        let staff_m = transform_3x4_s(to_world(-0.58, 1.20 + bob, 0.22), [0.12 + roll_pitch, p.yaw, 0.0], [0.10 * s, 2.2 * s, 0.10 * s]);
+        let staff_m = transform_3x4_s(to_world(-0.56, 1.24 + bob, 0.26), [0.10 + roll_pitch, p.yaw, 0.0], [0.09 * s, 2.2 * s, 0.09 * s]);
         instances.push(m.capsule.filled(Color::rgb(0x8c5e3c)).transform(staff_m).one_sided());
-        let orb_m = transform_3x4_s(to_world(-0.58, 2.38 + bob, 0.34), [roll_pitch, p.yaw, 0.0], [0.34 * s, 0.34 * s, 0.34 * s]);
+        let orb_m = transform_3x4_s(to_world(-0.56, 2.40 + bob, 0.37), [roll_pitch, p.yaw, 0.0], [0.34 * s, 0.34 * s, 0.34 * s]);
         instances.push(m.sphere.filled(p.accent).transform(orb_m).unlit().one_sided());
     }
 
-    // Right arm + Sculpted Fantasy Crystal Broadsword + Sweeping 3D Glowing Crescent Slash Arc
+    // Joint-pinned right arm + Sculpted Fantasy Crystal Broadsword + Sweeping 3D Glowing Crescent Slash Arc
     let slash_active = p.slash_t > 0.0;
     let dir = if p.combo_step % 2 == 1 { -1.0f32 } else { 1.0f32 };
-    let r_arm = if slash_active { -1.35 } else { stride * 0.85 };
+    let r_ang = if slash_active { 1.35 } else { stride * 0.80 };
+    let (rsa, rca) = r_ang.sin_cos();
     let slash_yaw = if slash_active { p.yaw + (0.5 - p.slash_t) * 2.9 * dir } else { p.yaw };
-    let ra_m = transform_3x4_s(to_world(0.50, 1.12 + bob, r_arm.sin() * 0.16), [r_arm + roll_pitch, slash_yaw, -0.12], [0.22 * s, 0.72 * s, 0.22 * s]);
+    let ra_m = transform_3x4_s(to_world(0.48, 1.42 + bob - 0.36 * rca, 0.36 * rsa), [-r_ang + roll_pitch, slash_yaw, -0.10], [0.22 * s, 0.72 * s, 0.22 * s]);
     instances.push(m.capsule.filled(p.body.lerp(p.head, 0.2)).specular(0.45, 22.0).transform(ra_m).one_sided());
 
     if p.has_sword {
@@ -3998,7 +4034,8 @@ fn push_character(instances: &mut Vec<MeshInstance>, m: &Meshes, p: &CharPose) {
             let rx = if heavy { 0.35 + (1.0 - p.slash_t) * 2.1 } else { std::f32::consts::FRAC_PI_2 };
             (to_world(a.sin() * 0.85 + 0.25 * dir, 1.24 + bob, 0.45 + a.cos() * 0.55), [rx + roll_pitch, p.yaw + a, 0.0])
         } else {
-            (to_world(0.56, 0.96 + bob, 0.28), [0.85 + r_arm * 0.55 + roll_pitch, p.yaw, -0.15])
+            // Anchored cleanly at right hand position
+            (to_world(0.52, 1.42 + bob - 0.68 * rca, 0.68 * rsa + 0.06), [0.85 - r_ang * 0.55 + roll_pitch, p.yaw, -0.12])
         };
         let blade_s = if p.combo_step == 2 && slash_active { 1.28 * s } else { 1.0 * s };
         let sword_m = transform_3x4_s(sw_pos, sw_rot, [blade_s, blade_s, blade_s]);
@@ -4486,14 +4523,18 @@ fn step_and_build_world(app: &mut Showcase, ui: &mut Ui, pal: Palette, raw_dt: f
     let sky_anchor = transform_3x4([12.5, 3.45, -13.5], [0.0, w.time * 1.1, 0.0], 1.15);
     instances.push(m.crystal.filled(Color::rgb(0x38bdf8)).specular(0.95, 52.0).transform(sky_anchor).one_sided());
 
-    // Animated Central Shrine brazier flames + rotating Shrine Core
+    // Animated Central Shrine brazier flames + sleek glowing Aether Shrine Crystal Core
     for [sx, sz] in [[-3.8f32, -3.8], [3.8, -3.8], [-3.8, 3.8], [3.8, 3.8]] {
         let flame = transform_3x4_s([sx, 4.85 + (w.time * 5.0 + sx).sin() * 0.12, sz], [0.0, w.time * 2.0 + sx, 0.0], [0.46, 0.58, 0.46]);
         instances.push(m.sphere.filled(Color::rgb(0xfdba74)).transform(flame).unlit().one_sided());
     }
-    let core_glow = if w.collected_count() == w.shards.len() { Color::rgb(0xfde047) } else { pal.primary };
-    let shrine_core = transform_3x4([0.0, 5.0 + (w.time * 1.6).sin() * 0.35, 0.0], [w.time * 0.5, w.time * 0.9, 0.0], 0.95 + w.collected_count() as f32 * 0.07);
-    instances.push(m.core.filled(core_glow).outlined(Color::WHITE.with_alpha(0.55)).specular(0.95, 52.0).transform(shrine_core).one_sided());
+    let shrine_y = 4.9 + (w.time * 1.6).sin() * 0.30;
+    let core_s = 0.90 + w.collected_count() as f32 * 0.06;
+    let shrine_core = transform_3x4([0.0, shrine_y, 0.0], [0.0, w.time * 0.9, 0.0], core_s);
+    let core_mesh = if w.collected_count() == w.shards.len() { m.gold_shard } else { m.crystal };
+    instances.push(core_mesh.filled(Color::WHITE).specular(0.95, 56.0).transform(shrine_core).one_sided());
+    let shrine_halo = transform_3x4([0.0, shrine_y, 0.0], [0.55, w.time * 1.2, 0.35], 0.34);
+    instances.push(m.world_ring.filled(pal.primary).transform(shrine_halo).unlit());
 
     // Glowing Cyan Bouncy Jump Pads (low-poly torus ring — zero thread-barrier spam!)
     for (i, &[jx, jy, jz]) in w.jump_pads.iter().enumerate() {
@@ -4502,14 +4543,14 @@ fn step_and_build_world(app: &mut Showcase, ui: &mut Ui, pal: Palette, raw_dt: f
         instances.push(m.world_ring.filled(Color::rgb(0x00e5ff)).transform(outer).unlit());
     }
 
-    // Collectible Floating Aether Shards
+    // Collectible Radiant Golden Aether Shards
     for (idx, shard) in w.shards.iter().enumerate() {
         if shard.collected {
             continue;
         }
         let sy = world_height(shard.x, shard.z) + shard.y_bonus + (w.time * 2.8 + idx as f32).sin() * 0.28;
-        let sm = transform_3x4([shard.x, sy, shard.z], [0.25, w.time * 2.2 + idx as f32, 0.18], 0.65);
-        instances.push(m.crystal.filled(Color::rgb(0xfacc15)).outlined(Color::WHITE.with_alpha(0.75)).specular(0.98, 60.0).transform(sm).one_sided());
+        let sm = transform_3x4([shard.x, sy, shard.z], [0.22, w.time * 2.2 + idx as f32, 0.14], 0.65);
+        instances.push(m.gold_shard.filled(Color::WHITE).specular(0.98, 60.0).transform(sm).one_sided());
         let ring_m = transform_3x4([shard.x, sy, shard.z], [w.time * 1.5, w.time * 2.0, 0.0], 0.19);
         instances.push(m.world_ring.filled(Color::rgb(0x38bdf8)).transform(ring_m).unlit());
     }
@@ -4759,11 +4800,7 @@ fn room_aether_world(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, s
                 app.world = AetherWorld::new();
             }
         });
-        ui.text(
-            "WASD: Walk · Shift: Sprint · Space×2: Double Jump · C: Dodge Roll · Click/F: 3-Hit Combo · Right-Click/R: Wave · Drag/Q/X: Orbit · E: Talk",
-            t.small_font,
-            Color::rgba(255, 255, 255, 165),
-        );
+        ui.text("WASD Walk | Shift Sprint | Space 2x Jump | C Roll | Click/F Combo | R-Click/R Wave | Drag/Q/X Orbit | E Talk", t.small_font, Color::rgba(255, 255, 255, 165));
     });
 
     // Bottom-right Live 2D Radar Minimap
