@@ -68,7 +68,8 @@ const PALETTES: [Palette; 4] = [
     },
 ];
 
-const TABS: [&str; 8] = ["3D", "Charts", "Nodes", "Code", "Widgets", "Vector", "Lab", "Dock"];
+const TABS: [&str; 9] = ["3D", "Charts", "Nodes", "Code", "Widgets", "Vector", "Lab", "Dock", "Game"];
+const GAME_TAB: usize = 8;
 const SCULPTURES: [&str; 4] = ["Torus Knot", "DNA Helix", "Crystal Star", "Holo Cube"];
 const GRID: usize = 28;
 const KNOT_SEGS: usize = 76;
@@ -182,6 +183,9 @@ struct Meshes {
     crystal: Mesh,
     core: Mesh,
     shard: Mesh,
+    ship: Mesh,
+    bolt: Mesh,
+    track: Mesh,
     emblem: Drawing,
     terrain_tris: Vec<[u32; 3]>,
     terrain_pts: Vec<[f32; 3]>,
@@ -198,6 +202,105 @@ struct TableRow {
     region: String,
     load: u16,
     latency_us: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GameKind {
+    Ring,
+    Cube,
+    Spire,
+}
+
+struct GameEntity {
+    kind: GameKind,
+    x: f32,
+    z: f32,
+    spin: f32,
+    alive: bool,
+}
+
+struct VoidRunner {
+    ship_x: f32,
+    ship_vx: f32,
+    ship_roll: f32,
+    dash_timer: f32,
+    dash_cd: f32,
+    fire_cd: f32,
+    invuln: f32,
+    shake: f32,
+    distance: f32,
+    speed: f32,
+    score: u32,
+    best: u32,
+    combo: u32,
+    destroyed: u32,
+    shields: u8,
+    game_over: bool,
+    last_ptr_x: f32,
+    entities: Vec<GameEntity>,
+    bolts: Vec<[f32; 3]>,
+    spawn_cd: f32,
+    rng: u64,
+}
+
+impl VoidRunner {
+    fn new() -> Self {
+        let mut g = Self {
+            ship_x: 0.0,
+            ship_vx: 0.0,
+            ship_roll: 0.0,
+            dash_timer: 0.0,
+            dash_cd: 0.0,
+            fire_cd: 0.0,
+            invuln: 0.0,
+            shake: 0.0,
+            distance: 0.0,
+            speed: 38.0,
+            score: 0,
+            best: 0,
+            combo: 1,
+            destroyed: 0,
+            shields: 3,
+            game_over: false,
+            last_ptr_x: -1.0,
+            entities: Vec::with_capacity(32),
+            bolts: Vec::with_capacity(24),
+            spawn_cd: 0.15,
+            rng: 0x517c_c1b7_2722_0a95,
+        };
+        g.seed_opening_wave();
+        g
+    }
+
+    fn reset(&mut self) {
+        let best = self.best.max(self.score);
+        let rng = self.rng;
+        *self = Self::new();
+        (self.best, self.rng) = (best, rng ^ 0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn next_rand(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        ((self.rng >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    fn seed_opening_wave(&mut self) {
+        self.entities.clear();
+        for i in 0..7 {
+            let z = -34.0 - i as f32 * 14.0;
+            let x = ((i as f32 * 1.9).sin()) * 5.2;
+            let kind = if i % 3 == 0 {
+                GameKind::Ring
+            } else if i % 3 == 1 {
+                GameKind::Cube
+            } else {
+                GameKind::Spire
+            };
+            self.entities.push(GameEntity { kind, x, z, spin: i as f32 * 0.9, alive: true });
+        }
+    }
 }
 
 struct Showcase {
@@ -295,6 +398,7 @@ struct Showcase {
     lab_inset_shadow: bool,
     lab_order: Vec<&'static str>,
     lab_doc: RichDoc,
+    game: VoidRunner,
 }
 
 impl Showcase {
@@ -411,6 +515,7 @@ impl Showcase {
             lab_inset_shadow: false,
             lab_order: vec!["Bloom Pass", "Frosted Glass", "Spring Physics", "50k Tile Grid"],
             lab_doc: RichDoc::from_plain("Editable WYSIWYG rich text\nTry Ctrl+B, Ctrl+I, Ctrl+1, or the toolbar above."),
+            game: VoidRunner::new(),
         };
         for i in 0..12 {
             let (nx, ny) = (app.next_rand(), app.next_rand());
@@ -785,6 +890,83 @@ fn build_holo_texture(pal: Palette) -> (usize, Vec<u32>) {
     (n, px)
 }
 
+fn build_starfighter(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
+    // Sleek delta-wing starfighter pointing down -Z; outward winding for `.one_sided()`.
+    let pts = vec![
+        [0.0, 0.05, -2.35],   // 0: nose
+        [0.0, 0.52, 0.20],    // 1: cockpit canopy peak
+        [-0.55, 0.16, 0.85],  // 2: left hull top
+        [0.55, 0.16, 0.85],   // 3: right hull top
+        [0.0, -0.24, 0.72],   // 4: belly
+        [-2.05, -0.08, 1.05], // 5: left wingtip
+        [2.05, -0.08, 1.05],  // 6: right wingtip
+        [0.0, 0.92, 1.12],    // 7: vertical tail fin tip
+        [0.0, 0.14, 1.18],    // 8: rear tail base
+        [-0.36, 0.0, 1.10],   // 9: left thruster
+        [0.36, 0.0, 1.10],    // 10: right thruster
+    ];
+    let cols = vec![pal.highlight, Color::WHITE, pal.primary, pal.primary, pal.panel.lerp(pal.tertiary, 0.55), pal.secondary, pal.secondary, pal.highlight, pal.tertiary, pal.highlight, pal.highlight];
+    let tris = vec![
+        // Upper hull & canopy
+        [0, 1, 2],
+        [0, 3, 1],
+        [1, 3, 8],
+        [1, 8, 2],
+        // Swept delta wings (top & underside)
+        [0, 2, 5],
+        [0, 6, 3],
+        [0, 5, 4],
+        [0, 4, 6],
+        // Belly & rear bulkhead
+        [0, 4, 2],
+        [0, 3, 4],
+        [2, 4, 5],
+        [3, 6, 4],
+        [2, 8, 4],
+        [3, 4, 8],
+        // Tail fin (both sides)
+        [1, 7, 8],
+        [1, 8, 7],
+        // Twin thruster glow accents
+        [2, 9, 4],
+        [3, 4, 10],
+    ];
+    (pts, tris, cols)
+}
+
+fn build_laser_bolt(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
+    let pts = vec![[0.0, 0.0, -1.6], [0.0, 0.0, 0.9], [-0.14, 0.08, 0.0], [0.14, 0.08, 0.0], [0.0, -0.14, 0.0]];
+    let cols = vec![Color::WHITE, pal.primary, pal.highlight, pal.highlight, pal.secondary];
+    let tris = vec![[0, 3, 2], [0, 2, 4], [0, 4, 3], [1, 2, 3], [1, 4, 2], [1, 3, 4]];
+    (pts, tris, cols)
+}
+
+fn build_highway(pal: Palette) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<Color>) {
+    let segs = 16usize;
+    let half_w = 9.0f32;
+    let seg_len = 10.0f32;
+    let (mut pts, mut cols, mut tris) = (Vec::with_capacity((segs + 1) * 4), Vec::with_capacity((segs + 1) * 4), Vec::with_capacity(segs * 6));
+    let xs = [-half_w, -3.0, 3.0, half_w];
+    for s in 0..=segs {
+        let z = 12.0 - s as f32 * seg_len;
+        let fade = (1.0 - s as f32 / segs as f32).powf(1.4);
+        for (xi, &x) in xs.iter().enumerate() {
+            pts.push([x, -0.65, z]);
+            let edge = xi == 0 || xi == 3;
+            let base = if edge { pal.secondary.lerp(pal.primary, 0.35) } else { pal.panel.lerp(pal.tertiary, 0.25) };
+            cols.push(pal.bg.lerp(base, (if edge { 0.82 } else { 0.36 }) * fade));
+        }
+    }
+    for s in 0..segs {
+        let row = (s * 4) as u32;
+        let next = ((s + 1) * 4) as u32;
+        for c in 0..3u32 {
+            tris.extend([[row + c, next + c, row + c + 1], [row + c + 1, next + c, next + c + 1]]);
+        }
+    }
+    (pts, tris, cols)
+}
+
 fn terrain_topology() -> Vec<[u32; 3]> {
     let mut tris = Vec::with_capacity((GRID - 1) * (GRID - 1) * 2);
     for z in 0..(GRID - 1) {
@@ -836,6 +1018,12 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
             ui.color_mesh(meshes.core, o_cols);
             let (_, _, s_cols) = build_crystal(4, pal);
             ui.color_mesh(meshes.shard, s_cols);
+            let (_, _, sh_cols) = build_starfighter(pal);
+            ui.color_mesh(meshes.ship, sh_cols);
+            let (_, _, b_cols) = build_laser_bolt(pal);
+            ui.color_mesh(meshes.bolt, b_cols);
+            let (_, _, h_cols) = build_highway(pal);
+            ui.color_mesh(meshes.track, h_cols);
             let (tw, tpx) = build_holo_texture(pal);
             ui.set_picture(meshes.holo_tex, tw, tpx);
             app.applied_palette = app.palette;
@@ -891,6 +1079,18 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
     let shard = ui.add_mesh(s_pts, s_tris);
     ui.color_mesh(shard, s_cols);
 
+    let (sh_pts, sh_tris, sh_cols) = build_starfighter(pal);
+    let ship = ui.add_mesh(sh_pts, sh_tris);
+    ui.color_mesh(ship, sh_cols);
+
+    let (b_pts, b_tris, b_cols) = build_laser_bolt(pal);
+    let bolt = ui.add_mesh(b_pts, b_tris);
+    ui.color_mesh(bolt, b_cols);
+
+    let (h_pts, h_tris, h_cols) = build_highway(pal);
+    let track = ui.add_mesh(h_pts, h_tris);
+    ui.color_mesh(track, h_cols);
+
     let emblem = ui.add_drawing(SVG_EMBLEM).expect("embedded SVG parses");
     let total_tris = terrain_tris.len() + knot_count + ring_count * 2 + core_count + crystal_count * 6 + shard_count * 16;
     app.meshes = Some(Meshes {
@@ -904,6 +1104,9 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
         crystal,
         core,
         shard,
+        ship,
+        bolt,
+        track,
         emblem,
         terrain_tris,
         terrain_pts,
@@ -917,7 +1120,7 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
     app.applied_palette = app.palette;
 }
 
-fn step_simulation(app: &mut Showcase, ui: &mut Ui) {
+fn step_simulation(app: &mut Showcase, ui: &mut Ui) -> f32 {
     let now = Instant::now();
     let real_dt = now.saturating_duration_since(app.last_tick).as_secs_f32().clamp(0.001, 0.05);
     app.last_tick = now;
@@ -925,7 +1128,7 @@ fn step_simulation(app: &mut Showcase, ui: &mut Ui) {
     app.fps_smooth = app.fps_smooth * 0.92 + (1.0 / real_dt) * 0.08;
     app.frame_ms_smooth = app.frame_ms_smooth * 0.92 + (real_dt * 1000.0) * 0.08;
 
-    if !app.paused {
+    if !app.paused && app.tab != GAME_TAB {
         let dt = real_dt * app.cfg.speed;
         app.sim_time += dt;
         if app.cfg.auto_orbit {
@@ -965,7 +1168,9 @@ fn step_simulation(app: &mut Showcase, ui: &mut Ui) {
         *age += real_dt;
     }
     app.trail.retain(|(_, age)| *age < 0.34);
-    if let Some(ptr) = ui.pointer() {
+    if app.tab != GAME_TAB
+        && let Some(ptr) = ui.pointer()
+    {
         let cur = [ptr.x, ptr.y];
         if app.trail.last().is_none_or(|(p, _)| (p[0] - cur[0]).hypot(p[1] - cur[1]) >= 9.0) {
             app.trail.push((cur, 0.0));
@@ -974,6 +1179,7 @@ fn step_simulation(app: &mut Showcase, ui: &mut Ui) {
             }
         }
     }
+    real_dt
 }
 
 fn describe(app: &mut Showcase, ui: &mut Ui) {
@@ -983,9 +1189,10 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     ui.theme.panel = pal.panel;
 
     ensure_meshes(app, ui);
-    step_simulation(app, ui);
+    let real_dt = step_simulation(app, ui);
     ui.poll_gamepad();
-    let animating = !app.paused || !app.sparks.is_empty() || !app.ripples.is_empty() || !app.trail.is_empty() || app.burst_energy > 0.001;
+    let playing_game = app.tab == GAME_TAB && !app.game.game_over;
+    let animating = playing_game || !app.paused || !app.sparks.is_empty() || !app.ripples.is_empty() || !app.trail.is_empty() || app.burst_energy > 0.001;
     if animating {
         ui.wake_after(Duration::from_millis(16));
     }
@@ -994,8 +1201,8 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
         app.cmd_open = !app.cmd_open;
     }
 
-    // Global hotkeys only when no text/code/table-cell/dialog input holds keyboard focus.
-    if !app.cmd_open && !app.about_open && !ui.wants_keyboard() {
+    // Global hotkeys only when not in Game tab and no text/code/table-cell/dialog input holds focus.
+    if app.tab != GAME_TAB && !app.cmd_open && !app.about_open && !ui.wants_keyboard() {
         if ui.key(Key::Space, Mods::NONE) {
             app.paused = !app.paused;
         }
@@ -1005,6 +1212,11 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
         if ui.key(Key::Char('z'), Mods::NONE) || ui.key(Key::Char('Z'), Mods::NONE) {
             app.zen = !app.zen;
         }
+    }
+
+    if app.tab == GAME_TAB {
+        describe_game_view(app, ui, pal, real_dt);
+        return;
     }
 
     let time = app.sim_time;
@@ -1514,7 +1726,8 @@ fn draw_studio_hud(ui: &mut Ui, app: &mut Showcase, pal: Palette, emblem: Drawin
             4 => room_widgets_and_pdf(ui, app, pal, holo_tex, room_blur, slide_y, zen_vis),
             5 => room_vector_and_svg(ui, app, pal, emblem, room_blur, slide_y, zen_vis),
             6 => room_studio_lab(ui, app, pal, room_blur, slide_y, zen_vis),
-            _ => room_workspace(ui, app, pal, room_blur, slide_y, zen_vis),
+            7 => room_workspace(ui, app, pal, room_blur, slide_y, zen_vis),
+            _ => room_void_runner(ui, app, pal, room_blur, slide_y, zen_vis),
         });
     }
 }
@@ -2282,7 +2495,7 @@ fn draw_global_overlays(ui: &mut Ui, app: &mut Showcase, pal: Palette) {
     }
 
     // Command Palette (Ctrl+K)
-    const COMMANDS: [&str; 15] = [
+    const COMMANDS: [&str; 16] = [
         "Room: 3D & Springs",
         "Room: Charts & 10k Table",
         "Room: Node Graph",
@@ -2291,6 +2504,7 @@ fn draw_global_overlays(ui: &mut Ui, app: &mut Showcase, pal: Palette) {
         "Room: Vector & SVG",
         "Room: Studio Lab",
         "Room: Workspace (Dock/Tree/PanZoom)",
+        "Room: Void Runner 3D Game",
         "Action: Switch to UV-Textured Holo Cube",
         "Action: Launch Particle Burst\tB",
         "Action: Toggle Zen Mode\tZ",
@@ -2301,16 +2515,16 @@ fn draw_global_overlays(ui: &mut Ui, app: &mut Showcase, pal: Palette) {
     ];
     if let Some(cmd) = ui.command_palette(&mut app.cmd_open, &COMMANDS) {
         match cmd {
-            0..=7 => app.tab = cmd,
-            8 => {
+            0..=8 => app.tab = cmd,
+            9 => {
                 app.tab = 0;
                 app.sculpture = 3;
             }
-            9 => app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 56, true),
-            10 => app.zen = !app.zen,
-            11 => app.tools_panel.open = !app.tools_panel.open,
-            12 => app.second_win.open = !app.second_win.open,
-            13 => app.devtools = !app.devtools,
+            10 => app.spawn_burst(app.viewport_w * 0.5, app.viewport_h * 0.48, 56, true),
+            11 => app.zen = !app.zen,
+            12 => app.tools_panel.open = !app.tools_panel.open,
+            13 => app.second_win.open = !app.second_win.open,
+            14 => app.devtools = !app.devtools,
             _ => export_pdf_report(ui, app),
         }
     }
@@ -2390,6 +2604,310 @@ fn room_studio_lab(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, sli
                 });
             });
         });
+}
+
+struct GameFrame {
+    camera: Camera,
+    instances: Vec<MeshInstance>,
+    bursts: Vec<([f32; 3], bool)>,
+}
+
+fn describe_game_view(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) {
+    let m = app.meshes.as_ref().unwrap();
+    let (emblem, holo_tex, total_tris) = (m.emblem, m.holo_tex, m.total_tris);
+
+    let frame = step_and_build_game(app, ui, pal, dt);
+    let view_r = rect(0.0, 0.0, app.viewport_w, app.viewport_h);
+    for (pos3, big) in frame.bursts {
+        if let Some(p) = frame.camera.project(pos3, view_r) {
+            app.spawn_burst(p.x, p.y, if big { 34 } else { 18 }, big);
+        }
+    }
+
+    ui.el().flow(Flow::Stack).grow().clip().open();
+    let scene_box = ui.el().grow().fill(pal.bg).sense().scene(&frame.camera, &frame.instances).show();
+    if scene_box.rect.w > 1.0 && scene_box.rect.h > 1.0 {
+        (app.viewport_w, app.viewport_h) = (scene_box.rect.w, scene_box.rect.h);
+    }
+    if scene_box.hovered {
+        ui.follow_pointer();
+    }
+    if !app.game.game_over {
+        if scene_box.pressed && app.game.fire_cd <= 0.0 {
+            fire_twin_bolts(&mut app.game);
+        }
+        if scene_box.right_clicked && app.game.dash_cd <= 0.0 {
+            trigger_dash(&mut app.game);
+        }
+    }
+    ui.scope("fx", |ui| draw_particles_and_trail(ui, app, pal));
+    ui.scope("hud", |ui| draw_studio_hud(ui, app, pal, emblem, holo_tex, total_tris));
+    ui.close();
+    draw_global_overlays(ui, app, pal);
+    ui.devtools_toggle(&mut app.devtools);
+}
+
+fn fire_twin_bolts(g: &mut VoidRunner) {
+    g.fire_cd = 0.14;
+    g.bolts.push([g.ship_x - 0.95, 1.05, -1.7]);
+    g.bolts.push([g.ship_x + 0.95, 1.05, -1.7]);
+}
+
+fn trigger_dash(g: &mut VoidRunner) {
+    g.dash_timer = 0.42;
+    g.dash_cd = 1.65;
+    g.invuln = g.invuln.max(0.45);
+}
+
+fn step_and_build_game(app: &mut Showcase, ui: &mut Ui, pal: Palette, dt: f32) -> GameFrame {
+    let mut bursts: Vec<([f32; 3], bool)> = Vec::new();
+    let g = &mut app.game;
+
+    if g.game_over {
+        if !app.cmd_open && !app.about_open && (ui.key(Key::Char('r'), Mods::NONE) || ui.key(Key::Char('R'), Mods::NONE) || ui.key(Key::Enter, Mods::NONE)) {
+            g.reset();
+        }
+        g.shake = (g.shake - dt * 3.0).max(0.0);
+    } else {
+        g.dash_timer = (g.dash_timer - dt).max(0.0);
+        g.dash_cd = (g.dash_cd - dt).max(0.0);
+        g.fire_cd = (g.fire_cd - dt).max(0.0);
+        g.invuln = (g.invuln - dt).max(0.0);
+        g.shake = (g.shake - dt * 3.2).max(0.0);
+
+        // Smooth keyboard OR pointer steering (keyboard immediately takes priority when held).
+        let mut steer_key = 0.0f32;
+        if ui.key_held(Key::Left) || ui.key_held(Key::Char('a')) || ui.key_held(Key::Char('A')) {
+            steer_key -= 1.0;
+        }
+        if ui.key_held(Key::Right) || ui.key_held(Key::Char('d')) || ui.key_held(Key::Char('D')) {
+            steer_key += 1.0;
+        }
+        if steer_key != 0.0 {
+            let target_vx = steer_key * 15.5;
+            g.ship_vx += (target_vx - g.ship_vx) * (dt * 12.0).min(1.0);
+        } else if let Some(ptr) = ui.pointer() {
+            if (ptr.x - g.last_ptr_x).abs() > 0.5 && ptr.y > 68.0 {
+                g.last_ptr_x = ptr.x;
+                let target_x = ((ptr.x / app.viewport_w.max(1.0)) - 0.5) * 16.4;
+                let desired_vx = ((target_x - g.ship_x) * 10.0).clamp(-19.0, 19.0);
+                g.ship_vx += (desired_vx - g.ship_vx) * (dt * 14.0).min(1.0);
+            } else {
+                g.ship_vx *= (1.0 - dt * 10.0).max(0.0);
+            }
+        } else {
+            g.ship_vx *= (1.0 - dt * 10.0).max(0.0);
+        }
+        g.ship_x = (g.ship_x + g.ship_vx * dt).clamp(-7.6, 7.6);
+        let target_roll = (-g.ship_vx * 0.045).clamp(-0.62, 0.62);
+        g.ship_roll += (target_roll - g.ship_roll) * (dt * 10.0).min(1.0);
+
+        // Fire & barrel-roll dash keys.
+        let firing = ui.key_held(Key::Space) || ui.key_held(Key::Up) || ui.key_held(Key::Char('w')) || ui.key_held(Key::Char('W'));
+        if firing && g.fire_cd <= 0.0 {
+            fire_twin_bolts(g);
+        }
+        if (ui.mods().shift || ui.key(Key::Char('e'), Mods::NONE) || ui.key(Key::Char('E'), Mods::NONE)) && g.dash_cd <= 0.0 {
+            trigger_dash(g);
+        }
+
+        // Advance world speed & distance.
+        let boost = if g.dash_timer > 0.0 { 1.38 } else { 1.0 };
+        g.speed = (38.0 + g.distance * 0.015).min(78.0);
+        let dz = g.speed * boost * dt;
+        g.distance += dz;
+        g.score = g.score.saturating_add((dz * 0.35) as u32);
+        g.best = g.best.max(g.score);
+
+        // Advance laser bolts & check hits against hazards.
+        for b in &mut g.bolts {
+            b[2] -= 130.0 * dt;
+        }
+        for b in &mut g.bolts {
+            for ent in &mut g.entities {
+                if !ent.alive || ent.kind == GameKind::Ring {
+                    continue;
+                }
+                if (b[0] - ent.x).abs() < 1.65 && (b[2] - ent.z).abs() < 2.6 {
+                    ent.alive = false;
+                    b[2] = -999.0;
+                    g.destroyed += 1;
+                    let pts = if ent.kind == GameKind::Cube { 50 } else { 75 };
+                    g.score = g.score.saturating_add(pts * g.combo);
+                    g.best = g.best.max(g.score);
+                    g.shake = (g.shake + 0.22).min(0.9);
+                    bursts.push(([ent.x, 1.25, ent.z], false));
+                    break;
+                }
+            }
+        }
+        g.bolts.retain(|b| b[2] > -135.0);
+
+        // Advance entities & check ship collisions / ring collection.
+        for ent in &mut g.entities {
+            if !ent.alive {
+                continue;
+            }
+            ent.z += dz;
+            ent.spin += dt * 2.1;
+            if ent.z > -1.8 && ent.z < 1.9 {
+                let dx = (ent.x - g.ship_x).abs();
+                match ent.kind {
+                    GameKind::Ring if dx < 2.25 => {
+                        ent.alive = false;
+                        g.score = g.score.saturating_add(100 * g.combo);
+                        g.combo = (g.combo + 1).min(8);
+                        g.best = g.best.max(g.score);
+                        bursts.push(([ent.x, 1.35, ent.z], true));
+                    }
+                    GameKind::Cube | GameKind::Spire if dx < 1.65 && g.invuln <= 0.0 => {
+                        ent.alive = false;
+                        g.shields = g.shields.saturating_sub(1);
+                        g.combo = 1;
+                        g.invuln = 1.25;
+                        g.shake = 1.0;
+                        bursts.push(([g.ship_x, 1.2, 0.0], true));
+                        if g.shields == 0 {
+                            g.game_over = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        g.entities.retain(|e| e.alive && e.z < 14.0);
+
+        // Spawn fresh waves downrange.
+        g.spawn_cd -= dt;
+        if g.spawn_cd <= 0.0 && g.entities.len() < 26 {
+            let interval = (0.52 - (g.speed - 38.0) * 0.0055).clamp(0.22, 0.52);
+            g.spawn_cd = interval;
+            let roll = g.next_rand();
+            let lane_x = (g.next_rand() * 2.0 - 1.0) * 6.8;
+            let kind = if roll < 0.36 {
+                GameKind::Ring
+            } else if roll < 0.72 {
+                GameKind::Cube
+            } else {
+                GameKind::Spire
+            };
+            let spin = g.next_rand() * TAU;
+            g.entities.push(GameEntity { kind, x: lane_x, z: -128.0, spin, alive: true });
+        }
+    }
+
+    // Build 3D scene instances for Void Runner.
+    let g = &app.game;
+    let m = app.meshes.as_ref().unwrap();
+    let shake_x = (g.distance * 1.9).sin() * g.shake * 0.55;
+    let shake_y = (g.distance * 2.7).cos() * g.shake * 0.35;
+    let eye = [g.ship_x * 0.45 + shake_x, 3.65 + shake_y, 9.2];
+    let target = [g.ship_x * 0.72, 1.05, -20.0];
+    let camera = Camera::look_at(eye, target).fov(58.0).depth_range(0.4, 180.0).light_from([0.45, 0.92, 0.55]);
+
+    let mut instances = Vec::with_capacity(64);
+    let track_z = g.distance % 10.0;
+    let track_mat = transform_3x4([0.0, 0.0, track_z], [0.0, 0.0, 0.0], 1.0);
+    instances.push(m.track.filled(Color::WHITE).outlined(pal.primary.with_alpha(0.32)).transform(track_mat).unlit());
+
+    // Roadside neon speed pylons rushing past on both sides.
+    let pylon_off = g.distance % 14.0;
+    for i in 0..9 {
+        let pz = 8.0 + pylon_off - i as f32 * 14.0;
+        for side in [-1.0f32, 1.0f32] {
+            let mat = transform_3x4([side * 10.2, 1.1, pz], [0.0, g.distance * 0.04 + i as f32, 0.0], 1.15);
+            instances.push(m.shard.filled(Color::WHITE).outlined(pal.primary.with_alpha(0.45)).transform(mat).one_sided());
+        }
+    }
+
+    // Player Starfighter (flashes briefly when invulnerable after taking damage).
+    let show_ship = g.invuln <= 0.0 || ((g.invuln * 18.0) as i32) % 2 == 0 || g.dash_timer > 0.0;
+    if show_ship && !g.game_over {
+        let hover_y = 1.12 + (g.distance * 0.12).sin() * 0.14;
+        let barrel = if g.dash_timer > 0.0 { (1.0 - g.dash_timer / 0.42) * TAU } else { 0.0 };
+        let ship_mat = transform_3x4([g.ship_x, hover_y, 0.0], [-0.06, 0.0, g.ship_roll + barrel], 0.95);
+        instances.push(m.ship.filled(Color::WHITE).outlined(pal.highlight.with_alpha(0.55)).specular(0.95, 56.0).transform(ship_mat));
+    }
+
+    // Twin laser bolts.
+    for &b in &g.bolts {
+        let bm = transform_3x4(b, [0.0, 0.0, 0.0], 1.0);
+        instances.push(m.bolt.filled(Color::WHITE).transform(bm).unlit());
+    }
+
+    // Golden energy rings & textured/specular obstacles.
+    for ent in &g.entities {
+        match ent.kind {
+            GameKind::Ring => {
+                let rm = transform_3x4([ent.x, 1.45, ent.z], [std::f32::consts::FRAC_PI_2, 0.0, ent.spin], 0.38);
+                instances.push(m.ring.filled(Color::rgb(0xffd54f)).outlined(Color::WHITE.with_alpha(0.55)).transform(rm).unlit());
+            }
+            GameKind::Cube => {
+                let cm = transform_3x4([ent.x, 1.35, ent.z], [ent.spin * 0.8, ent.spin, 0.3], 0.46);
+                instances.push(m.cube.filled(Color::WHITE).textured(m.holo_tex).outlined(pal.secondary.with_alpha(0.65)).specular(0.88, 42.0).transform(cm).one_sided());
+            }
+            GameKind::Spire => {
+                let sm = transform_3x4([ent.x, 1.2, ent.z], [0.0, ent.spin * 1.2, 0.0], 1.15);
+                instances.push(m.crystal.filled(Color::rgb(0xff2e63)).outlined(pal.highlight.with_alpha(0.55)).specular(0.9, 48.0).transform(sm).one_sided());
+            }
+        }
+    }
+
+    GameFrame { camera, instances, bursts }
+}
+
+fn room_void_runner(ui: &mut Ui, app: &mut Showcase, pal: Palette, blur: f32, slide_y: f32, vis: f32) {
+    let t = ui.theme;
+    // Bottom-left compact Telemetry & Dash HUD
+    glass_card(ui, pal, blur, Length::Fit, Length::Fit).place((Align::Start, Align::End)).offset(18.0, -18.0 + slide_y).opacity(vis.clamp(0.0, 1.0)).with(|ui| {
+        ui.row().gap(12.0).align(Align::Start, Align::Center).with(|ui| {
+            ui.text("VOID RUNNER 3D", t.small_font.bold(), pal.primary);
+            stat_pill(ui, &format!("SCORE {:06}", app.game.score), Color::WHITE);
+            stat_pill(ui, &format!("BEST {:06}", app.game.best), pal.highlight);
+            stat_pill(ui, &format!("x{}", app.game.combo), pal.secondary);
+            stat_pill(ui, &format!("{:.0} m/s", app.game.speed), pal.tertiary);
+        });
+        let dash_ready = (1.0 - (app.game.dash_cd / 1.65)).clamp(0.0, 1.0);
+        ui.row().gap(8.0).align(Align::Start, Align::Center).with(|ui| {
+            ui.text(if dash_ready >= 0.99 { "ROLL READY" } else { "ROLLING…" }, t.small_font.bold(), if dash_ready >= 0.99 { pal.primary } else { Color::rgba(255, 255, 255, 130) });
+            ui.el().w(Length::Px(130.0)).h(Length::Px(6.0)).radius(3.0).fill(Color::rgba(255, 255, 255, 24)).with(|ui| {
+                ui.el().w(Length::Px(130.0 * dash_ready)).h(Length::Px(6.0)).radius(3.0).fill(pal.primary).show();
+            });
+            ui.text(&format!("{} blasted", app.game.destroyed), t.small_font.mono(), Color::rgba(255, 255, 255, 165));
+        });
+    });
+
+    // Bottom-right Shields & Controls HUD
+    glass_card(ui, pal, blur, Length::Fit, Length::Fit).place((Align::End, Align::End)).offset(-18.0, -18.0 + slide_y).opacity(vis.clamp(0.0, 1.0)).with(|ui| {
+        ui.row().gap(8.0).align(Align::Start, Align::Center).with(|ui| {
+            ui.text("SHIELDS", t.small_font.bold(), Color::rgba(255, 255, 255, 175));
+            for i in 0..3u8 {
+                let on = i < app.game.shields;
+                ui.el()
+                    .size(16.0, 10.0)
+                    .radius(4.0)
+                    .fill(if on { pal.primary } else { Color::rgba(255, 255, 255, 18) })
+                    .border(if on { pal.highlight } else { Color::rgba(255, 255, 255, 34) }, 1.0)
+                    .show();
+            }
+            if ui.button("Restart").clicked {
+                app.game.reset();
+            }
+        });
+        ui.text("Mouse / A D: Steer  ·  Click / Space: Lasers  ·  Right-Click / Shift: Barrel Roll", t.small_font, Color::rgba(255, 255, 255, 145));
+    });
+
+    // Centered Game Over overlay card
+    if app.game.game_over {
+        glass_card(ui, pal, blur, Length::Px(330.0), Length::Fit).place(Align::Center).align(Align::Center, Align::Center).with(|ui| {
+            ui.text("HULL BREACHED", t.font.bold(), pal.secondary);
+            ui.text(&format!("Score: {}   ·   Best: {}", app.game.score, app.game.best), t.font.mono(), Color::WHITE);
+            ui.text(&format!("Distance: {:.0} m   ·   Targets Blasted: {}", app.game.distance, app.game.destroyed), t.small_font, Color::rgba(255, 255, 255, 175));
+            if ui.primary_button("Play Again [R]").clicked {
+                app.game.reset();
+            }
+        });
+    }
 }
 
 fn main() {
@@ -2481,8 +2999,21 @@ mod tests {
         assert!((app.graph.nodes[0].data - 1.75).abs() < 1e-3, "Unwired node data wiped: {}", app.graph.nodes[0].data);
         assert_eq!(app.cfg.speed, 0.0);
 
-        // Verify top-bar Burst button fits cleanly inside 1320px (zero horizontal overflow).
+        // Verify Void Runner 3D Game runs, renders the starfighter, fires lasers, and scores rings!
+        app.tab = GAME_TAB;
+        app.game.reset();
+        app.game.entities.clear();
+        app.game.entities.push(GameEntity { kind: GameKind::Ring, x: 0.0, z: -0.5, spin: 0.0, alive: true });
+        fire_twin_bolts(&mut app.game);
+        ui.set_time(Duration::from_millis(740));
+        let changed = ui.run(&mut |ui| describe(&mut app, ui));
+        surface.redraw(&mut ui, changed);
+        assert!(app.game.score >= 100 && app.game.combo >= 2, "Ring collection should award >=100 score and combo>=2, got score={} combo={}", app.game.score, app.game.combo);
+
+        // Verify top-bar Burst button fits cleanly inside 1320px even with all 9 tabs.
         app.tab = 0;
+        ui.set_time(Duration::from_millis(780));
+        let _ = ui.run(&mut |ui| describe(&mut app, ui));
         let nodes = ui.access_nodes();
         if let Some(burst) = nodes.iter().find(|n| n.name == "Burst") {
             assert!(burst.rect.right() <= 1320.0, "Top bar overflowed 1320px: Burst right = {}", burst.rect.right());
