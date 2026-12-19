@@ -538,6 +538,11 @@ fn away(here: Rect, there: Rect, axis: usize, forward: bool) -> Option<f32> {
     (near >= (from + to) / 2.0 && far > to).then(|| (near - to).max(0.0) + 2.0 * (left - high).max(low - right).max(0.0))
 }
 
+/// Whether two keys refer to the same physical letter (case-insensitive for ASCII chars).
+fn same_key(a: Key, b: Key) -> bool {
+    a == b || matches!((a, b), (Key::Char(x), Key::Char(y)) if x.eq_ignore_ascii_case(&y))
+}
+
 /// Spring stiffness and damping for [`Ui::spring`]: higher `stiffness` pulls faster toward the
 /// target; higher `damping` settles with less overshoot.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1313,13 +1318,13 @@ impl Ui {
             }
             Event::Key(key, mods) => {
                 // A held key keeps reporting presses: it is held once.
-                self.input.held.retain(|held| *held != key);
+                self.input.held.retain(|held| !same_key(*held, key));
                 self.input.held.push(key);
                 self.input.strokes.push(Stroke::Key(key, mods));
             }
             // A key release is news only to whoever asks whether it is held.
             Event::KeyUp(key) => {
-                self.input.held.retain(|held| *held != key);
+                self.input.held.retain(|held| !same_key(*held, key));
                 return self.input.held_asked;
             }
             Event::Text(text) => self.input.strokes.push(Stroke::Text(text)),

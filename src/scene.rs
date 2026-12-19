@@ -14,7 +14,7 @@ use crate::canvas::Canvas;
 use crate::color::Color;
 use crate::geom::{Point, Rect, pt};
 use crate::id::{fold, hash};
-use crate::scene_raster::{Matrix, Piece, Target, edges_of, shades_of, specs_of};
+use crate::scene_raster::{Matrix, Piece, Target, edges_of, shades_into, specs_into};
 use crate::slots::Slots;
 use crate::ui::{Picture, Stored};
 
@@ -40,6 +40,9 @@ pub(crate) struct Body {
     shades: Option<([u32; 3], Vec<u8>)>,
     /// Each triangle's Blinn-Phong specular highlight, keyed by `(light, eye, strength, shininess)`.
     specs: Option<([u32; 8], Vec<u8>)>,
+    /// Draw sequence stamp when `shades` / `specs` was claimed by an instance in the current scene.
+    shade_draw: u32,
+    spec_draw: u32,
 }
 
 /// How the view is projected onto the picture.
@@ -238,12 +241,16 @@ struct Scene {
     key: u64,
 }
 
-/// A scene's picture as last drawn: for which scene, on what background.
+/// A scene's picture as last drawn: for which scene, on what background, plus reusable scratch
+/// buffers for meshes drawn multiple times with distinct orientations in one scene.
 #[derive(Default)]
 struct Drawn {
     target: Target,
     key: u64,
     ground: u32,
+    shades_pool: Vec<Vec<u8>>,
+    specs_pool: Vec<Vec<u8>>,
+    slots: Vec<(Option<usize>, Option<usize>)>,
 }
 
 /// What draws scene `scene` of a run into `within` on `ground`: set by the first mesh taken in
@@ -262,6 +269,8 @@ pub(crate) struct Scenes {
     drawn: Option<Box<dyn std::any::Any>>,
     /// Set by the first mesh taken in: draws and settles scenes (see `ShowScene`).
     afresh: Option<(ShowScene, SettleScene)>,
+    /// Monotonic counter incremented per scene draw to detect shared meshes in one frame.
+    draw_seq: u32,
 }
 
 impl Scenes {
@@ -379,18 +388,36 @@ impl Scenes {
     /// Redraws the picture of scene `scene`.
     fn draw(&mut self, scene: usize, size: [usize; 2], ground: u32, pictures: &Slots<Stored>) {
         let workers = std::thread::available_parallelism().map_or(1, |count| count.get());
-        let Scene { view, shown: [first, end], key } = self.scenes[scene];
+        self.draw_seq = self.draw_seq.wrapping_add(1).max(1);
+        let seq = self.draw_seq;
+        let Scenes { bodies, scenes, shown, drawn, .. } = self;
+        let Scene { view, shown: [first, end], key } = scenes[scene];
         let table = view.table(size[0] as f32 / size[1] as f32);
-        // What each mesh needs worked out for this drawing comes first. (One let go since the
-        // scene was described is skipped.)
-        for shown in &self.shown[first..end] {
-            let body = self.bodies.get_mut(shown.mesh.0);
-            body.into_iter().for_each(|body| body.ready(shown, united(view.light), view.from, workers));
-        }
-        let piece = |shown: &MeshInstance| self.bodies.get(shown.mesh.0).map(|body| body.piece(shown, &table, pictures));
-        let pieces: Vec<Piece> = self.shown[first..end].iter().filter_map(piece).collect();
-        let drawn = self.drawn.as_mut().and_then(|any| any.downcast_mut::<Vec<Drawn>>()).expect("scene pictures");
+        let light = united(view.light);
+        let drawn = drawn.as_mut().and_then(|any| any.downcast_mut::<Vec<Drawn>>()).expect("scene pictures");
         let kept = &mut drawn[scene];
+        kept.slots.clear();
+        let (mut next_shade, mut next_spec) = (0usize, 0usize);
+        // What each mesh needs worked out for this drawing comes first. (One let go since the
+        // scene was described is skipped.) Shared meshes with distinct orientations get their
+        // own pooled shading buffers so instances never overwrite each other's lighting.
+        for inst in &shown[first..end] {
+            let Some(body) = bodies.get_mut(inst.mesh.0) else { continue };
+            let sh = body.ready_shades(inst, light, workers, seq, &mut kept.shades_pool, &mut next_shade);
+            let sp = body.ready_specs(inst, [light, view.from], workers, seq, &mut kept.specs_pool, &mut next_spec);
+            kept.slots.push((sh, sp));
+        }
+        let mut slot_it = kept.slots.iter();
+        let pieces: Vec<Piece> = shown[first..end]
+            .iter()
+            .filter_map(|inst| {
+                let body = bodies.get(inst.mesh.0)?;
+                let &(sh_idx, sp_idx) = slot_it.next()?;
+                let sh = sh_idx.map(|i| &kept.shades_pool[i][..]);
+                let sp = sp_idx.map(|i| &kept.specs_pool[i][..]);
+                Some(body.piece(inst, &table, pictures, sh, sp))
+            })
+            .collect();
         kept.target.render(size, ground, &pieces, workers);
         (kept.key, kept.ground) = (key, ground);
     }
@@ -426,42 +453,83 @@ impl Body {
         [x[0] * d[0] + y[0] * d[1] + z[0] * d[2], x[1] * d[0] + y[1] * d[1] + z[1] * d[2], x[2] * d[0] + y[2] * d[1] + z[2] * d[2]]
     }
 
-    /// Works out what showing it so needs and is missing: its edges for outlines, each
-    /// triangle's brightness in that light, and optional Blinn-Phong specular highlights.
-    fn ready(&mut self, shown: &MeshInstance, light: [f32; 3], eye: [f32; 3], workers: usize) {
+    /// Works out edges and diffuse shading for `shown`, reusing `self.shades` for the first
+    /// distinct orientation in a scene and pooling additional orientations without reallocating.
+    fn ready_shades(&mut self, shown: &MeshInstance, light: [f32; 3], workers: usize, seq: u32, pool: &mut Vec<Vec<u8>>, next: &mut usize) -> Option<usize> {
         if !shown.edges.is_none() && self.edges.is_none() {
             self.edges = Some(edges_of(&self.triangles));
         }
+        if !shown.lit {
+            return None;
+        }
         let from = Body::light(shown, light);
-        if shown.lit && self.shades.as_ref().is_none_or(|(lit_from, _)| *lit_from != from) {
-            self.shades = Some((from, shades_of(&self.points, &self.triangles, from.map(f32::from_bits), workers)));
+        if self.shades.as_ref().is_some_and(|(was, _)| *was == from) {
+            self.shade_draw = seq;
+            return None;
         }
-        if shown.lit && shown.specular > 0.0 {
-            let local_eye = Body::eye_local(shown, eye);
-            let eb = local_eye.map(f32::to_bits);
-            let key = [from[0], from[1], from[2], eb[0], eb[1], eb[2], shown.specular.to_bits(), shown.shininess.to_bits()];
-            if self.specs.as_ref().is_none_or(|(was, _)| *was != key) {
-                let s = specs_of(&self.points, &self.triangles, from.map(f32::from_bits), local_eye, shown.specular, shown.shininess, workers);
-                self.specs = Some((key, s));
-            }
+        if self.shade_draw != seq {
+            let (_, buf) = self.shades.get_or_insert_with(|| (from, Vec::new()));
+            shades_into(&self.points, &self.triangles, from.map(f32::from_bits), workers, buf);
+            self.shades.as_mut().expect("shades").0 = from;
+            self.shade_draw = seq;
+            return None;
         }
+        let (idx, buf) = pool_slot(pool, next);
+        shades_into(&self.points, &self.triangles, from.map(f32::from_bits), workers, buf);
+        Some(idx)
+    }
+
+    /// Works out Blinn-Phong specular highlights for `shown`, using `self.specs` for the first
+    /// distinct key in a scene and pooling additional instances cleanly.
+    fn ready_specs(&mut self, shown: &MeshInstance, [light, eye]: [[f32; 3]; 2], workers: usize, seq: u32, pool: &mut Vec<Vec<u8>>, next: &mut usize) -> Option<usize> {
+        if !shown.lit || shown.specular <= 0.0 {
+            return None;
+        }
+        let from = Body::light(shown, light);
+        let local_eye = Body::eye_local(shown, eye);
+        let eb = local_eye.map(f32::to_bits);
+        let key = [from[0], from[1], from[2], eb[0], eb[1], eb[2], shown.specular.to_bits(), shown.shininess.to_bits()];
+        if self.specs.as_ref().is_some_and(|(was, _)| *was == key) {
+            self.spec_draw = seq;
+            return None;
+        }
+        if self.spec_draw != seq {
+            let (_, buf) = self.specs.get_or_insert_with(|| (key, Vec::new()));
+            specs_into(&self.points, &self.triangles, from.map(f32::from_bits), local_eye, [shown.specular, shown.shininess], workers, buf);
+            self.specs.as_mut().expect("specs").0 = key;
+            self.spec_draw = seq;
+            return None;
+        }
+        let (idx, buf) = pool_slot(pool, next);
+        specs_into(&self.points, &self.triangles, from.map(f32::from_bits), local_eye, [shown.specular, shown.shininess], workers, buf);
+        Some(idx)
     }
 
     /// The mesh as drawn for `shown`, through the scene's matrix.
-    fn piece<'a>(&'a self, shown: &MeshInstance, table: &Matrix, pictures: &'a Slots<Stored>) -> Piece<'a> {
+    fn piece<'a>(&'a self, shown: &MeshInstance, table: &Matrix, pictures: &'a Slots<Stored>, extra_shades: Option<&'a [u8]>, extra_specs: Option<&'a [u8]>) -> Piece<'a> {
         // The mesh's points go through its placement, then the scene's matrix: both at once, as
         // one matrix.
         let placed = [shown.place[0], shown.place[1], shown.place[2], [0.0, 0.0, 0.0, 1.0]];
         let through = |row: &[f32; 4], part: usize| row[0] * placed[0][part] + row[1] * placed[1][part] + row[2] * placed[2][part] + row[3] * placed[3][part];
         let to_view = table.map(|row| [through(&row, 0), through(&row, 1), through(&row, 2), through(&row, 3)]);
-        let shades = self.shades.as_ref().filter(|_| shown.lit).map_or(&[][..], |(_, shades)| shades);
-        let specs = self.specs.as_ref().filter(|_| shown.lit && shown.specular > 0.0).map_or(&[][..], |(_, specs)| specs);
+        let shades = extra_shades.unwrap_or_else(|| self.shades.as_ref().filter(|_| shown.lit).map_or(&[][..], |(_, shades)| shades));
+        let specs = extra_specs.unwrap_or_else(|| self.specs.as_ref().filter(|_| shown.lit && shown.specular > 0.0).map_or(&[][..], |(_, specs)| specs));
         let lines = self.edges.as_ref().filter(|_| !shown.edges.is_none()).map_or(&[][..], |edges| edges);
         let texture = shown.texture.and_then(|p| pictures.get(p.0)).map(|s| (&s.pixels[..], s.width, s.pixels.len() / s.width.max(1)));
         // A mesh with its own colours is hidden by a fully clear fill, as any is.
         let colors = if shown.fill.is_none() { &[][..] } else { &self.colors[..] };
         Piece { points: &self.points, colors, uvs: &self.uvs, texture, triangles: &self.triangles, shades, specs, lines, to_view, ink: shown.fill.0, edges: shown.edges.0, one_sided: shown.one_sided }
     }
+}
+
+/// Claims the next reusable shading buffer from `pool`.
+fn pool_slot<'a>(pool: &'a mut Vec<Vec<u8>>, next: &mut usize) -> (usize, &'a mut Vec<u8>) {
+    let idx = *next;
+    *next += 1;
+    if idx == pool.len() {
+        pool.push(Vec::new());
+    }
+    (idx, &mut pool[idx])
 }
 
 #[cfg(test)]
@@ -491,5 +559,25 @@ mod tests {
         let red_px = img.pixels.iter().filter(|&&p| ((p >> 16) & 255) > ((p & 255) + 40)).count();
         let blue_px = img.pixels.iter().filter(|&&p| (p & 255) > (((p >> 16) & 255) + 40)).count();
         assert!(red_px > 200 && blue_px > 200, "expected both checkerboard colours, got red={red_px}, blue={blue_px}");
+    }
+
+    #[test]
+    fn shared_mesh_instances_keep_distinct_per_instance_lighting() {
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 160.0, h: 80.0 }, 1.0);
+        // Unit quad facing +Z; place two instances side by side — left facing the light (+Z),
+        // right tilted 75° away so it must render significantly darker than the left one.
+        let quad = ui.add_mesh(vec![[-0.8, -0.8, 0.0], [0.8, -0.8, 0.0], [0.8, 0.8, 0.0], [-0.8, 0.8, 0.0]], vec![[0, 1, 2], [0, 2, 3]]);
+        let view = Camera::look_at([0.0, 0.0, 6.0], [0.0, 0.0, 0.0]).light_from([0.0, 0.0, 1.0]);
+        let (s, c) = (75.0f32.to_radians()).sin_cos();
+        let left = [[1.0, 0.0, 0.0, -1.5], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let right = [[c, 0.0, s, 1.5], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0]];
+        ui.run(&mut |ui| {
+            ui.el().grow().fill(Color::BLACK).scene(&view, &[quad.filled(Color::WHITE).transform(left), quad.filled(Color::WHITE).transform(right)]).show();
+        });
+        let img = Surface::draw(&mut ui, 80);
+        let peak = |xs: std::ops::Range<usize>| xs.map(|x| img.pixels[40 * 160 + x] & 255).max().unwrap_or(0);
+        let (left_luma, right_luma) = (peak(10..70), peak(90..150));
+        assert!(left_luma > right_luma + 80, "shared mesh overwrote per-instance lighting: left={left_luma}, right={right_luma}");
     }
 }

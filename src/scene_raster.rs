@@ -72,18 +72,24 @@ pub(crate) fn edges_of(triangles: &[[u32; 3]]) -> Vec<[u32; 2]> {
     edges.into_iter().map(|edge| [(edge >> 32) as u32, edge as u32]).collect()
 }
 
-/// Each triangle's brightness under light from `light` (a unit direction in mesh coordinates):
-/// 255 facing it, a third of that edge-on. Lit from behind as from the front: a sheet has no
-/// dark side.
-pub(crate) fn shades_of(points: &[[f32; 3]], triangles: &[[u32; 3]], light: [f32; 3], workers: usize) -> Vec<u8> {
-    let mut shades = vec![0u8; triangles.len()];
+/// Writes each triangle's brightness under light from `light` (a unit direction in mesh
+/// coordinates) into `out`, reusing its allocation: 255 facing it, a third of that edge-on.
+pub(crate) fn shades_into(points: &[[f32; 3]], triangles: &[[u32; 3]], light: [f32; 3], workers: usize, out: &mut Vec<u8>) {
+    out.resize(triangles.len(), 0);
     let share = triangles.len().div_ceil(workers.max(1)).max(1);
-    let shares = triangles.chunks(share).zip(shades.chunks_mut(share));
+    let shares = triangles.chunks(share).zip(out.chunks_mut(share));
     let some = |(triangles, shades): (&[[u32; 3]], &mut [u8])| triangles.iter().zip(shades).for_each(|(corners, shade)| *shade = shade_of(corners.map(|corner| points[corner as usize]), light));
     match triangles.len() < ALONE || workers < 2 {
         true => shares.for_each(some),
         false => std::thread::scope(|scope| shares.for_each(|share| drop(scope.spawn(move || some(share))))),
     }
+}
+
+/// Each triangle's brightness under light from `light` (convenience wrapper for tests).
+#[cfg(test)]
+pub(crate) fn shades_of(points: &[[f32; 3]], triangles: &[[u32; 3]], light: [f32; 3], workers: usize) -> Vec<u8> {
+    let mut shades = Vec::new();
+    shades_into(points, triangles, light, workers, &mut shades);
     shades
 }
 
@@ -96,21 +102,21 @@ fn shade_of([a, b, c]: [[f32; 3]; 3], light: [f32; 3]) -> u8 {
     (255.0 * (0.34 + 0.66 * facing.min(1.0))) as u8
 }
 
-/// Each triangle's Blinn-Phong specular highlight (`0..=255`) from `light` and `eye` in mesh space.
-pub(crate) fn specs_of(points: &[[f32; 3]], triangles: &[[u32; 3]], light: [f32; 3], eye: [f32; 3], strength: f32, shininess: f32, workers: usize) -> Vec<u8> {
-    let mut specs = vec![0u8; triangles.len()];
+/// Writes each triangle's Blinn-Phong specular highlight (`0..=255`) into `out`, reusing capacity.
+/// `gloss` is `[strength, shininess]`.
+pub(crate) fn specs_into(points: &[[f32; 3]], triangles: &[[u32; 3]], light: [f32; 3], eye: [f32; 3], gloss: [f32; 2], workers: usize, out: &mut Vec<u8>) {
+    out.resize(triangles.len(), 0);
     let share = triangles.len().div_ceil(workers.max(1)).max(1);
-    let shares = triangles.chunks(share).zip(specs.chunks_mut(share));
+    let shares = triangles.chunks(share).zip(out.chunks_mut(share));
     let some = |(tris, out): (&[[u32; 3]], &mut [u8])| {
         for (corners, slot) in tris.iter().zip(out) {
-            *slot = spec_of(corners.map(|corner| points[corner as usize]), light, eye, strength, shininess);
+            *slot = spec_of(corners.map(|corner| points[corner as usize]), light, eye, gloss[0], gloss[1]);
         }
     };
     match triangles.len() < ALONE || workers < 2 {
         true => shares.for_each(some),
         false => std::thread::scope(|scope| shares.for_each(|share| drop(scope.spawn(move || some(share))))),
     }
-    specs
 }
 
 /// One triangle's Blinn-Phong specular intensity (`0..=255`).
