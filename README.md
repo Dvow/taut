@@ -14,7 +14,7 @@ only what changed, and nothing while nothing happens.
 
 ```toml
 [dependencies]
-taut = "0.6"
+taut = "0.7"
 ```
 
 ```rust,no_run
@@ -65,10 +65,11 @@ takes `&mut` to what it changes and returns what the user did.
   same: Direct3D 11 or 12, Vulkan or OpenGL on Windows; OpenGL (EGL) or Vulkan under X11;
   Vulkan (dmabufs) under Wayland, when asked; Metal on macOS and iOS; Vulkan or OpenGL ES on
   Android; WebGL2 on the web ([costs](docs/costs-and-speed.md#gpu-or-cpu)). With `gpu-draw`,
-  every GPU path draws them too, within a few levels. With `hdr`, colours and pictures brighter
+  every GPU path draws them too—including native GPU offscreen `opacity` layers and Dual-Kawase
+  `backdrop_blur`—within a few levels. With `hdr`, colours and pictures brighter
   than SDR white on HDR screens (every GPU path on Windows, Wayland, Metal's EDR), Ultra HDR
   JPEGs among them.
-- **State:** 0.6. Names may change before 1.0 ([changes](CHANGELOG.md),
+- **State:** 0.7. Names may change before 1.0 ([changes](CHANGELOG.md),
   [what is missing](docs/what-is-missing.md)).
 
 ## Examples

@@ -3,6 +3,33 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.7.0 (2026-12-19)
+
+- **Native GPU offscreen layers & Dual-Kawase `backdrop_blur`:** `El::opacity` groups (up to 4
+  levels deep) and top-level `El::backdrop_blur` now render directly on the GPU via pooled
+  offscreen render targets across all five `gpu-draw` backends (Direct3D 11, Direct3D 12, Vulkan
+  with a pure-Rust SPIR-V 1.0 shader builder, OpenGL 3.3 / OpenGL ES 3.0 / WebGL2, and Metal),
+  using 2-pass (`r <= 12 px`) and 4-pass (`r > 12 px`) Dual-Kawase blur with clamped active-region
+  UVs and rounded-rectangle SDF AA compositing. On an RTX 2080 Ti at 4K (`3840×2160`), a
+  live-moving frosted `backdrop_blur(12)` + nested `opacity(0.85)` command palette over a
+  scrolling 4K card grid stays 100% pure GPU (0 CPU patches, 0 steady uploads) at **0.80 ms CPU /
+  1.13 ms GPU+sync** (8.0× faster than CPU GDI).
+- **2-slot pipelined Linux & Android Vulkan:** upgraded `gpu_vulkan.rs`, `gpu_vulkan_x11.rs`, and
+  `gpu_vulkan_android.rs` (plus per-slot `Pipeline::targets` in `gpu_draw_vulkan.rs`) from
+  synchronous per-part waits to race-free 2-slot double-buffered command buffers, upload slots,
+  and fences (`FRAMES = 2`), draining cleanly via `idle()` on resize, close, recovery, and atlas
+  cache resets.
+- **Background-independent Windows per-glyph ClearType atlas & touching-overhang fix:** Windows
+  `gpu-draw` now keeps exact ClearType subpixel quality on steady solid backgrounds and
+  automatically switches churning/animating/fading or non-solid backgrounds to a shared
+  full-range `(face, px, dark)` ClearType coverage atlas (0 uploads after churn detection; 4K
+  animated card backgrounds drop to **0.50 ms CPU / 1.31 ms GPU+sync**). Also fixed
+  `ascii_cluster` for touching negative-sidebearing pairs (e.g. Segoe UI `"fl"`, Times New Roman
+  `"AR"`) to match CPU GDI `TextOutW` within `<= 4/255`.
+- **Safe `CodeEditor` LSP edit-queue overflow tracking:** added `CodeEditor::edits_overflowed(&self) -> bool`
+  (set if more than 1,024 edits accumulate before `take_edits()`, cleared on `take_edits()` and
+  `set_text()`) so LSP clients know when to fall back to a full `textDocument/didChange` sync.
+
 ## 0.6.2 (2026-12-19)
 
 - **Programmatic & LSP buffer APIs on `CodeEditor`:** added `CodeEdit` (pre-edit byte range,

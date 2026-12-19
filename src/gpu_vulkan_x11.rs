@@ -232,7 +232,7 @@ impl Gpu {
             }
             (self.vulkan.calls.vkGetPhysicalDeviceSurfaceSupportKHR)(self.physical, self.family, surface, &mut supported);
         }
-        let mut shows = self.shows(surface, Frames::default())?;
+        let mut shows = self.shows(surface, Frames::default());
         if supported != 0 && self.fit(&mut shows, size) {
             return Some(shows);
         }
@@ -247,6 +247,7 @@ impl Gpu {
             return true;
         }
         self.idle();
+        shows.upload_slot = None;
         self.unpicture(shows);
         shows.system.past = Vec::new();
         self.buffer(shows, size) && self.chain(shows)
@@ -288,7 +289,7 @@ impl Gpu {
     pub(crate) fn put(&mut self, shows: &mut Shows, strip: &[u32], width: c_int, place: [c_int; 4]) {
         let ([left, top, right, bottom], [wide, high]) = (place, shows.size);
         let inside = 0 <= left && left < right && right <= wide && 0 <= top && top < bottom && bottom <= high && width == wide;
-        if !inside || strip.len() < (width * (bottom - top)) as usize || shows.pixels.is_null() || !self.wait(shows) {
+        if !inside || strip.len() < (width * (bottom - top)) as usize || shows.pixels.is_null() || !self.wait_uploads(shows) {
             return;
         }
         let (rows, wide, (left, top, right)) = ((bottom - top) as usize, wide as usize, (left as usize, top as usize, right as usize));
@@ -310,7 +311,7 @@ impl Gpu {
     /// next image where they changed (and where that image lacks older frames), and presented
     /// naming those places. A device that fails is lost.
     pub(crate) fn show(&mut self, shows: &mut Shows) {
-        if shows.system.put.is_empty() || !self.wait(shows) {
+        if shows.system.put.is_empty() || self.lost {
             return;
         }
         #[cfg(test)]
@@ -320,6 +321,9 @@ impl Gpu {
         }
         if shows.remake && !self.chain(shows) {
             self.lost = true;
+            return;
+        }
+        if self.advance().is_none() {
             return;
         }
         let Some(at) = self.acquire(shows) else { return };
@@ -349,23 +353,26 @@ impl Gpu {
     /// image is had: from the image the GPU draws the window in where it has one, else from the
     /// buffer. Says whether the copy was given to the queue; if not, the device is lost.
     fn copy(&mut self, shows: &mut Shows, at: usize, wanted: &[[c_int; 4]]) -> bool {
+        if !self.begin_current() {
+            return false;
+        }
         let (image, width) = (shows.images[at].image, shows.size[0]);
         let regions: Vec<VkBufferImageCopy> = wanted.iter().filter_map(|place| within(place, shows.system.extent)).map(|place| region(place, width)).collect();
         let old = if shows.system.showed[at] == 0 { LAYOUT_UNDEFINED } else { LAYOUT_PRESENT };
         let before = barrier(image, old, LAYOUT_TRANSFER_DESTINATION, 0, ACCESS_TRANSFER_WRITE);
         let after = barrier(image, LAYOUT_TRANSFER_DESTINATION, LAYOUT_PRESENT, ACCESS_TRANSFER_WRITE, 0);
-        let (calls, commands) = (&self.calls, shows.commands);
-        self.begin(shows);
+        let commands = self.commands();
         // SAFETY: Vulkan's documented call; the commands are being recorded.
-        unsafe { (calls.vkCmdPipelineBarrier)(commands, STAGE_TRANSFER, STAGE_TRANSFER, 0, 0, null(), 0, null(), 1, &before) };
+        unsafe { (self.calls.vkCmdPipelineBarrier)(commands, STAGE_TRANSFER, STAGE_TRANSFER, 0, 0, null(), 0, null(), 1, &before) };
         if !self.copied_from_picture(shows, image, wanted) && !regions.is_empty() {
             // SAFETY: as above; the places lie in the buffer and the image.
-            unsafe { (calls.vkCmdCopyBufferToImage)(commands, shows.buffer, image, LAYOUT_TRANSFER_DESTINATION, regions.len() as u32, regions.as_ptr()) };
+            unsafe { (self.calls.vkCmdCopyBufferToImage)(commands, shows.buffer, image, LAYOUT_TRANSFER_DESTINATION, regions.len() as u32, regions.as_ptr()) };
+            shows.upload_slot = Some(self.slot());
         }
         // SAFETY: as above.
         let recorded = unsafe {
-            (calls.vkCmdPipelineBarrier)(commands, STAGE_TRANSFER, STAGE_BOTTOM, 0, 0, null(), 0, null(), 1, &after);
-            (calls.vkEndCommandBuffer)(commands)
+            (self.calls.vkCmdPipelineBarrier)(commands, STAGE_TRANSFER, STAGE_BOTTOM, 0, 0, null(), 0, null(), 1, &after);
+            (self.calls.vkEndCommandBuffer)(commands)
         };
         self.submit(shows, at, recorded)
     }
@@ -379,7 +386,7 @@ impl Gpu {
         let Some(from) = shows.system.picture.as_ref().map(|picture| picture.image) else { return false };
         self.fill_picture(shows, false);
         let inside: Vec<[c_int; 4]> = wanted.iter().filter_map(|place| within(place, shows.system.extent)).collect();
-        pipeline.copy_places(shows.commands, from, image, &inside);
+        pipeline.copy_places(self.commands(), from, image, &inside);
         true
     }
 
@@ -405,35 +412,45 @@ impl Gpu {
     /// to.
     #[cfg(feature = "gpu-draw")]
     pub(crate) fn draw(&mut self, shows: &mut Shows, list: &crate::gpu_draw::DrawList, place: [c_int; 4]) -> bool {
-        if shows.pixels.is_null() || !self.wait(shows) {
+        if shows.pixels.is_null() || self.lost {
             return false;
         }
+        let Some(slot) = self.advance() else { return false };
         let mut made = self.pipeline.take().unwrap_or_else(|| self.drawer());
-        let drawn = made.as_mut().is_some_and(|pipeline| pipeline.ready_frames(list) && self.draw_with(shows, pipeline, list, place));
+        let drawn = made.as_mut().is_some_and(|pipeline| {
+            pipeline.use_slot(slot);
+            pipeline.ready_frames(list) && self.draw_with(shows, pipeline, list, place)
+        });
         self.pipeline = Some(made);
+        #[cfg(feature = "video")]
+        let drawn = drawn && (list.frames.is_empty() || self.wait_slot(slot));
         if drawn {
             note(&mut shows.system.put, place);
         }
         drawn
     }
 
-    /// Records and runs the paint drawn by `pipeline`, as `draw` says, and waits for it. A
-    /// failure loses the device: the window's image and buffer no longer agree.
+    /// Records and runs the paint drawn by `pipeline`, as `draw` says, without waiting (the ring
+    /// slot's fence guards reuse). A failure loses the device: the window's image and buffer no
+    /// longer agree.
     #[cfg(feature = "gpu-draw")]
     fn draw_with(&mut self, shows: &mut Shows, pipeline: &mut crate::gpu_draw_vulkan::Pipeline, list: &crate::gpu_draw::DrawList, place: [c_int; 4]) -> bool {
         let fresh = shows.system.picture.is_none();
+        if fresh && !self.wait_uploads(shows) {
+            return false;
+        }
         if fresh {
             let Some((image, memory)) = pipeline.picture(shows.size) else { return false };
             shows.system.picture = Some(Box::new(Picture { image, memory, pending: Vec::new() }));
         }
+        if !self.begin_current() {
+            return false;
+        }
         let picture = shows.system.picture.as_ref().map_or(0, |picture| picture.image);
-        self.begin(shows);
         self.fill_picture(shows, fresh);
         let was = crate::gpu_draw_vulkan::Was { layout: LAYOUT_TRANSFER_SOURCE, access: ACCESS_TRANSFER_READ, stage: STAGE_TRANSFER };
-        let recorded = pipeline.record(shows.commands, picture, shows.size, list, place, was, LAYOUT_TRANSFER_SOURCE);
-        let done = self.run(shows, recorded);
-        pipeline.forget_target();
-        done
+        let recorded = pipeline.record(self.commands(), picture, shows.size, list, place, was, LAYOUT_TRANSFER_SOURCE);
+        self.run(recorded)
     }
 
     /// Presents image `at` of a window's swap chain once copied into, naming the places put.
@@ -458,6 +475,7 @@ impl Gpu {
     /// Lets go of a window: everything made for it, its surface last.
     pub(crate) fn forget(&mut self, mut shows: Shows) {
         self.idle();
+        shows.upload_slot = None;
         self.unpicture(&mut shows);
         self.let_go(shows);
     }

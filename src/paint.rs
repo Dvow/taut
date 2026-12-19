@@ -371,12 +371,26 @@ pub(crate) fn backdrop_blur(painter: &mut Painter<'_>, seen: &[VisibleBox], at: 
     let raw = canvas.backdrop_rect(r);
     let area = [raw[0].max(0), raw[1].max(0), raw[2].min(win_w), raw[3].min(win_h)];
     let (w, h, vis) = ((area[2] - area[0]).max(0) as usize, (area[3] - area[1]).max(0) as usize, canvas.within_clip(area));
-    if w == 0 || h == 0 || w * h > LAYER_MOST || vis[0] >= vis[2] || vis[1] >= vis[3] {
+    if w == 0 || h == 0 || vis[0] >= vis[2] || vis[1] >= vis[3] {
         painter.draw_outer_shadow(seen[at].at, r, canvas);
         return;
     }
     let (blur_units, radius, frame_gen) = (spec.blur, spec.radius, painter.blur_gen);
     let r_px = ((blur_units as f32 * scale).round() as usize).clamp(1, 64);
+    #[cfg(feature = "gpu-draw")]
+    if canvas.is_recording() && canvas.gpu_layer_depth() == 0 {
+        let pad = r_px as i32;
+        let capture = [(vis[0] - pad).max(0), (vis[1] - pad).max(0), (vis[2] + pad).min(win_w), (vis[3] + pad).min(win_h)];
+        if canvas.gpu_blur_backdrop(capture, r_px as u16) {
+            painter.draw_outer_shadow(seen[at].at, r, canvas);
+            canvas.gpu_composite_blur(capture, r, radius);
+            return;
+        }
+    }
+    if w * h > LAYER_MOST {
+        painter.draw_outer_shadow(seen[at].at, r, canvas);
+        return;
+    }
     CACHE.with(|cell| {
         let cache = &mut *cell.borrow_mut();
         if cache.frame_gen != frame_gen {
@@ -671,6 +685,22 @@ impl Painter<'_> {
         std::mem::swap(self.clips, &mut saved_clips);
     }
 
+    /// Draws `seen[at..end]` into `canvas`, preserving ancestor clips and full `seen` indices for
+    /// nested GPU offscreen opacity layers, transforms, and backdrop blurs.
+    #[cfg(feature = "gpu-draw")]
+    fn draw_range(&mut self, seen: &[VisibleBox], mut at: usize, end: usize, canvas: &mut Canvas) {
+        let (mut vis, wavy) = (visible_bounds(canvas), self.spelling.hooks().map(|hooks| hooks.wavy));
+        while at < end {
+            let step = &seen[at];
+            at = match (step.leaving, step.fade) {
+                (false, _) => (self.enter(seen, at, &mut vis, wavy, canvas), at + 1).1,
+                (true, Fade::No) => (self.leave(step, &mut vis, canvas), at + 1).1,
+                (true, Fade::Starts | Fade::Ends) => self.shows.fade.map_or(at + 1, |fades| (fades.draw)(self, seen, at, canvas)),
+                (true, Fade::TransformStarts | Fade::TransformEnds) => self.shows.transform.map_or(at + 1, |draw| draw(self, seen, at, canvas)),
+            };
+        }
+    }
+
     /// The box itself, under its content.
     fn enter(&mut self, seen: &[VisibleBox], at: usize, vis: &mut [f32; 4], wavy: Option<Wavy>, canvas: &mut Canvas) {
         let step = &seen[at];
@@ -878,35 +908,65 @@ impl Painter<'_> {
     /// now (neither has changed since), the layer is blended in and its content passed over,
     /// to the box after its end; else what is under it is kept.
     fn start_fade(&mut self, seen: &[VisibleBox], at: usize, canvas: &mut Canvas) -> usize {
-        let (step, Some(fading)) = (&seen[at], fading_of(self.fading)) else { return at + 1 };
-        let (area, fade) = (canvas.pixels_of(step.area), self.tree.specs[step.at as usize].fade);
+        let (step, fade) = (&seen[at], self.tree.specs[seen[at].at as usize].fade);
+        let area = canvas.pixels_of(step.area);
         let part = canvas.within_clip(area);
         if part[0] >= part[2] || part[1] >= part[3] {
             if let Some(ends) = Fading::ends_of(seen, at) {
                 return ends + 1;
             }
-            fading.parts.push((part, area));
+            if let Some(fading) = fading_of(self.fading) {
+                fading.parts.push((part, area));
+            }
             return at + 1;
         }
+        #[cfg(feature = "gpu-draw")]
+        if canvas.is_recording() {
+            return self.start_fade_gpu(seen, at, area, part, fade, canvas);
+        }
+        let Some(fading) = fading_of(self.fading) else { return at + 1 };
         if let Some((layer, ends)) = fading.layer_for(seen, at, area, part) {
-            #[cfg(feature = "gpu-draw")]
-            let key = Some(fading.layers[layer].gpu_key(part, fade));
-            #[cfg(not(feature = "gpu-draw"))]
-            let key = None;
-            canvas.blend_layer(key, part, &fading.layers[layer].pixels, area, fade);
+            canvas.blend_layer(None, part, &fading.layers[layer].pixels, area, fade);
             return ends + 1;
         }
-        let step_area = step.area;
-        #[cfg(feature = "gpu-draw")]
-        if canvas.is_recording()
+        fading.parts.push((canvas.keep_under(step.area, &mut fading.under), area));
+        at + 1
+    }
+
+    /// GPU-recording path for `start_fade`: routes `El::opacity` into pooled offscreen layers
+    /// (`Op::PushLayer` / `Op::PopLayer`), falling back cleanly when `MAX_LAYERS` is reached or
+    /// sticky pins disallow skipping.
+    #[cfg(feature = "gpu-draw")]
+    fn start_fade_gpu(&mut self, seen: &[VisibleBox], at: usize, area: [i32; 4], part: [i32; 4], fade: u8, canvas: &mut Canvas) -> usize {
+        if let Some(ends) = self.fade_on_gpu(seen, at, fade, canvas) {
+            return ends + 1;
+        }
+        if canvas.gpu_layer_depth() == 0
             && let Some(ends) = self.fade_for_gpu(seen, at, area, part, fade, canvas)
         {
             return ends + 1;
         }
         if let Some(fading) = fading_of(self.fading) {
-            fading.parts.push((canvas.keep_under(step_area, &mut fading.under), area));
+            fading.parts.push((canvas.keep_under(seen[at].area, &mut fading.under), area));
         }
         at + 1
+    }
+
+    /// Renders an `El::opacity` subtree into a pooled GPU offscreen layer (`Op::PushLayer` /
+    /// `Op::PopLayer`), returning the matching `Fade::Ends` index on success.
+    #[cfg(feature = "gpu-draw")]
+    fn fade_on_gpu(&mut self, seen: &[VisibleBox], at: usize, fade: u8, canvas: &mut Canvas) -> Option<usize> {
+        let ends = Fading::ends_of(seen, at)?;
+        if fade == 255 {
+            return Some(ends);
+        }
+        let part = canvas.push_gpu_layer(seen[at].area)?;
+        let before = canvas.clip_pixels();
+        canvas.restore_clip(part);
+        self.draw_range(seen, at + 1, ends, canvas);
+        canvas.restore_clip(before);
+        canvas.pop_gpu_layer(part, (255 - fade) as f32 / 255.0);
+        Some(ends)
     }
 
     /// Renders an uncached `El::opacity` subtree into its offscreen layer directly when recording
@@ -1575,7 +1635,7 @@ mod tests {
 mod gpu_tests {
     use crate::canvas::Canvas;
     use crate::geom::Size;
-    use crate::gpu_draw::{DrawList, KEPT, PATCH};
+    use crate::gpu_draw::{DrawList, Op, PATCH, SHADOW};
     use crate::text::BuiltInFont;
     use crate::{Color, Length, LocalClipboard, Surface, Ui};
 
@@ -1593,36 +1653,43 @@ mod gpu_tests {
         let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
         ui.resize(Size { w: 300.0, h: 200.0 }, 1.0);
         ui.run(&mut |ui| faded(ui, 0.5));
-        // Even on frame 1 (no layer yet), gpu-draw renders the opacity box offscreen and keeps
-        // its layer without triggering a full-window CPU fallback.
         let mut list = DrawList::default();
         let record = |ui: &mut Ui, list: &mut DrawList| {
             list.begin([300, 200]);
             ui.paint(&mut Canvas::recording(list, 300, 200, (0, 0), 1.0));
         };
+        let collect_ops = |list: &DrawList| {
+            let mut ops = Vec::new();
+            list.for_each_op(|op| ops.push(op));
+            ops
+        };
+        // Frame 1: emits native GPU offscreen PushLayer / PopLayer ops with zero CPU PATCH fallback.
         record(&mut ui, &mut list);
-        assert!(!list.failed && list.quads.iter().any(|quad| matches!(quad.rows[5][0], PATCH | KEPT)));
+        assert!(!list.failed && list.has_passes);
+        assert!(!list.quads.iter().any(|q| q.rows[5][0] == PATCH), "opacity layer must not fall back to CPU PATCH");
+        let ops = collect_ops(&list);
+        assert!(ops.iter().any(|op| matches!(op, Op::PushLayer { depth: 0, .. })));
+        assert!(ops.iter().any(|op| matches!(op, Op::PopLayer { depth: 0, opacity, .. } if (*opacity - 0.5).abs() < 0.01)));
+        // CPU path still matches full vs partial redraw.
         let cpu = Surface::draw(&mut ui, 64);
         let mut kept = Surface { width: 300, height: 200, pixels: vec![0; 300 * 200] };
         kept.redraw(&mut ui, crate::geom::rect(0.0, 0.0, 300.0, 200.0));
         assert_eq!(kept.pixels, cpu.pixels);
-        // More faded: the GPU lays the layer, as see-through as the box, over what it drew.
+        // More faded: still emits native GPU layer ops at ~0.25 opacity with zero CPU PATCH fallback
+        // and zero texture uploads (glyphs already cached).
         ui.run(&mut |ui| faded(ui, 0.25));
         record(&mut ui, &mut list);
-        assert!(!list.failed && list.quads.iter().any(|quad| matches!(quad.rows[5][0], PATCH | KEPT)));
-        // Its texels are the layer's at a quarter: the box's white over blue, a quarter of it.
-        let white = list.staging.iter().filter(|texel| **texel == 0x4040_4040).count();
-        assert!(white > 1000, "{white} quarter-white texels");
-        // Repainting the same steady opacity frame hits the persistent GPU cache with 0 uploads.
-        record(&mut ui, &mut list);
-        assert!(!list.failed && list.uploads.is_empty(), "steady opacity layer uploads nothing on repeat frame");
-        // Clipping to a dirty box strictly to the right of the cached opacity box on the same Y
-        // band must skip blending rather than indexing out of bounds.
+        assert!(!list.failed && list.has_passes && list.uploads.is_empty());
+        assert!(!list.quads.iter().any(|q| q.rows[5][0] == PATCH));
+        let ops = collect_ops(&list);
+        assert!(ops.iter().any(|op| matches!(op, Op::PushLayer { depth: 0, .. })));
+        assert!(ops.iter().any(|op| matches!(op, Op::PopLayer { depth: 0, opacity, .. } if (*opacity - 0.25).abs() < 0.01)));
+        // Clipping to a dirty box strictly to the right of the opacity box skips pushing a layer.
         list.begin([300, 200]);
         let mut canvas = Canvas::recording(&mut list, 300, 200, (0, 0), 1.0);
         canvas.clip(crate::geom::rect(220.0, 10.0, 60.0, 60.0));
         ui.paint(&mut canvas);
-        assert!(!list.failed);
+        assert!(!list.failed && !list.has_passes);
     }
 
     #[test]
@@ -1630,25 +1697,25 @@ mod gpu_tests {
         let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
         ui.resize(Size { w: 160.0, h: 100.0 }, 1.0);
         ui.run(&mut |ui| {
-            ui.el().w(Length::Px(120.0)).h(Length::Px(60.0)).backdrop_blur(10.0).fill(Color::rgba(255, 255, 255, 40)).show();
+            ui.el().w(Length::Px(120.0)).h(Length::Px(60.0)).radius(8.0).shadow(6.0).backdrop_blur(10.0).fill(Color::rgba(255, 255, 255, 40)).show();
         });
         let mut list = DrawList::default();
         list.begin([160, 100]);
         ui.paint(&mut Canvas::recording(&mut list, 160, 100, (0, 0), 1.0));
-        assert!(!list.failed && list.quads.iter().any(|q| matches!(q.rows[5][0], PATCH | KEPT)));
-        // Two steady frames with identical blurred backdrop promote it into the persistent cache.
-        ui.run(&mut |ui| {
-            ui.el().w(Length::Px(120.0)).h(Length::Px(60.0)).backdrop_blur(10.0).fill(Color::rgba(255, 255, 255, 40)).show();
+        assert!(!list.failed && list.has_passes && list.uploads.is_empty());
+        assert!(!list.quads.iter().any(|q| q.rows[5][0] == PATCH), "top-level backdrop_blur must not fall back to CPU PATCH");
+        let mut ops = Vec::new();
+        list.for_each_op(|op| ops.push(op));
+        let blur_at = ops.iter().position(|op| matches!(op, Op::BlurBackdrop { capture: [0, 0, 130, 70], r_px: 10 })).expect("BlurBackdrop op with padded capture");
+        let comp_at =
+            ops.iter().position(|op| matches!(op, Op::CompositeBlur { capture: [0, 0, 130, 70], rect: [0.0, 0.0, 120.0, 60.0], radius: 8.0, clip: [0, 0, 160, 100] })).expect("CompositeBlur op");
+        assert!(blur_at < comp_at, "BlurBackdrop must precede CompositeBlur");
+        // Drop shadow must be emitted AFTER BlurBackdrop and BEFORE CompositeBlur so it does not bleed into the glass.
+        let shadow_between = ops[blur_at + 1..comp_at].iter().any(|op| match *op {
+            Op::Quads { start, end } => list.quads[start as usize..end as usize].iter().any(|q| q.rows[5][0] == SHADOW),
+            _ => false,
         });
-        list.begin([160, 100]);
-        ui.paint(&mut Canvas::recording(&mut list, 160, 100, (0, 0), 1.0));
-        assert!(!list.failed && list.quads.iter().any(|q| q.rows[5][0] == KEPT));
-        ui.run(&mut |ui| {
-            ui.el().w(Length::Px(120.0)).h(Length::Px(60.0)).backdrop_blur(10.0).fill(Color::rgba(255, 255, 255, 40)).show();
-        });
-        list.begin([160, 100]);
-        ui.paint(&mut Canvas::recording(&mut list, 160, 100, (0, 0), 1.0));
-        assert!(!list.failed && list.uploads.is_empty(), "steady backdrop_blur uploads nothing once cached");
+        assert!(shadow_between, "outer shadow must be drawn between BlurBackdrop and CompositeBlur: {ops:?}");
     }
 
     #[test]
@@ -1676,5 +1743,31 @@ mod gpu_tests {
         list.begin([200, 120]);
         ui.paint(&mut Canvas::recording(&mut list, 200, 120, (0, 0), 1.0));
         assert!(!list.failed && list.quads.iter().any(|q| q.rows[5][0] == PATCH));
+    }
+
+    #[test]
+    fn nested_opacity_layers_and_blur_inside_opacity_record_cleanly() {
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 200.0, h: 120.0 }, 1.0);
+        ui.run(&mut |ui| {
+            ui.column().size(180.0, 100.0).pad(8.0).fill(Color::rgb(0x203050)).opacity(0.8).open();
+            ui.column().size(120.0, 60.0).pad(6.0).fill(Color::WHITE).opacity(0.5).open();
+            ui.el().size(80.0, 30.0).backdrop_blur(6.0).fill(Color::rgba(255, 255, 255, 40)).show();
+            ui.close();
+            ui.close();
+        });
+        let mut list = DrawList::default();
+        list.begin([200, 120]);
+        ui.paint(&mut Canvas::recording(&mut list, 200, 120, (0, 0), 1.0));
+        assert!(!list.failed && list.has_passes);
+        let mut ops = Vec::new();
+        list.for_each_op(|op| ops.push(op));
+        assert!(ops.iter().any(|op| matches!(op, Op::PushLayer { depth: 0, .. })));
+        assert!(ops.iter().any(|op| matches!(op, Op::PushLayer { depth: 1, .. })));
+        assert!(ops.iter().any(|op| matches!(op, Op::PopLayer { depth: 1, .. })));
+        assert!(ops.iter().any(|op| matches!(op, Op::PopLayer { depth: 0, .. })));
+        // Blur nested inside an opacity layer uses CPU blur patch rather than top-level BlurBackdrop.
+        assert!(!ops.iter().any(|op| matches!(op, Op::BlurBackdrop { .. })));
+        assert!(list.quads.iter().any(|q| q.rows[5][0] == PATCH));
     }
 }

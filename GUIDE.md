@@ -679,7 +679,9 @@ Only visible nodes are described; a minimap shows the rest. `examples/node_edito
 
 ## A box for code, and an inspector
 
-`ui.code_editor` with a `CodeEditor` the app keeps (text, cursors, undo, folds); colouring rules are data
+`ui.code_editor` with a `CodeEditor` the app keeps (Rope-backed text, cursors, undo, folds, LSP
+`take_edits` / `edits_overflowed` / `apply_edits` / `cursor_rect`, diagnostics, semantic tokens,
+inlay hints, ghost text and gutter marks); colouring rules are data
 (`Syntax::RUST`, `C`, `PYTHON`, `JAVASCRIPT`, or custom). `ui.inspect` edits an app value as rows;
 `taut::inspect!` names each field and how it is edited, and the field's type does the rest.
 
@@ -1069,8 +1071,8 @@ fn main() {
   See-through windows stay on the CPU. Costs: [GPU or CPU](docs/costs-and-speed.md#gpu-or-cpu).
 
 With the feature `gpu-draw` too, the GPU draws as well as shows: boxes, borders, shadows,
-text, pictures, gradients, filled shapes and strokes; the CPU draws scenes, SVG drawings and
-colour emoji into patches it lays in.
+native offscreen `opacity` layers, Dual-Kawase `backdrop_blur`, text, pictures, gradients, filled
+shapes and strokes; the CPU draws scenes, SVG drawings and colour emoji into patches it lays in.
 
 - Pixels within a few levels of 255 of the CPU's, at edges; GDI's text on a solid colour is
   GDI's own.

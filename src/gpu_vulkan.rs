@@ -50,7 +50,6 @@ functions!(DeviceCalls {
     vkCreateCommandPool: fn(Object, *const VkCommandPoolCreateInfo, *const c_void, *mut Handle) -> i32;
     vkDestroyCommandPool: fn(Object, Handle, *const c_void);
     vkAllocateCommandBuffers: fn(Object, *const VkCommandBufferAllocateInfo, *mut Object) -> i32;
-    vkFreeCommandBuffers: fn(Object, Handle, u32, *const Object);
     vkBeginCommandBuffer: fn(Object, *const VkCommandBufferBeginInfo) -> i32;
     vkEndCommandBuffer: fn(Object) -> i32;
     vkCmdPipelineBarrier: fn(Object, u32, u32, u32, u32, *const c_void, u32, *const c_void, u32, *const VkImageMemoryBarrier);
@@ -65,6 +64,16 @@ functions!(DeviceCalls {
 
 /// Vulkan 1.1, as `VK_MAKE_API_VERSION` makes it.
 pub(crate) const VULKAN_1_1: u32 = (1 << 22) | (1 << 12);
+/// How many submits may be in flight at once without stalling the CPU.
+pub(crate) const FRAMES: usize = 2;
+
+/// One ring slot of command buffer, fence and image-acquire semaphore.
+struct FrameSlot {
+    commands: Object,
+    fence: Handle,
+    acquired: Handle,
+    busy: bool,
+}
 
 /// The instance of Vulkan, with the functions it offers.
 pub(crate) struct Vulkan {
@@ -87,6 +96,9 @@ pub(crate) struct Gpu<S> {
     pub(crate) device: Object,
     pub(crate) queue: Object,
     pool: Handle,
+    /// Ring of command buffers, fences and acquire semaphores for non-blocking pipelining.
+    slots: [FrameSlot; FRAMES],
+    slot: usize,
     /// The kinds of memory the CPU writes and the GPU reads, one bit each.
     writable: u32,
     /// Presents name the places that changed.
@@ -114,23 +126,19 @@ pub(crate) struct Gpu<S> {
     pub(crate) system: S,
 }
 
-/// A window shown through Vulkan: its surface and swap chain, its pixels, the commands of its
-/// frames, and what the system keeps of it (`system`).
+/// A window shown through Vulkan: its surface and swap chain, its pixels, and what the system
+/// keeps of it (`system`).
 pub(crate) struct Shows<W> {
     pub(crate) surface: Handle,
     pub(crate) swapchain: Handle,
     pub(crate) images: Vec<Image>,
-    /// Signalled once an image is had.
-    pub(crate) acquired: Handle,
     /// The pixels, `size` big, in a buffer the CPU writes (mapped at `pixels`).
     pub(crate) size: [i32; 2],
     pub(crate) buffer: Handle,
     memory: Handle,
     pub(crate) pixels: *mut u32,
-    /// The commands of a frame, and the fence of their last run, not yet waited for if `busy`.
-    pub(crate) commands: Object,
-    fence: Handle,
-    busy: bool,
+    /// Ring slot that last submitted copies from `buffer` (waited before overwriting it).
+    pub(crate) upload_slot: Option<usize>,
     /// The swap chain no longer fits the window: it is made again before the next frame.
     pub(crate) remake: bool,
     /// What the system keeps of the window.
@@ -297,6 +305,8 @@ impl<S> Gpu<S> {
             device,
             queue: null_mut(),
             pool: 0,
+            slots: std::array::from_fn(|_| FrameSlot { commands: null_mut(), fence: 0, acquired: 0, busy: false }),
+            slot: FRAMES - 1,
             writable: kinds(&memory, HOST_VISIBLE_AND_COHERENT),
             regions,
             waited,
@@ -323,7 +333,28 @@ impl<S> Gpu<S> {
             (gpu.calls.vkGetDeviceQueue)(device, family, 0, &mut gpu.queue);
             (gpu.calls.vkCreateCommandPool)(device, &pool, null(), &mut gpu.pool)
         };
-        (made == 0).then_some(gpu)
+        (made == 0 && gpu.with_slots()).then_some(gpu)
+    }
+
+    /// Allocates the ring's command buffers, fences and acquire semaphores. Says whether all were
+    /// made.
+    fn with_slots(&mut self) -> bool {
+        let (calls, device) = (&self.calls, self.device);
+        let commands = VkCommandBufferAllocateInfo { kind: 40, pool: self.pool, count: 1, ..Default::default() };
+        let (fence, semaphore) = (VkFenceCreateInfo { kind: 8, ..Default::default() }, VkSemaphoreCreateInfo { kind: 9, ..Default::default() });
+        for slot in &mut self.slots {
+            // SAFETY: Vulkan's documented calls on the device, filling in one handle each.
+            let results = unsafe {
+                let a = (calls.vkAllocateCommandBuffers)(device, &commands, &mut slot.commands);
+                let b = (calls.vkCreateFence)(device, &fence, null(), &mut slot.fence);
+                let c = (calls.vkCreateSemaphore)(device, &semaphore, null(), &mut slot.acquired);
+                [a, b, c]
+            };
+            if results != [0; 3] {
+                return false;
+            }
+        }
+        true
     }
 
     /// Lets go of a device whose functions could not all be found, then of its instance:
@@ -343,34 +374,9 @@ impl<S> Gpu<S> {
     }
 
     /// What shows a window through `surface` (handed over), `system` being what the system
-    /// keeps of it: its commands, their fence and the semaphore of its acquired images. Nothing
-    /// where they can't be made.
-    pub(crate) fn shows<W>(&mut self, surface: Handle, system: W) -> Option<Shows<W>> {
-        let mut shows = Shows {
-            surface,
-            swapchain: 0,
-            images: Vec::new(),
-            acquired: 0,
-            size: [0; 2],
-            buffer: 0,
-            memory: 0,
-            pixels: null_mut(),
-            commands: null_mut(),
-            fence: 0,
-            busy: false,
-            remake: false,
-            system,
-        };
-        let commands = VkCommandBufferAllocateInfo { kind: 40, pool: self.pool, count: 1, ..Default::default() };
-        let fence = VkFenceCreateInfo { kind: 8, ..Default::default() };
-        // SAFETY: Vulkan's documented calls on the device, filling in one handle each.
-        let made = unsafe { [(self.calls.vkAllocateCommandBuffers)(self.device, &commands, &mut shows.commands), (self.calls.vkCreateFence)(self.device, &fence, null(), &mut shows.fence)] };
-        shows.acquired = self.semaphore();
-        if made == [0; 2] && shows.acquired != 0 {
-            return Some(shows);
-        }
-        self.let_go(shows);
-        None
+    /// keeps of it.
+    pub(crate) fn shows<W>(&self, surface: Handle, system: W) -> Shows<W> {
+        Shows { surface, swapchain: 0, images: Vec::new(), size: [0; 2], buffer: 0, memory: 0, pixels: null_mut(), upload_slot: None, remake: false, system }
     }
 
     /// A new semaphore (0 where none could be made).
@@ -424,7 +430,7 @@ impl<S> Gpu<S> {
             (self.calls.vkDestroyBuffer)(self.device, shows.buffer, null());
             (self.calls.vkFreeMemory)(self.device, shows.memory, null());
         }
-        (shows.buffer, shows.memory, shows.pixels) = (0, 0, null_mut());
+        (shows.buffer, shows.memory, shows.pixels, shows.upload_slot) = (0, 0, null_mut(), None);
     }
 
     /// What a window's surface can do now; or what Vulkan said where it couldn't be asked.
@@ -462,6 +468,7 @@ impl<S> Gpu<S> {
         };
         let mut made = 0;
         self.idle();
+        shows.upload_slot = None;
         // SAFETY: Vulkan's documented call; the old chain is retired by it, and let go after.
         let result = if refused { -1 } else { unsafe { (self.calls.vkCreateSwapchainKHR)(self.device, &asked, null(), &mut made) } };
         self.unchain(shows);
@@ -486,48 +493,103 @@ impl<S> Gpu<S> {
         shows.swapchain = 0;
     }
 
-    /// Waits until the queue has done all it was given.
-    pub(crate) fn idle(&self) {
-        // SAFETY: Vulkan's documented call on the device's queue.
-        unsafe { (self.calls.vkQueueWaitIdle)(self.queue) };
+    /// The active ring slot index.
+    #[inline]
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
     }
 
-    /// Waits until a window's last frame is done, if it is not known to be. Says whether it is;
-    /// if not, the device is lost.
-    pub(crate) fn wait<W>(&mut self, shows: &mut Shows<W>) -> bool {
-        // SAFETY: the fence is the device's.
-        if shows.busy && unsafe { (self.calls.vkWaitForFences)(self.device, 1, &shows.fence, 1, self.waited) } != 0 {
-            self.lost = true;
+    /// The active ring slot's command buffer.
+    #[inline]
+    pub(crate) fn commands(&self) -> Object {
+        self.slots[self.slot()].commands
+    }
+
+    /// Waits for ring slot `idx` if busy, and readies its fence. Says whether it is idle; if not,
+    /// the device is lost.
+    pub(crate) fn wait_slot(&mut self, idx: usize) -> bool {
+        let slot = &mut self.slots[idx];
+        if !slot.busy {
+            return !self.lost;
         }
-        shows.busy = false;
+        let (calls, device) = (&self.calls, self.device);
+        // SAFETY: the fence is the device's.
+        let waited = unsafe { (calls.vkWaitForFences)(device, 1, &slot.fence, 1, self.waited) };
+        if waited != 0 {
+            self.lost = true;
+            slot.busy = false;
+            return false;
+        }
+        slot.busy = false;
+        // SAFETY: as above; the fence is signalled.
+        if unsafe { (calls.vkResetFences)(device, 1, &slot.fence) } != 0 {
+            self.lost = true;
+            return false;
+        }
         !self.lost
     }
 
-    /// Asks for the next image of a window's swap chain: what Vulkan said, and which image.
-    pub(crate) fn next_image<W>(&self, shows: &Shows<W>) -> (i32, usize) {
-        let mut at = 0;
-        // SAFETY: Vulkan's documented call on the window's swap chain; the semaphore is free
-        // (the frame that waited for it is done).
-        let result = unsafe { (self.calls.vkAcquireNextImageKHR)(self.device, shows.swapchain, self.waited, shows.acquired, 0, &mut at) };
-        (result, at as usize)
+    /// Waits for all in-flight ring slots.
+    pub(crate) fn wait_all(&mut self) -> bool {
+        (0..FRAMES).all(|idx| self.wait_slot(idx))
     }
 
-    /// Starts recording a window's commands. (They are not in use: their fence was waited for.)
-    pub(crate) fn begin<W>(&self, shows: &Shows<W>) {
-        let begin = VkCommandBufferBeginInfo { kind: 42, flags: 0x1, ..Default::default() };
-        // SAFETY: Vulkan's documented calls on the window's commands and fence.
-        unsafe {
-            (self.calls.vkResetFences)(self.device, 1, &shows.fence);
-            (self.calls.vkBeginCommandBuffer)(shows.commands, &begin);
+    /// Waits for the ring slot that last read from `shows.buffer`, if any. Says whether the device
+    /// is still usable.
+    pub(crate) fn wait_uploads<W>(&mut self, shows: &mut Shows<W>) -> bool {
+        if let Some(slot) = shows.upload_slot.take() {
+            return self.wait_slot(slot);
         }
+        !self.lost
+    }
+
+    /// Advances to the next ring slot, waits for it if still busy, and returns its index.
+    pub(crate) fn advance(&mut self) -> Option<usize> {
+        let next = (self.slot + 1) % FRAMES;
+        if !self.wait_slot(next) {
+            return None;
+        }
+        self.slot = next;
+        Some(next)
+    }
+
+    /// Starts recording the active ring slot's command buffer (already waited on by `advance`).
+    pub(crate) fn begin_current(&mut self) -> bool {
+        let begin = VkCommandBufferBeginInfo { kind: 42, flags: 0x1, ..Default::default() };
+        // SAFETY: Vulkan's documented call on the active slot's idle command buffer.
+        let result = unsafe { (self.calls.vkBeginCommandBuffer)(self.commands(), &begin) };
+        self.lost |= result != 0;
+        result == 0
+    }
+
+    /// Waits for all in-flight submits and the queue, and releases any cached drawing framebuffers.
+    pub(crate) fn idle(&mut self) {
+        self.wait_all();
+        // SAFETY: Vulkan's documented call on the device's queue.
+        unsafe { (self.calls.vkQueueWaitIdle)(self.queue) };
+        #[cfg(feature = "gpu-draw")]
+        if let Some(Some(pipeline)) = &mut self.pipeline {
+            pipeline.forget_target();
+        }
+    }
+
+    /// Asks for the next image of a window's swap chain using the active slot's acquire semaphore:
+    /// what Vulkan said, and which image.
+    pub(crate) fn next_image<W>(&self, shows: &Shows<W>) -> (i32, usize) {
+        let mut at = 0;
+        let acquired = self.slots[self.slot].acquired;
+        // SAFETY: Vulkan's documented call on the window's swap chain; the semaphore is free
+        // (the slot's fence was waited for).
+        let result = unsafe { (self.calls.vkAcquireNextImageKHR)(self.device, shows.swapchain, self.waited, acquired, 0, &mut at) };
+        (result, at as usize)
     }
 
     /// Records `places` (left, top, right, bottom) copied from a window's pixels into `image`,
     /// which is then laid out to be copied from; all of it, laid out afresh, if `fresh`. (Into
     /// the window's picture: Android's always, X11's where the GPU draws.)
     #[cfg(any(target_os = "android", feature = "gpu-draw"))]
-    pub(crate) fn fill<W>(&self, shows: &Shows<W>, image: Handle, places: Vec<[i32; 4]>, fresh: bool) {
-        let ([width, height], commands) = (shows.size, shows.commands);
+    pub(crate) fn fill<W>(&self, shows: &mut Shows<W>, image: Handle, places: Vec<[i32; 4]>, fresh: bool) {
+        let ([width, height], commands) = (shows.size, self.commands());
         let places = if fresh { vec![[0, 0, width, height]] } else { places };
         let regions: Vec<VkBufferImageCopy> = places.into_iter().map(|place| region(place, width)).collect();
         if regions.is_empty() {
@@ -543,32 +605,37 @@ impl<S> Gpu<S> {
             (calls.vkCmdCopyBufferToImage)(commands, shows.buffer, image, LAYOUT_TRANSFER_DESTINATION, regions.len() as u32, regions.as_ptr());
             (calls.vkCmdPipelineBarrier)(commands, STAGE_TRANSFER, STAGE_TRANSFER, 0, 0, null(), 0, null(), 1, &to_read);
         }
+        shows.upload_slot = Some(self.slot());
     }
 
     /// Ends a frame's commands (`recorded`: what ending them said, or an earlier failure) and
     /// hands them to the queue, once image `at` is had, signalling its semaphore when done. Says
     /// whether the queue took them; if not, the device is lost.
-    pub(crate) fn submit<W>(&mut self, shows: &mut Shows<W>, at: usize, recorded: i32) -> bool {
+    pub(crate) fn submit<W>(&mut self, shows: &Shows<W>, at: usize, recorded: i32) -> bool {
         let stage = STAGE_TRANSFER;
         let drawn = shows.images[at].drawn;
+        let slot = &mut self.slots[self.slot];
         let submit =
-            VkSubmitInfo { kind: 4, wait_count: 1, waits: &shows.acquired, wait_stages: &stage, buffer_count: 1, buffers: &shows.commands, signal_count: 1, signals: &drawn, ..Default::default() };
+            VkSubmitInfo { kind: 4, wait_count: 1, waits: &slot.acquired, wait_stages: &stage, buffer_count: 1, buffers: &slot.commands, signal_count: 1, signals: &drawn, ..Default::default() };
         // SAFETY: Vulkan's documented call; the commands are recorded and the fence free.
-        let result = if recorded == 0 { unsafe { (self.calls.vkQueueSubmit)(self.queue, 1, &submit, shows.fence) } } else { recorded };
-        shows.busy = result == 0;
+        let result = if recorded == 0 { unsafe { (self.calls.vkQueueSubmit)(self.queue, 1, &submit, slot.fence) } } else { recorded };
+        slot.busy = result == 0;
         self.lost |= result != 0;
         result == 0
     }
 
-    /// Ends commands that drew into a window's picture (if `recorded`), runs them and waits for
-    /// them. Says whether they ran; if not, the device is lost.
+    /// Ends commands that drew into a window's picture (if `recorded`) and hands them to the
+    /// queue on the active ring slot without waiting. Says whether the queue took them; if not,
+    /// the device is lost.
     #[cfg(feature = "gpu-draw")]
-    pub(crate) fn run<W>(&mut self, shows: &mut Shows<W>, recorded: bool) -> bool {
-        let submit = VkSubmitInfo { kind: 4, buffer_count: 1, buffers: &shows.commands, ..Default::default() };
+    pub(crate) fn run(&mut self, recorded: bool) -> bool {
+        let slot = &mut self.slots[self.slot];
+        let submit = VkSubmitInfo { kind: 4, buffer_count: 1, buffers: &slot.commands, ..Default::default() };
         // SAFETY: Vulkan's documented calls; the commands are being recorded, the fence is free.
-        let result = unsafe { if (self.calls.vkEndCommandBuffer)(shows.commands) == 0 && recorded { (self.calls.vkQueueSubmit)(self.queue, 1, &submit, shows.fence) } else { -1 } };
-        (shows.busy, self.lost) = (result == 0, self.lost || result != 0);
-        self.wait(shows)
+        let result = unsafe { if (self.calls.vkEndCommandBuffer)(slot.commands) == 0 && recorded { (self.calls.vkQueueSubmit)(self.queue, 1, &submit, slot.fence) } else { -1 } };
+        slot.busy = result == 0;
+        self.lost |= result != 0;
+        result == 0
     }
 
     /// Presents image `at` of a window's swap chain once its frame is done, naming `places` where
@@ -593,21 +660,11 @@ impl<S> Gpu<S> {
         unsafe { (self.calls.vkQueuePresentKHR)(self.queue, &asked) }
     }
 
-    /// Lets go of a window: its swap chain, pixels, commands, and its surface last. (The queue
-    /// is idle, and what the system made for it is gone.)
+    /// Lets go of a window: its swap chain, pixels, and its surface last. (The queue is idle, and
+    /// what the system made for it is gone.)
     pub(crate) fn let_go<W>(&mut self, mut shows: Shows<W>) {
         self.unchain(&mut shows);
         self.unbuffer(&mut shows);
-        let (calls, device) = (&self.calls, self.device);
-        // SAFETY: nothing on the device uses them (the queue is idle); null handles are let be,
-        // and a command buffer only freed where there is one.
-        unsafe {
-            (calls.vkDestroySemaphore)(device, shows.acquired, null());
-            (calls.vkDestroyFence)(device, shows.fence, null());
-            if !shows.commands.is_null() {
-                (calls.vkFreeCommandBuffers)(device, self.pool, 1, &shows.commands);
-            }
-        }
         self.vulkan.destroy(shows.surface);
     }
 
@@ -650,14 +707,18 @@ impl<S> Gpu<S> {
 }
 
 impl<S> Drop for Gpu<S> {
-    /// Lets go of what draws, the pool and the device. (Windows were let go of first; the
-    /// instance goes after, then what the system keeps.)
+    /// Lets go of what draws, the ring's sync objects, the pool and the device. (Windows were let
+    /// go of first; the instance goes after, then what the system keeps.)
     fn drop(&mut self) {
         // SAFETY: Vulkan's documented calls; nothing of the device is used after.
         unsafe {
             (self.calls.vkDeviceWaitIdle)(self.device);
             #[cfg(feature = "gpu-draw")]
             drop(self.pipeline.take());
+            for slot in &self.slots {
+                (self.calls.vkDestroySemaphore)(self.device, slot.acquired, null());
+                (self.calls.vkDestroyFence)(self.device, slot.fence, null());
+            }
             (self.calls.vkDestroyCommandPool)(self.device, self.pool, null());
             (self.calls.vkDestroyDevice)(self.device, null());
         }

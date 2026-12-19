@@ -12,7 +12,7 @@
 //! - Videos' frames (`video_vulkan`): Windows' dual shader reads them itself; elsewhere a
 //!   pipeline of their own does.
 //! - Everything is recorded into the caller's command buffer: the caller submits and waits.
-use crate::gpu_draw::{DrawList, Quad, SHADING, SIDE};
+use crate::gpu_draw::{DrawList, MAX_LAYERS, Op, Quad, SHADING, SIDE};
 use crate::layer_vulkan::{
     VkDescriptorImageInfo, VkDescriptorPoolCreateInfo, VkDescriptorPoolSize, VkDescriptorSetAllocateInfo, VkDescriptorSetLayoutBinding, VkDescriptorSetLayoutCreateInfo, VkGraphicsPipelineCreateInfo,
     VkPipelineColorBlendAttachmentState, VkPipelineColorBlendStateCreateInfo, VkPipelineDynamicStateCreateInfo, VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayoutCreateInfo,
@@ -26,6 +26,7 @@ use std::ptr::{null, null_mut};
 structures! {
     VkVertexInputBindingDescription { binding: u32, stride: u32, rate: u32, }
     VkVertexInputAttributeDescription { location: u32, binding: u32, format: u32, offset: u32, }
+    VkPushConstantRange { stages: u32, offset: u32, size: u32, }
 }
 
 functions!(Calls {
@@ -62,20 +63,16 @@ functions!(Calls {
     vkDestroyFramebuffer: fn(Object, Handle, *const c_void);
     vkCmdPipelineBarrier: fn(Object, u32, u32, u32, u32, *const c_void, u32, *const c_void, u32, *const VkImageMemoryBarrier);
     vkCmdCopyBufferToImage: fn(Object, Handle, Handle, u32, u32, *const VkBufferImageCopy);
+    vkCmdCopyImage: fn(Object, Handle, u32, Handle, u32, u32, *const VkImageCopy);
     vkCmdBeginRenderPass: fn(Object, *const VkRenderPassBeginInfo, u32);
     vkCmdEndRenderPass: fn(Object);
     vkCmdBindPipeline: fn(Object, u32, Handle);
     vkCmdBindDescriptorSets: fn(Object, u32, Handle, u32, u32, *const Handle, u32, *const u32);
+    vkCmdPushConstants: fn(Object, Handle, u32, u32, u32, *const c_void);
     vkCmdBindVertexBuffers: fn(Object, u32, u32, *const Handle, *const u64);
     vkCmdSetViewport: fn(Object, u32, u32, *const VkViewport);
     vkCmdSetScissor: fn(Object, u32, u32, *const VkRect2D);
     vkCmdDraw: fn(Object, u32, u32, u32, u32);
-});
-
-// Copies between images: X11's and Wayland's windows are drawn in an image of their own.
-#[cfg(all(unix, not(target_os = "android")))]
-functions!(Copying {
-    vkCmdCopyImage: fn(Object, Handle, u32, Handle, u32, u32, *const VkImageCopy);
 });
 
 /// A buffer of vertices; one copied from.
@@ -90,6 +87,13 @@ const STAGE_SHADERS: u32 = 0x4 | 0x8 | STAGE_FRAGMENT_SHADER;
 const NAMED: usize = if cfg!(all(windows, feature = "video")) { 6 } else { 2 };
 /// How many draws may be in flight at once without stalling the CPU.
 const FRAMES: usize = 2;
+/// Pooled offscreen targets: `MAX_LAYERS` opacity layers plus two Kawase ping-pong images.
+const OFFSCREENS: usize = MAX_LAYERS + 2;
+const BLUR_A: usize = MAX_LAYERS;
+const BLUR_B: usize = MAX_LAYERS + 1;
+/// Push constants shared by vertex and fragment post-processing shaders: 6 × `vec4` (96 bytes).
+const POST_PUSH_STAGES: u32 = 0x1 | 0x10;
+const POST_PUSH_SIZE: u32 = 96;
 
 /// Where an image is before drawing and what used it: its layout, access and stage.
 #[derive(Clone, Copy, Debug)]
@@ -123,13 +127,37 @@ impl Default for Written {
     }
 }
 
+/// A pooled offscreen target (opacity layer or Kawase blur ping-pong image).
+#[derive(Clone, Copy, Debug, Default)]
+struct Offscreen {
+    image: Handle,
+    memory: Handle,
+    view: Handle,
+    fb: Handle,
+    size: [i32; 2],
+    layout: u32,
+    bound: [bool; FRAMES],
+}
+
+/// Active state while recording a multi-pass `DrawList`.
+struct PassState {
+    commands: Object,
+    window_image: Handle,
+    window_fb: Handle,
+    size: [i32; 2],
+    area: [i32; 4],
+    in_pass: bool,
+    active_depth: Option<u8>,
+    layer_parts: [[i32; 4]; MAX_LAYERS],
+    blur_offset: f32,
+    blur_valid: bool,
+}
+
 /// What a device draws with: its functions, the render pass, pipeline and what it reads (the
-/// cache and patch images, a sampler, the descriptor set), the buffers the texels and quads go
-/// up through, and the framebuffer of the image drawn into last.
+/// cache and patch images, a sampler, the descriptor sets), the buffers the texels and quads go
+/// up through, and the framebuffers of the images drawn into last per ring slot.
 pub(crate) struct Pipeline {
     calls: Calls,
-    #[cfg(all(unix, not(target_os = "android")))]
-    copying: Copying,
     device: Object,
     /// The kinds of memory in the device's own memory, and those the CPU writes: one bit each.
     pub(crate) local: u32,
@@ -137,21 +165,33 @@ pub(crate) struct Pipeline {
     /// GDI's runs are blended per channel.
     pub(crate) dual: bool,
     pass: Handle,
+    pass_clear: Handle,
     set_layout: Handle,
     layout: Handle,
     pipeline: Handle,
     descriptors: Handle,
     sets: [Handle; FRAMES],
     sampler: Handle,
+    sampler_linear: Handle,
+    post_set_layout: Handle,
+    post_layout: Handle,
+    post_pool: Handle,
+    post_sets: [[Handle; FRAMES]; OFFSCREENS],
+    post_down: Handle,
+    post_up: Handle,
+    post_blur_comp: Handle,
+    post_comp: Handle,
     textures: [Texture; 2],
+    offscreens: [Option<Offscreen>; OFFSCREENS],
+    retired: [Vec<Offscreen>; FRAMES],
     /// The textures have been readied for shaders.
     readied: bool,
     staging: [Written; FRAMES],
     quads: [Written; FRAMES],
-    /// Active ring slot for `staging`, `quads` and `sets`.
+    /// Active ring slot for `staging`, `quads`, `sets` and `targets`.
     slot: usize,
-    /// The image drawn into last, its size, its view and framebuffer.
-    target: (Handle, [i32; 2], Handle, Handle),
+    /// The image drawn into last per ring slot, its size, its view and framebuffer.
+    targets: [(Handle, [i32; 2], Handle, Handle); FRAMES],
     /// The copies into each texture, kept for their room.
     copies: [Vec<VkBufferImageCopy>; 2],
     /// What draws videos' frames from the decoder's buffers, where the device imports them
@@ -178,44 +218,53 @@ impl Pipeline {
         let calls = Calls::load(find).ok()?;
         // Only GDI's runs (Windows) blend per channel.
         let dual = dual && cfg!(windows);
-        #[cfg(all(unix, not(target_os = "android")))]
-        let copying = Copying::load(find).ok()?;
         let (local, writable) = (kinds(memory, DEVICE_LOCAL), kinds(memory, HOST_VISIBLE_AND_COHERENT));
         let mut made = Box::new(Pipeline {
             calls,
-            #[cfg(all(unix, not(target_os = "android")))]
-            copying,
             device,
             local,
             writable,
             dual,
             pass: 0,
+            pass_clear: 0,
             set_layout: 0,
             layout: 0,
             pipeline: 0,
             descriptors: 0,
             sets: [0; FRAMES],
             sampler: 0,
+            sampler_linear: 0,
+            post_set_layout: 0,
+            post_layout: 0,
+            post_pool: 0,
+            post_sets: [[0; FRAMES]; OFFSCREENS],
+            post_down: 0,
+            post_up: 0,
+            post_blur_comp: 0,
+            post_comp: 0,
             textures: [Texture::default(); 2],
+            offscreens: [None; OFFSCREENS],
+            retired: [Vec::new(), Vec::new()],
             readied: false,
             staging: [Written::default(); FRAMES],
             quads: [Written::default(); FRAMES],
             slot: 0,
-            target: (0, [0; 2], 0, 0),
+            targets: [(0, [0; 2], 0, 0); FRAMES],
             copies: [Vec::new(), Vec::new()],
             #[cfg(all(feature = "video", any(unix, windows)))]
             frames: None,
         });
         let textures = [made.texture()?, made.texture()?];
         made.textures = textures;
-        (made.pass, made.sampler) = (made.render_pass()?, made.sampler()?);
+        (made.pass, made.pass_clear) = (made.render_pass(0)?, made.render_pass(1)?);
+        (made.sampler, made.sampler_linear) = (made.sampler(0)?, made.sampler(1)?);
         made.sets = made.descriptor_sets()?;
         made.pipeline = made.pipeline(made.pixels(), made.layout)?;
+        made.init_post()?;
         Some(made)
     }
 
     /// Selects which ring slot (`0..FRAMES`) subsequent `record` / `name_frames` calls write into.
-    #[cfg(windows)]
     #[inline]
     pub(crate) fn use_slot(&mut self, slot: usize) {
         self.slot = slot % FRAMES;
@@ -292,13 +341,13 @@ impl Pipeline {
         }
     }
 
-    /// The render pass drawing over what an image holds (loaded and stored), in the layout
-    /// for drawing before and after.
-    fn render_pass(&self) -> Option<Handle> {
+    /// A render pass with `load` (`0`: load existing pixels; `1`: clear on begin) and colour
+    /// layout before and after.
+    fn render_pass(&self, load: u32) -> Option<Handle> {
         let attachment = VkAttachmentDescription {
             format: B8G8R8A8_UNORM,
             samples: 1,
-            load: 0,
+            load,
             store: 0,
             stencil_load: 2,
             stencil_store: 1,
@@ -314,12 +363,193 @@ impl Pipeline {
         (unsafe { (self.calls.vkCreateRenderPass)(self.device, &asked, null(), &mut pass) } == 0).then_some(pass)
     }
 
-    /// The sampler texels are fetched through: nearest, never filtered.
-    fn sampler(&self) -> Option<Handle> {
-        let asked = VkSamplerCreateInfo { kind: 31, address: [2; 3], ..Default::default() };
+    /// A clamp-to-edge sampler with `filter` (`0`: nearest; `1`: linear).
+    fn sampler(&self, filter: u32) -> Option<Handle> {
+        let asked = VkSamplerCreateInfo { kind: 31, magnify: filter, minify: filter, address: [2; 3], ..Default::default() };
         let mut sampler = 0;
         // SAFETY: as above.
         (unsafe { (self.calls.vkCreateSampler)(self.device, &asked, null(), &mut sampler) } == 0).then_some(sampler)
+    }
+
+    /// Allocates descriptor sets, pipeline layout and the four post-processing graphics pipelines
+    /// (Kawase downsample, Kawase upsample, Kawase rounded composite, and opacity layer composite).
+    fn init_post(&mut self) -> Option<()> {
+        let (calls, device) = (&self.calls, self.device);
+        let binding = VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: SAMPLED, count: 1, stages: 0x10, ..Default::default() };
+        let total = (OFFSCREENS * FRAMES) as u32;
+        let sizes = VkDescriptorPoolSize { descriptor_type: SAMPLED, count: total };
+        let range = VkPushConstantRange { stages: POST_PUSH_STAGES, offset: 0, size: POST_PUSH_SIZE };
+        let (mut set_layout, mut pool, mut layout) = (0, 0, 0);
+        // SAFETY: the device is alive; every descriptor and range struct lives through the call.
+        unsafe {
+            let described = VkDescriptorSetLayoutCreateInfo { kind: 32, binding_count: 1, bindings: &binding, ..Default::default() };
+            (calls.vkCreateDescriptorSetLayout)(device, &described, null(), &mut set_layout);
+            let pooled = VkDescriptorPoolCreateInfo { kind: 33, max_sets: total, size_count: 1, sizes: &sizes, ..Default::default() };
+            (calls.vkCreateDescriptorPool)(device, &pooled, null(), &mut pool);
+            (self.post_set_layout, self.post_pool) = (set_layout, pool);
+            if set_layout == 0 || pool == 0 {
+                return None;
+            }
+            let laid = VkPipelineLayoutCreateInfo { kind: 30, set_layout_count: 1, set_layouts: &set_layout, push_range_count: 1, push_ranges: (&raw const range).cast(), ..Default::default() };
+            if (calls.vkCreatePipelineLayout)(device, &laid, null(), &mut layout) != 0 {
+                return None;
+            }
+            self.post_layout = layout;
+            let layouts = [set_layout; OFFSCREENS * FRAMES];
+            let mut flat = [0; OFFSCREENS * FRAMES];
+            let asked = VkDescriptorSetAllocateInfo { kind: 34, pool, count: total, layouts: layouts.as_ptr(), ..Default::default() };
+            if (calls.vkAllocateDescriptorSets)(device, &asked, flat.as_mut_ptr()) != 0 {
+                return None;
+            }
+            for (idx, pair) in self.post_sets.iter_mut().enumerate() {
+                *pair = [flat[idx * FRAMES], flat[idx * FRAMES + 1]];
+            }
+        }
+        let (vs, down, up, comp) = (spv_post_vs(), spv_kawase_down_fs(), spv_kawase_up_fs(), spv_composite_fs());
+        self.post_down = self.post_pipeline(&vs, &down, false)?;
+        self.post_up = self.post_pipeline(&vs, &up, false)?;
+        self.post_blur_comp = self.post_pipeline(&vs, &up, true)?;
+        self.post_comp = self.post_pipeline(&vs, &comp, true)?;
+        Some(())
+    }
+
+    /// Builds a 0-vertex-binding triangle-strip post-processing pipeline with `vs` and `fs`,
+    /// blending premultiplied alpha when `blend` is true.
+    fn post_pipeline(&self, vs: &[u32], fs: &[u32], blend: bool) -> Option<Handle> {
+        let (calls, device) = (&self.calls, self.device);
+        let module = |code: &[u32]| VkShaderModuleCreateInfo { kind: 16, size: code.len() * 4, code: code.as_ptr(), ..Default::default() };
+        let (mut vert, mut frag, mut pipe) = (0, 0, 0);
+        let vertex_input = VkPipelineVertexInputStateCreateInfo { kind: 19, ..Default::default() };
+        let input_assembly = VkPipelineInputAssemblyStateCreateInfo { kind: 20, topology: 4, ..Default::default() };
+        let viewport = VkPipelineViewportStateCreateInfo { kind: 22, viewport_count: 1, scissor_count: 1, ..Default::default() };
+        let rasterization = VkPipelineRasterizationStateCreateInfo { kind: 23, line_width: 1.0, ..Default::default() };
+        let multisample = VkPipelineMultisampleStateCreateInfo { kind: 24, samples: 1, ..Default::default() };
+        let attachment = if blend {
+            VkPipelineColorBlendAttachmentState { enable: 1, source: 1, destination: 7, operation: 0, source_alpha: 1, destination_alpha: 7, operation_alpha: 0, write_mask: 0xf }
+        } else {
+            VkPipelineColorBlendAttachmentState { enable: 0, write_mask: 0xf, ..Default::default() }
+        };
+        let colour_blend = VkPipelineColorBlendStateCreateInfo { kind: 26, attachment_count: 1, attachments: &attachment, ..Default::default() };
+        let states = [0u32, 1];
+        let dynamic = VkPipelineDynamicStateCreateInfo { kind: 27, count: 2, states: states.as_ptr(), ..Default::default() };
+        // SAFETY: the device is alive; shader modules and pipeline create structs live through the call.
+        unsafe {
+            (calls.vkCreateShaderModule)(device, &module(vs), null(), &mut vert);
+            (calls.vkCreateShaderModule)(device, &module(fs), null(), &mut frag);
+            let stage = |stage, module| VkPipelineShaderStageCreateInfo { kind: 18, stage, module, name: c"main".as_ptr(), ..Default::default() };
+            let stages = [stage(0x1, vert), stage(0x10, frag)];
+            let described = VkGraphicsPipelineCreateInfo {
+                kind: 28,
+                stage_count: 2,
+                stages: stages.as_ptr(),
+                vertex_input: &vertex_input,
+                input_assembly: &input_assembly,
+                viewport: &viewport,
+                rasterization: &rasterization,
+                multisample: &multisample,
+                colour_blend: &colour_blend,
+                dynamic: &dynamic,
+                layout: self.post_layout,
+                render_pass: self.pass,
+                base_index: -1,
+                ..Default::default()
+            };
+            let made = vert != 0 && frag != 0 && (calls.vkCreateGraphicsPipelines)(device, 0, 1, &described, null(), &mut pipe) == 0;
+            (calls.vkDestroyShaderModule)(device, vert, null());
+            (calls.vkDestroyShaderModule)(device, frag, null());
+            made.then_some(pipe)
+        }
+    }
+
+    /// Creates an offscreen colour+sampled+transfer-dst image of `size` pixels, its view and FB.
+    fn make_offscreen(&self, size: [i32; 2]) -> Option<Offscreen> {
+        let (calls, device) = (&self.calls, self.device);
+        let usage = USAGE_DRAWN_INTO | USAGE_SAMPLED | USAGE_TRANSFER_DESTINATION;
+        let extent = [size[0] as u32, size[1] as u32, 1];
+        let asked = VkImageCreateInfo { kind: 14, image_type: 1, format: B8G8R8A8_UNORM, extent, mip_levels: 1, array_layers: 1, samples: 1, usage, ..Default::default() };
+        let (mut off, mut needs) = (Offscreen { size, layout: LAYOUT_UNDEFINED, ..Default::default() }, VkMemoryRequirements::default());
+        // SAFETY: the device is alive; descriptions are whole and live through the calls.
+        unsafe {
+            if (calls.vkCreateImage)(device, &asked, null(), &mut off.image) != 0 {
+                return None;
+            }
+            (calls.vkGetImageMemoryRequirements)(device, off.image, &mut needs);
+        }
+        let Some(memory) = self.memory(needs, self.local) else {
+            self.destroy_offscreen(off);
+            return None;
+        };
+        off.memory = memory;
+        let seen = VkImageViewCreateInfo { kind: 15, image: off.image, view_type: 1, format: B8G8R8A8_UNORM, range: WHOLE, ..Default::default() };
+        // SAFETY: as above; `off.fb` uses `self.pass`, which is compatible with `self.pass_clear`.
+        let bound = unsafe { (calls.vkBindImageMemory)(device, off.image, memory, 0) == 0 && (calls.vkCreateImageView)(device, &seen, null(), &mut off.view) == 0 };
+        let fb = VkFramebufferCreateInfo { kind: 37, render_pass: self.pass, attachment_count: 1, attachments: &off.view, width: extent[0], height: extent[1], layers: 1, ..Default::default() };
+        // SAFETY: as above; `off.view` was created when `bound` is true.
+        if !bound || unsafe { (calls.vkCreateFramebuffer)(device, &fb, null(), &mut off.fb) } != 0 {
+            self.destroy_offscreen(off);
+            return None;
+        }
+        Some(off)
+    }
+
+    /// Destroys a pooled offscreen target's framebuffer, view, image and memory.
+    fn destroy_offscreen(&self, off: Offscreen) {
+        let (calls, device) = (&self.calls, self.device);
+        // SAFETY: the device is done with `off`; null handles are ignored by Vulkan.
+        unsafe {
+            (calls.vkDestroyFramebuffer)(device, off.fb, null());
+            (calls.vkDestroyImageView)(device, off.view, null());
+            (calls.vkDestroyImage)(device, off.image, null());
+            (calls.vkFreeMemory)(device, off.memory, null());
+        }
+    }
+
+    /// Destroys any offscreen images deferred to ring `slot` (safe after `slot`'s fence completed).
+    fn drain_retired(&mut self, slot: usize) {
+        for old in std::mem::take(&mut self.retired[slot]) {
+            self.destroy_offscreen(old);
+        }
+    }
+
+    /// Ensures pooled offscreen `idx` is at least `need` pixels big and bound to `self.slot`'s
+    /// post descriptor set. Replaced images are retired onto the opposite ring slot.
+    fn ensure_offscreen(&mut self, idx: usize, need: [i32; 2]) -> bool {
+        let fits = self.offscreens[idx].is_some_and(|off| off.size[0] >= need[0] && off.size[1] >= need[1]);
+        if !fits {
+            let grown = match self.offscreens[idx] {
+                Some(old) => [need[0].max(old.size[0]), need[1].max(old.size[1])],
+                None => need,
+            };
+            let Some(made) = self.make_offscreen(grown) else { return false };
+            if let Some(old) = self.offscreens[idx].replace(made) {
+                self.retired[1 - self.slot].push(old);
+            }
+        }
+        let slot = self.slot;
+        let Some(off) = &mut self.offscreens[idx] else { return false };
+        if !off.bound[slot] {
+            let image = VkDescriptorImageInfo { sampler: self.sampler_linear, view: off.view, layout: LAYOUT_SHADER_READ_ONLY };
+            let write = VkWriteDescriptorSet { kind: 35, set: self.post_sets[idx][slot], binding: 0, count: 1, descriptor_type: SAMPLED, images: &image, ..Default::default() };
+            // SAFETY: `slot` is idle and `self.post_sets[idx][slot]` has not been bound in this cmd buffer.
+            unsafe { (self.calls.vkUpdateDescriptorSets)(self.device, 1, &write, 0, null()) };
+            off.bound[slot] = true;
+        }
+        true
+    }
+
+    /// Pre-sizes every pooled offscreen image needed by `list.ops` before recording commands so
+    /// descriptor updates and allocations never occur mid-command-buffer.
+    fn prepare_offscreens(&mut self, size: [i32; 2], list: &DrawList) -> bool {
+        let mut needs = [[0i32; 2]; OFFSCREENS];
+        for &op in &list.ops {
+            note_op_need(&mut needs, size, op);
+        }
+        for (idx, need) in needs.into_iter().enumerate() {
+            if need[0] > 0 && need[1] > 0 && !self.ensure_offscreen(idx, need) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The descriptor sets (one per in-flight slot) naming the cache and patch images (and on
@@ -467,12 +697,14 @@ impl Pipeline {
         }
     }
 
-    /// The framebuffer drawing into `image`, `size` pixels: the last one, or made now.
+    /// The framebuffer drawing into `image`, `size` pixels, for the active slot: the last one, or
+    /// made now.
     fn framebuffer(&mut self, image: Handle, size: [i32; 2]) -> Option<Handle> {
-        if (self.target.0, self.target.1) == (image, size) && self.target.3 != 0 {
-            return Some(self.target.3);
+        let slot = self.slot;
+        if (self.targets[slot].0, self.targets[slot].1) == (image, size) && self.targets[slot].3 != 0 {
+            return Some(self.targets[slot].3);
         }
-        self.forget_target();
+        self.forget_slot(slot);
         let (calls, device, mut view, mut frame) = (&self.calls, self.device, 0, 0);
         let seen = VkImageViewCreateInfo { kind: 15, image, view_type: 1, format: B8G8R8A8_UNORM, range: WHOLE, ..Default::default() };
         // SAFETY: the image is the caller's, alive, and drawn into; the descriptions are whole.
@@ -487,7 +719,7 @@ impl Pipeline {
                 return None;
             }
         }
-        self.target = (image, size, view, frame);
+        self.targets[slot] = (image, size, view, frame);
         Some(frame)
     }
 
@@ -540,18 +772,26 @@ impl Pipeline {
         for place in places.iter().filter(|place| place[0] < place[2] && place[1] < place[3]) {
             // SAFETY: the commands are being recorded; the place lies in both images (the
             // caller's).
-            unsafe { (self.copying.vkCmdCopyImage)(commands, from, LAYOUT_TRANSFER_SOURCE, to, LAYOUT_TRANSFER_DESTINATION, 1, &copy(place)) };
+            unsafe { (self.calls.vkCmdCopyImage)(commands, from, LAYOUT_TRANSFER_SOURCE, to, LAYOUT_TRANSFER_DESTINATION, 1, &copy(place)) };
         }
     }
 
-    /// Lets go of the framebuffer of the image drawn into last: called before that image goes.
-    /// (The device is done with it.)
-    pub(crate) fn forget_target(&mut self) {
-        let (_, _, view, frame) = std::mem::take(&mut self.target);
-        // SAFETY: as said; null handles are let be.
+    /// Lets go of the framebuffer cached for ring slot `slot`. (That slot's fence was waited for.)
+    fn forget_slot(&mut self, slot: usize) {
+        let (_, _, view, frame) = std::mem::take(&mut self.targets[slot]);
+        // SAFETY: the slot is idle; null handles are let be.
         unsafe {
             (self.calls.vkDestroyFramebuffer)(self.device, frame, null());
             (self.calls.vkDestroyImageView)(self.device, view, null());
+        }
+    }
+
+    /// Lets go of the cached framebuffers of every ring slot: called before a target image goes.
+    /// (The device is done with all of them.)
+    pub(crate) fn forget_target(&mut self) {
+        for slot in 0..FRAMES {
+            self.forget_slot(slot);
+            self.drain_retired(slot);
         }
     }
 
@@ -564,6 +804,10 @@ impl Pipeline {
     #[allow(clippy::too_many_arguments)] // (What drawing into another's image takes.)
     pub(crate) fn record(&mut self, commands: Object, image: Handle, size: [i32; 2], list: &DrawList, area: [i32; 4], was: Was, after: u32) -> bool {
         let slot = self.slot;
+        self.drain_retired(slot);
+        if list.has_passes && !self.prepare_offscreens(size, list) {
+            return false;
+        }
         let mut staging = std::mem::take(&mut self.staging[slot]);
         let mut quads = std::mem::take(&mut self.quads[slot]);
         let held = self.hold(&mut staging, list.staging.len() * 4, USAGE_COPIED_FROM) && self.hold(&mut quads, list.quads.len().max(1) * size_of::<Quad>(), USAGE_VERTICES);
@@ -583,7 +827,11 @@ impl Pipeline {
         let to_copy = barrier(image, LAYOUT_COLOUR, after, ACCESS_COLOUR, ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
         // SAFETY: the commands are being recorded; the image is the caller's.
         unsafe { (self.calls.vkCmdPipelineBarrier)(commands, was.stage, STAGE_COLOUR, 0, 0, null(), 0, null(), 1, &to_draw) };
-        self.draw(commands, frame, size, list, area);
+        if list.has_passes {
+            self.draw_passes(commands, image, frame, size, list, area);
+        } else {
+            self.draw(commands, frame, size, list, area);
+        }
         // SAFETY: as above.
         unsafe { (self.calls.vkCmdPipelineBarrier)(commands, STAGE_COLOUR, STAGE_TRANSFER, 0, 0, null(), 0, null(), 1, &to_copy) };
         #[cfg(all(feature = "video", any(target_os = "android", windows)))]
@@ -650,25 +898,27 @@ impl Pipeline {
         }
     }
 
-    /// Records the list's quads drawn (in a render pass): by the pipeline, or where the part
-    /// shows frames of pipelines of their own (Android, Linux), in runs each bound to its kind's
-    /// (`video_vulkan::Frames::runs`).
-    fn draw_quads(&self, commands: Object, list: &DrawList) {
+    /// Records `list.quads[start..end]` drawn (in a render pass): by the pipeline, or where the
+    /// part shows frames of pipelines of their own (Android, Linux), in runs each bound to its
+    /// kind's (`video_vulkan::Frames::runs`).
+    fn draw_quads(&self, commands: Object, list: &DrawList, start: u32, end: u32) {
         let set = self.sets[self.slot];
         #[cfg(all(feature = "video", unix))]
         if let Some(frames) = self.frames.as_ref().filter(|frames| frames.drawing()) {
-            for (run, kind) in frames.runs(&list.quads) {
+            for (run, kind) in frames.runs(&list.quads[start as usize..end as usize]) {
                 frames.bind(commands, set, kind);
                 // SAFETY: the commands are being recorded; the run's quads lie in the buffer.
-                unsafe { (self.calls.vkCmdDraw)(commands, 4, run.len() as u32, 0, run.start as u32) };
+                unsafe { (self.calls.vkCmdDraw)(commands, 4, run.len() as u32, 0, start + run.start as u32) };
             }
             return;
         }
+        #[cfg(not(all(feature = "video", unix)))]
+        let _ = list;
         // SAFETY: the commands are being recorded; everything bound is the pipeline's.
         unsafe {
             (self.calls.vkCmdBindPipeline)(commands, 0, self.pipeline);
             (self.calls.vkCmdBindDescriptorSets)(commands, 0, self.layout, 0, 1, &set, 0, null());
-            (self.calls.vkCmdDraw)(commands, 4, list.quads.len() as u32, 0, 0);
+            (self.calls.vkCmdDraw)(commands, 4, end - start, 0, start);
         }
     }
 
@@ -686,11 +936,363 @@ impl Pipeline {
                 (calls.vkCmdBindVertexBuffers)(commands, 0, 1, &self.quads[self.slot].buffer, &offset);
                 (calls.vkCmdSetViewport)(commands, 0, 1, &viewport);
                 (calls.vkCmdSetScissor)(commands, 0, 1, &scissor);
-                self.draw_quads(commands, list);
+                self.draw_quads(commands, list, 0, list.quads.len() as u32);
             }
             (calls.vkCmdEndRenderPass)(commands);
         }
     }
+
+    /// Records a multi-pass `DrawList` (offscreen opacity layers and Dual Kawase backdrop blurs).
+    fn draw_passes(&mut self, commands: Object, window_image: Handle, window_fb: Handle, size: [i32; 2], list: &DrawList, area: [i32; 4]) {
+        let mut st = PassState {
+            commands,
+            window_image,
+            window_fb,
+            size,
+            area: cut_rect(area, [0, 0, size[0], size[1]]),
+            in_pass: false,
+            active_depth: None,
+            layer_parts: [[0; 4]; MAX_LAYERS],
+            blur_offset: 1.0,
+            blur_valid: false,
+        };
+        list.for_each_op(|op| self.exec_op(&mut st, list, op));
+        self.end_pass(&mut st);
+    }
+
+    /// Executes one `Op` inside `draw_passes`.
+    fn exec_op(&mut self, st: &mut PassState, list: &DrawList, op: Op) {
+        match op {
+            Op::Quads { start, end } if end > start => self.op_quads(st, list, start, end),
+            Op::PushLayer { depth, part } => self.op_push_layer(st, depth, part),
+            Op::PopLayer { depth, part, opacity } => self.op_pop_layer(st, depth, part, opacity),
+            Op::BlurBackdrop { capture, r_px } => self.op_blur_backdrop(st, capture, r_px),
+            Op::CompositeBlur { capture, rect, radius, clip } => self.op_composite_blur(st, capture, rect, radius, clip),
+            Op::Quads { .. } => {}
+        }
+    }
+
+    /// Ends the active render pass if one is open.
+    fn end_pass(&self, st: &mut PassState) {
+        if st.in_pass {
+            // SAFETY: a render pass is currently open in `st.commands`.
+            unsafe { (self.calls.vkCmdEndRenderPass)(st.commands) };
+            st.in_pass = false;
+        }
+    }
+
+    /// The framebuffer and valid scissor rect of the currently active render target.
+    fn active_target(&self, st: &PassState) -> (Handle, [i32; 4]) {
+        match st.active_depth {
+            Some(d) => (self.offscreens[d as usize].map_or(0, |off| off.fb), cut_rect(st.layer_parts[d as usize], st.area)),
+            None => (st.window_fb, st.area),
+        }
+    }
+
+    /// Opens `self.pass` (LOAD) on the active target if not already inside a render pass.
+    fn ensure_load_pass(&self, st: &mut PassState) -> bool {
+        if st.in_pass {
+            return true;
+        }
+        let (fb, clip) = self.active_target(st);
+        let render_area = match st.active_depth {
+            Some(d) => st.layer_parts[d as usize],
+            None => [0, 0, st.size[0], st.size[1]],
+        };
+        if fb == 0 || clip[0] >= clip[2] || clip[1] >= clip[3] || render_area[0] >= render_area[2] || render_area[1] >= render_area[3] {
+            return false;
+        }
+        let begun = VkRenderPassBeginInfo { kind: 43, render_pass: self.pass, framebuffer: fb, area: rect_2d(render_area), ..Default::default() };
+        // SAFETY: `st.commands` is recording outside a render pass; `fb` is alive.
+        unsafe { (self.calls.vkCmdBeginRenderPass)(st.commands, &begun, 0) };
+        st.in_pass = true;
+        true
+    }
+
+    /// Transitions offscreen `idx` to `LAYOUT_COLOUR` (discarding previous contents when clearing).
+    fn offscreen_to_colour(&mut self, commands: Object, idx: usize) {
+        let Some(off) = &mut self.offscreens[idx] else { return };
+        let (src_stage, src_access) = match off.layout {
+            LAYOUT_SHADER_READ_ONLY => (STAGE_FRAGMENT_SHADER, ACCESS_SHADER_READ),
+            LAYOUT_COLOUR => (STAGE_COLOUR, ACCESS_COLOUR),
+            LAYOUT_TRANSFER_DESTINATION => (STAGE_TRANSFER, ACCESS_TRANSFER_WRITE),
+            _ => (STAGE_TOP, 0),
+        };
+        let b = barrier(off.image, LAYOUT_UNDEFINED, LAYOUT_COLOUR, src_access, ACCESS_COLOUR);
+        // SAFETY: `commands` is recording outside a render pass; `off.image` is alive.
+        unsafe { (self.calls.vkCmdPipelineBarrier)(commands, src_stage, STAGE_COLOUR, 0, 0, null(), 0, null(), 1, &b) };
+        off.layout = LAYOUT_COLOUR;
+    }
+
+    /// Transitions offscreen `idx` from `LAYOUT_COLOUR` to `LAYOUT_SHADER_READ_ONLY`.
+    fn offscreen_to_read(&mut self, commands: Object, idx: usize) {
+        let Some(off) = &mut self.offscreens[idx] else { return };
+        if off.layout != LAYOUT_COLOUR {
+            return;
+        }
+        let b = barrier(off.image, LAYOUT_COLOUR, LAYOUT_SHADER_READ_ONLY, ACCESS_COLOUR, ACCESS_SHADER_READ);
+        // SAFETY: `commands` is recording outside a render pass; `off.image` is alive.
+        unsafe { (self.calls.vkCmdPipelineBarrier)(commands, STAGE_COLOUR, STAGE_FRAGMENT_SHADER, 0, 0, null(), 0, null(), 1, &b) };
+        off.layout = LAYOUT_SHADER_READ_ONLY;
+    }
+
+    /// Records `Op::Quads` on the active target.
+    fn op_quads(&self, st: &mut PassState, list: &DrawList, start: u32, end: u32) {
+        if !self.ensure_load_pass(st) {
+            return;
+        }
+        let (_, clip) = self.active_target(st);
+        let viewport = VkViewport { x: 0.0, y: 0.0, width: st.size[0] as f32, height: st.size[1] as f32, min_depth: 0.0, max_depth: 1.0 };
+        let (scissor, offset) = (rect_2d(clip), 0u64);
+        // SAFETY: a render pass is open in `st.commands`; quad buffer and scissor are valid.
+        unsafe {
+            (self.calls.vkCmdBindVertexBuffers)(st.commands, 0, 1, &self.quads[self.slot].buffer, &offset);
+            (self.calls.vkCmdSetViewport)(st.commands, 0, 1, &viewport);
+            (self.calls.vkCmdSetScissor)(st.commands, 0, 1, &scissor);
+        }
+        self.draw_quads(st.commands, list, start, end);
+    }
+
+    /// Records `Op::PushLayer`: clears `part` in pooled layer `depth` and makes it active.
+    fn op_push_layer(&mut self, st: &mut PassState, depth: u8, part: [i32; 4]) {
+        self.end_pass(st);
+        let d = depth as usize;
+        if d >= MAX_LAYERS {
+            return;
+        }
+        let clamped = cut_rect(part, [0, 0, st.size[0], st.size[1]]);
+        st.layer_parts[d] = clamped;
+        st.active_depth = Some(depth);
+        if clamped[0] >= clamped[2] || clamped[1] >= clamped[3] {
+            return;
+        }
+        self.offscreen_to_colour(st.commands, d);
+        let Some(off) = self.offscreens[d] else { return };
+        let clear = [0.0f32; 4];
+        let begun = VkRenderPassBeginInfo { kind: 43, render_pass: self.pass_clear, framebuffer: off.fb, area: rect_2d(clamped), clear_count: 1, clears: clear.as_ptr().cast(), ..Default::default() };
+        // SAFETY: outside a render pass; `off.fb` and `clear` live through the call.
+        unsafe { (self.calls.vkCmdBeginRenderPass)(st.commands, &begun, 0) };
+        st.in_pass = true;
+    }
+
+    /// Records `Op::PopLayer`: transitions layer `depth` for sampling and composites onto parent.
+    fn op_pop_layer(&mut self, st: &mut PassState, depth: u8, part: [i32; 4], opacity: f32) {
+        self.end_pass(st);
+        let d = depth as usize;
+        st.active_depth = depth.checked_sub(1);
+        if d >= MAX_LAYERS {
+            return;
+        }
+        self.offscreen_to_read(st.commands, d);
+        let (_, parent_clip) = self.active_target(st);
+        let scissor = cut_rect(cut_rect(part, st.layer_parts[d]), parent_clip);
+        if scissor[0] >= scissor[2] || scissor[1] >= scissor[3] || opacity <= 0.0 || !self.ensure_load_pass(st) {
+            return;
+        }
+        let Some(off) = self.offscreens[d] else { return };
+        let (tw, th) = (off.size[0] as f32, off.size[1] as f32);
+        let pc = [
+            scissor[0] as f32,
+            scissor[1] as f32,
+            scissor[2] as f32,
+            scissor[3] as f32,
+            st.size[0] as f32,
+            st.size[1] as f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / tw,
+            1.0 / th,
+            0.0,
+            0.0,
+            opacity.clamp(0.0, 1.0),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        self.draw_post(st.commands, self.post_comp, self.post_sets[d][self.slot], &pc, st.size, scissor);
+    }
+
+    /// Records `Op::BlurBackdrop`: copies `capture` from window image and runs 2- or 4-pass Kawase.
+    fn op_blur_backdrop(&mut self, st: &mut PassState, capture: [i32; 4], r_px: u16) {
+        self.end_pass(st);
+        let c = cut_rect(capture, [0, 0, st.size[0], st.size[1]]);
+        let (cw, ch) = (c[2] - c[0], c[3] - c[1]);
+        if cw <= 0 || ch <= 0 {
+            st.blur_valid = false;
+            return;
+        }
+        let Some(blur_a_img) = self.offscreens[BLUR_A].map(|off| off.image) else { return };
+        let to_copy = [
+            barrier(st.window_image, LAYOUT_COLOUR, LAYOUT_TRANSFER_SOURCE, ACCESS_COLOUR, ACCESS_TRANSFER_READ),
+            barrier(blur_a_img, LAYOUT_UNDEFINED, LAYOUT_TRANSFER_DESTINATION, 0, ACCESS_TRANSFER_WRITE),
+        ];
+        let region = VkImageCopy { source_layers: LAYER, source_offset: [c[0], c[1], 0], destination_layers: LAYER, destination_offset: [0, 0, 0], extent: [cw as u32, ch as u32, 1] };
+        let copied = [
+            barrier(st.window_image, LAYOUT_TRANSFER_SOURCE, LAYOUT_COLOUR, ACCESS_TRANSFER_READ, ACCESS_COLOUR),
+            barrier(blur_a_img, LAYOUT_TRANSFER_DESTINATION, LAYOUT_SHADER_READ_ONLY, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ),
+        ];
+        // SAFETY: outside any render pass; window image has TRANSFER_SRC and blur_a has TRANSFER_DST.
+        unsafe {
+            (self.calls.vkCmdPipelineBarrier)(st.commands, STAGE_COLOUR | STAGE_FRAGMENT_SHADER, STAGE_TRANSFER, 0, 0, null(), 0, null(), 2, to_copy.as_ptr());
+            (self.calls.vkCmdCopyImage)(st.commands, st.window_image, LAYOUT_TRANSFER_SOURCE, blur_a_img, LAYOUT_TRANSFER_DESTINATION, 1, &region);
+            (self.calls.vkCmdPipelineBarrier)(st.commands, STAGE_TRANSFER, STAGE_COLOUR | STAGE_FRAGMENT_SHADER, 0, 0, null(), 0, null(), 2, copied.as_ptr());
+        }
+        if let Some(off) = &mut self.offscreens[BLUR_A] {
+            off.layout = LAYOUT_SHADER_READ_ONLY;
+        }
+        let (hw, hh) = (((cw + 1) / 2).max(1), ((ch + 1) / 2).max(1));
+        let (qw, qh) = (((hw + 1) / 2).max(1), ((hh + 1) / 2).max(1));
+        let four_pass = r_px > 12;
+        let offset = if four_pass { (r_px as f32 * 0.125).clamp(1.0, 4.0) } else { (r_px as f32 * 0.25).clamp(0.5, 3.0) };
+        (st.blur_offset, st.blur_valid) = (offset, true);
+        self.kawase_pass(st.commands, self.post_down, BLUR_A, [cw, ch], BLUR_B, [hw, hh], offset);
+        if four_pass {
+            self.kawase_pass(st.commands, self.post_down, BLUR_B, [hw, hh], BLUR_A, [qw, qh], offset);
+            self.kawase_pass(st.commands, self.post_up, BLUR_A, [qw, qh], BLUR_B, [hw, hh], offset);
+        }
+    }
+
+    /// Runs one offscreen Dual-Kawase pass from `src` (`src_dim`) into `dst` (`dst_dim`),
+    /// leaving `dst` in `LAYOUT_SHADER_READ_ONLY`.
+    #[allow(clippy::too_many_arguments)]
+    fn kawase_pass(&mut self, commands: Object, pipe: Handle, src: usize, src_dim: [i32; 2], dst: usize, dst_dim: [i32; 2], offset: f32) {
+        self.offscreen_to_colour(commands, dst);
+        let (Some(src_off), Some(dst_off)) = (self.offscreens[src], self.offscreens[dst]) else { return };
+        let (sw, sh, dw, dh) = (src_dim[0] as f32, src_dim[1] as f32, dst_dim[0] as f32, dst_dim[1] as f32);
+        let (tw, th) = (src_off.size[0] as f32, src_off.size[1] as f32);
+        let pc = [
+            0.0,
+            0.0,
+            dw,
+            dh,
+            dw,
+            dh,
+            0.0,
+            0.0,
+            0.5 / tw,
+            0.5 / th,
+            (sw - 0.5) / tw,
+            (sh - 0.5) / th,
+            0.0,
+            0.0,
+            sw / (dw * tw),
+            sh / (dh * th),
+            offset / tw,
+            offset / th,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let area = [0, 0, dst_dim[0], dst_dim[1]];
+        let clear = [0.0f32; 4];
+        let begun = VkRenderPassBeginInfo { kind: 43, render_pass: self.pass_clear, framebuffer: dst_off.fb, area: rect_2d(area), clear_count: 1, clears: clear.as_ptr().cast(), ..Default::default() };
+        // SAFETY: outside a render pass; `dst_off.fb` and `src_off` descriptor are valid.
+        unsafe { (self.calls.vkCmdBeginRenderPass)(commands, &begun, 0) };
+        self.draw_post(commands, pipe, self.post_sets[src][self.slot], &pc, dst_dim, area);
+        // SAFETY: matching the begin above.
+        unsafe { (self.calls.vkCmdEndRenderPass)(commands) };
+        self.offscreen_to_read(commands, dst);
+    }
+
+    /// Records `Op::CompositeBlur`: final Kawase upsample + rounded-rect SDF composite onto target.
+    fn op_composite_blur(&self, st: &mut PassState, capture: [i32; 4], rect: [f32; 4], radius: f32, clip: [i32; 4]) {
+        if !st.blur_valid {
+            return;
+        }
+        let c = cut_rect(capture, [0, 0, st.size[0], st.size[1]]);
+        let (cw, ch) = (c[2] - c[0], c[3] - c[1]);
+        let (_, target_clip) = self.active_target(st);
+        let scissor = cut_rect(clip, target_clip);
+        if cw <= 0 || ch <= 0 || scissor[0] >= scissor[2] || scissor[1] >= scissor[3] || !self.ensure_load_pass(st) {
+            return;
+        }
+        let Some(blur_b) = self.offscreens[BLUR_B] else { return };
+        let (hw, hh) = (((cw + 1) / 2).max(1) as f32, ((ch + 1) / 2).max(1) as f32);
+        let (tw, th) = (blur_b.size[0] as f32, blur_b.size[1] as f32);
+        let pc = [
+            rect[0].floor(),
+            rect[1].floor(),
+            rect[2].ceil(),
+            rect[3].ceil(),
+            st.size[0] as f32,
+            st.size[1] as f32,
+            0.0,
+            0.0,
+            0.5 / tw,
+            0.5 / th,
+            (hw - 0.5) / tw,
+            (hh - 0.5) / th,
+            c[0] as f32,
+            c[1] as f32,
+            hw / (cw as f32 * tw),
+            hh / (ch as f32 * th),
+            st.blur_offset / tw,
+            st.blur_offset / th,
+            radius,
+            1.0,
+            rect[0],
+            rect[1],
+            rect[2],
+            rect[3],
+        ];
+        self.draw_post(st.commands, self.post_blur_comp, self.post_sets[BLUR_B][self.slot], &pc, st.size, scissor);
+    }
+
+    /// Binds a post-processing pipeline, descriptor set, 96-byte push constants, viewport and
+    /// scissor, and emits a 4-vertex triangle strip inside an open render pass.
+    fn draw_post(&self, commands: Object, pipe: Handle, set: Handle, pc: &[f32; 24], view_size: [i32; 2], scissor: [i32; 4]) {
+        let viewport = VkViewport { x: 0.0, y: 0.0, width: view_size[0] as f32, height: view_size[1] as f32, min_depth: 0.0, max_depth: 1.0 };
+        let rect = rect_2d(scissor);
+        // SAFETY: a compatible render pass is open; `pipe`, `set` and `pc` (96 bytes) are valid.
+        unsafe {
+            (self.calls.vkCmdBindPipeline)(commands, 0, pipe);
+            (self.calls.vkCmdBindDescriptorSets)(commands, 0, self.post_layout, 0, 1, &set, 0, null());
+            (self.calls.vkCmdPushConstants)(commands, self.post_layout, POST_PUSH_STAGES, 0, POST_PUSH_SIZE, pc.as_ptr().cast());
+            (self.calls.vkCmdSetViewport)(commands, 0, 1, &viewport);
+            (self.calls.vkCmdSetScissor)(commands, 0, 1, &rect);
+            (self.calls.vkCmdDraw)(commands, 4, 1, 0, 0);
+        }
+    }
+}
+
+/// Records the minimum offscreen dimensions needed by one `Op` into `needs`.
+fn note_op_need(needs: &mut [[i32; 2]; OFFSCREENS], size: [i32; 2], op: Op) {
+    if let Op::PushLayer { depth, .. } = op
+        && (depth as usize) < MAX_LAYERS
+    {
+        needs[depth as usize] = [size[0].max(1), size[1].max(1)];
+    } else if let Op::BlurBackdrop { capture, .. } = op {
+        let c = cut_rect(capture, [0, 0, size[0], size[1]]);
+        let (cw, ch) = (c[2] - c[0], c[3] - c[1]);
+        if cw > 0 && ch > 0 {
+            let (hw, hh) = (((cw + 1) / 2).max(1), ((ch + 1) / 2).max(1));
+            needs[BLUR_A] = [needs[BLUR_A][0].max(cw), needs[BLUR_A][1].max(ch)];
+            needs[BLUR_B] = [needs[BLUR_B][0].max(hw), needs[BLUR_B][1].max(hh)];
+        }
+    }
+}
+
+/// Intersects two `[left, top, right, bottom]` pixel rectangles.
+#[inline]
+fn cut_rect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
+/// Converts a `[left, top, right, bottom]` pixel rectangle to `VkRect2D`.
+#[inline]
+fn rect_2d([l, t, r, b]: [i32; 4]) -> VkRect2D {
+    VkRect2D { offset: [l.max(0), t.max(0)], extent: [(r - l.max(0)).max(0) as u32, (b - t.max(0)).max(0) as u32] }
 }
 
 impl Drop for Pipeline {
@@ -699,11 +1301,21 @@ impl Drop for Pipeline {
         #[cfg(all(feature = "video", any(unix, windows)))]
         drop(self.frames.take());
         self.forget_target();
+        self.offscreens.into_iter().flatten().for_each(|off| self.destroy_offscreen(off));
         self.staging.into_iter().chain(self.quads).for_each(|written| self.unwritten(written));
         self.textures.into_iter().for_each(|texture| self.let_go_of(texture));
         let (calls, device) = (&self.calls, self.device);
         // SAFETY: each is held once, by this pipeline; null handles are let be.
         unsafe {
+            (calls.vkDestroyPipeline)(device, self.post_comp, null());
+            (calls.vkDestroyPipeline)(device, self.post_blur_comp, null());
+            (calls.vkDestroyPipeline)(device, self.post_up, null());
+            (calls.vkDestroyPipeline)(device, self.post_down, null());
+            (calls.vkDestroyPipelineLayout)(device, self.post_layout, null());
+            (calls.vkDestroyDescriptorPool)(device, self.post_pool, null());
+            (calls.vkDestroyDescriptorSetLayout)(device, self.post_set_layout, null());
+            (calls.vkDestroySampler)(device, self.sampler_linear, null());
+            (calls.vkDestroyRenderPass)(device, self.pass_clear, null());
             (calls.vkDestroyPipeline)(device, self.pipeline, null());
             (calls.vkDestroyPipelineLayout)(device, self.layout, null());
             (calls.vkDestroyDescriptorPool)(device, self.descriptors, null());
@@ -712,6 +1324,328 @@ impl Drop for Pipeline {
             (calls.vkDestroyRenderPass)(device, self.pass, null());
         }
     }
+}
+
+/// Minimal pure-Rust SPIR-V 1.0 builder for the post-processing shaders (layers & Kawase blur).
+struct Spv {
+    next: u32,
+    caps: Vec<u32>,
+    decs: Vec<u32>,
+    types: Vec<u32>,
+    body: Vec<u32>,
+}
+
+/// Shared type/variable IDs present in every post-processing SPIR-V module.
+struct PostBase {
+    ext: u32,
+    bool_ty: u32,
+    i32_ty: u32,
+    f32_ty: u32,
+    v2_ty: u32,
+    v4_ty: u32,
+    ptr_pc_v4: u32,
+    pc_var: u32,
+    ci: [u32; 6],
+    main_fn: u32,
+}
+
+/// Shared fragment I/O and combined-image-sampler IDs.
+struct FragIo {
+    px_in: u32,
+    col_out: u32,
+    si_ty: u32,
+    tex_var: u32,
+}
+
+impl Spv {
+    fn new() -> (Spv, PostBase) {
+        let mut s = Spv { next: 1, caps: Vec::new(), decs: Vec::new(), types: Vec::new(), body: Vec::new() };
+        Self::emit(&mut s.caps, 17, &[1]); // OpCapability Shader
+        let ext = s.id();
+        Self::emit(&mut s.caps, 11, &[ext, 0x4c53_4c47, 0x6474_732e, 0x3035_342e, 0]); // GLSL.std.450
+        Self::emit(&mut s.caps, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        let (void_ty, fn_ty, bool_ty, i32_ty, f32_ty, v2_ty, v4_ty) = (s.id(), s.id(), s.id(), s.id(), s.id(), s.id(), s.id());
+        Self::emit(&mut s.types, 19, &[void_ty]);
+        Self::emit(&mut s.types, 33, &[fn_ty, void_ty]);
+        Self::emit(&mut s.types, 20, &[bool_ty]);
+        Self::emit(&mut s.types, 21, &[i32_ty, 32, 1]);
+        Self::emit(&mut s.types, 22, &[f32_ty, 32]);
+        Self::emit(&mut s.types, 23, &[v2_ty, f32_ty, 2]);
+        Self::emit(&mut s.types, 23, &[v4_ty, f32_ty, 4]);
+        let (pc_struct, ptr_pc_s, ptr_pc_v4, pc_var) = (s.id(), s.id(), s.id(), s.id());
+        Self::emit(&mut s.types, 30, &[pc_struct, v4_ty, v4_ty, v4_ty, v4_ty, v4_ty, v4_ty]);
+        Self::emit(&mut s.decs, 71, &[pc_struct, 2]); // Block
+        for i in 0..6u32 {
+            Self::emit(&mut s.decs, 72, &[pc_struct, i, 35, i * 16]); // Offset
+        }
+        Self::emit(&mut s.types, 32, &[ptr_pc_s, 9, pc_struct]);
+        Self::emit(&mut s.types, 32, &[ptr_pc_v4, 9, v4_ty]);
+        Self::emit(&mut s.types, 59, &[ptr_pc_s, pc_var, 9]);
+        let ci = std::array::from_fn(|i| s.const_u32(i32_ty, i as u32));
+        let main_fn = s.id();
+        Self::emit(&mut s.body, 54, &[void_ty, main_fn, 0, fn_ty]);
+        let lbl = s.id();
+        Self::emit(&mut s.body, 248, &[lbl]);
+        (s, PostBase { ext, bool_ty, i32_ty, f32_ty, v2_ty, v4_ty, ptr_pc_v4, pc_var, ci, main_fn })
+    }
+
+    fn id(&mut self) -> u32 {
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+
+    fn emit(dst: &mut Vec<u32>, op: u32, args: &[u32]) {
+        dst.push(((args.len() as u32 + 1) << 16) | op);
+        dst.extend_from_slice(args);
+    }
+
+    fn const_u32(&mut self, ty: u32, bits: u32) -> u32 {
+        let id = self.id();
+        Self::emit(&mut self.types, 43, &[ty, id, bits]);
+        id
+    }
+
+    fn fconst(&mut self, b: &PostBase, v: f32) -> u32 {
+        self.const_u32(b.f32_ty, v.to_bits())
+    }
+
+    fn entry(&mut self, model: u32, main_fn: u32, iface: &[u32]) {
+        let mut args = vec![model, main_fn, 0x6e69_616d, 0]; // "main\0"
+        args.extend_from_slice(iface);
+        Self::emit(&mut self.caps, 15, &args);
+        if model == 4 {
+            Self::emit(&mut self.caps, 16, &[main_fn, 7]); // OriginUpperLeft
+        }
+    }
+
+    fn op(&mut self, opcode: u32, ty: u32, args: &[u32]) -> u32 {
+        let id = self.id();
+        let mut words = Vec::with_capacity(args.len() + 2);
+        words.extend_from_slice(&[ty, id]);
+        words.extend_from_slice(args);
+        Self::emit(&mut self.body, opcode, &words);
+        id
+    }
+
+    fn ext(&mut self, b: &PostBase, ty: u32, inst: u32, args: &[u32]) -> u32 {
+        let id = self.id();
+        let mut words = Vec::with_capacity(args.len() + 4);
+        words.extend_from_slice(&[ty, id, b.ext, inst]);
+        words.extend_from_slice(args);
+        Self::emit(&mut self.body, 12, &words);
+        id
+    }
+
+    fn pc_load(&mut self, b: &PostBase, idx: usize) -> u32 {
+        let ptr = self.op(65, b.ptr_pc_v4, &[b.pc_var, b.ci[idx]]);
+        self.op(61, b.v4_ty, &[ptr])
+    }
+
+    fn extract(&mut self, ty: u32, val: u32, lane: u32) -> u32 {
+        self.op(81, ty, &[val, lane])
+    }
+
+    fn shuffle2(&mut self, b: &PostBase, v: u32, c0: u32, c1: u32) -> u32 {
+        self.op(79, b.v2_ty, &[v, v, c0, c1])
+    }
+
+    fn frag_io(&mut self, b: &PostBase) -> FragIo {
+        let (ptr_in, px_in, ptr_out, col_out) = (self.id(), self.id(), self.id(), self.id());
+        Self::emit(&mut self.types, 32, &[ptr_in, 1, b.v2_ty]);
+        Self::emit(&mut self.types, 59, &[ptr_in, px_in, 1]);
+        Self::emit(&mut self.decs, 71, &[px_in, 30, 0]);
+        Self::emit(&mut self.types, 32, &[ptr_out, 3, b.v4_ty]);
+        Self::emit(&mut self.types, 59, &[ptr_out, col_out, 3]);
+        Self::emit(&mut self.decs, 71, &[col_out, 30, 0]);
+        let (img_ty, si_ty, ptr_uc, tex_var) = (self.id(), self.id(), self.id(), self.id());
+        Self::emit(&mut self.types, 25, &[img_ty, b.f32_ty, 1, 0, 0, 0, 1, 0]);
+        Self::emit(&mut self.types, 27, &[si_ty, img_ty]);
+        Self::emit(&mut self.types, 32, &[ptr_uc, 0, si_ty]);
+        Self::emit(&mut self.types, 59, &[ptr_uc, tex_var, 0]);
+        Self::emit(&mut self.decs, 71, &[tex_var, 34, 0]); // DescriptorSet 0
+        Self::emit(&mut self.decs, 71, &[tex_var, 33, 0]); // Binding 0
+        self.entry(4, b.main_fn, &[px_in, col_out]);
+        FragIo { px_in, col_out, si_ty, tex_var }
+    }
+
+    fn uv_from_px(&mut self, b: &PostBase, px: u32, p3: u32) -> u32 {
+        let (orig, scale) = (self.shuffle2(b, p3, 0, 1), self.shuffle2(b, p3, 2, 3));
+        let rel = self.op(131, b.v2_ty, &[px, orig]);
+        self.op(133, b.v2_ty, &[rel, scale])
+    }
+
+    fn sample_clamped(&mut self, b: &PostBase, si: u32, uv: u32, off: Option<(u32, u32)>, uv_min: u32, uv_max: u32) -> u32 {
+        let coord = match off {
+            Some((ox, oy)) => {
+                let d = self.op(80, b.v2_ty, &[ox, oy]);
+                self.op(129, b.v2_ty, &[uv, d])
+            }
+            None => uv,
+        };
+        let clamped = self.ext(b, b.v2_ty, 43, &[coord, uv_min, uv_max]); // FClamp
+        self.op(87, b.v4_ty, &[si, clamped]) // OpImageSampleImplicitLod
+    }
+
+    fn finish(mut self) -> Vec<u32> {
+        Self::emit(&mut self.body, 253, &[]); // OpReturn
+        Self::emit(&mut self.body, 56, &[]); // OpFunctionEnd
+        let mut out = Vec::with_capacity(5 + self.caps.len() + self.decs.len() + self.types.len() + self.body.len());
+        out.extend_from_slice(&[0x0723_0203, 0x0001_0000, 0, self.next, 0]);
+        out.extend_from_slice(&self.caps);
+        out.extend_from_slice(&self.decs);
+        out.extend_from_slice(&self.types);
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+/// Vertex shader for post-processing quads: maps `p0 = [l, t, r, b]` via `p1.xy = [dst_w, dst_h]`
+/// into Vulkan clip space and passes `Location 0` `vec2 px` in target pixel coordinates.
+fn spv_post_vs() -> Vec<u32> {
+    let (mut s, b) = Spv::new();
+    let (ptr_vid, vid_var) = (s.id(), s.id());
+    Spv::emit(&mut s.types, 32, &[ptr_vid, 1, b.i32_ty]);
+    Spv::emit(&mut s.types, 59, &[ptr_vid, vid_var, 1]);
+    Spv::emit(&mut s.decs, 71, &[vid_var, 11, 42]); // BuiltIn VertexIndex
+    let (per_vtx, ptr_pv, pos_var, ptr_out_v4) = (s.id(), s.id(), s.id(), s.id());
+    Spv::emit(&mut s.types, 30, &[per_vtx, b.v4_ty]);
+    Spv::emit(&mut s.decs, 71, &[per_vtx, 2]); // Block
+    Spv::emit(&mut s.decs, 72, &[per_vtx, 0, 11, 0]); // BuiltIn Position
+    Spv::emit(&mut s.types, 32, &[ptr_pv, 3, per_vtx]);
+    Spv::emit(&mut s.types, 59, &[ptr_pv, pos_var, 3]);
+    Spv::emit(&mut s.types, 32, &[ptr_out_v4, 3, b.v4_ty]);
+    let (ptr_px, px_var) = (s.id(), s.id());
+    Spv::emit(&mut s.types, 32, &[ptr_px, 3, b.v2_ty]);
+    Spv::emit(&mut s.types, 59, &[ptr_px, px_var, 3]);
+    Spv::emit(&mut s.decs, 71, &[px_var, 30, 0]);
+    s.entry(0, b.main_fn, &[vid_var, pos_var, px_var]);
+    let (f0, f1, f2) = (s.fconst(&b, 0.0), s.fconst(&b, 1.0), s.fconst(&b, 2.0));
+    let vid = s.op(61, b.i32_ty, &[vid_var]);
+    let bit1 = s.op(199, b.i32_ty, &[vid, b.ci[1]]);
+    let right = s.op(171, b.bool_ty, &[bit1, b.ci[0]]);
+    let bit2 = s.op(199, b.i32_ty, &[vid, b.ci[2]]);
+    let bottom = s.op(171, b.bool_ty, &[bit2, b.ci[0]]);
+    let (p0, p1) = (s.pc_load(&b, 0), s.pc_load(&b, 1));
+    let (l, t, r, bt) = (s.extract(b.f32_ty, p0, 0), s.extract(b.f32_ty, p0, 1), s.extract(b.f32_ty, p0, 2), s.extract(b.f32_ty, p0, 3));
+    let (x, y) = (s.op(169, b.f32_ty, &[right, r, l]), s.op(169, b.f32_ty, &[bottom, bt, t]));
+    let px = s.op(80, b.v2_ty, &[x, y]);
+    Spv::emit(&mut s.body, 62, &[px_var, px]);
+    let (w, h) = (s.extract(b.f32_ty, p1, 0), s.extract(b.f32_ty, p1, 1));
+    let nx0 = s.op(136, b.f32_ty, &[x, w]);
+    let nx1 = s.op(133, b.f32_ty, &[nx0, f2]);
+    let nx = s.op(131, b.f32_ty, &[nx1, f1]);
+    let ny0 = s.op(136, b.f32_ty, &[y, h]);
+    let ny1 = s.op(133, b.f32_ty, &[ny0, f2]);
+    let ny = s.op(131, b.f32_ty, &[ny1, f1]);
+    let pos = s.op(80, b.v4_ty, &[nx, ny, f0, f1]);
+    let pos_ptr = s.op(65, ptr_out_v4, &[pos_var, b.ci[0]]);
+    Spv::emit(&mut s.body, 62, &[pos_ptr, pos]);
+    s.finish()
+}
+
+/// Fragment shader for 5-tap Dual Kawase downsample with clamped UVs.
+fn spv_kawase_down_fs() -> Vec<u32> {
+    let (mut s, b) = Spv::new();
+    let io = s.frag_io(&b);
+    let (f4, f0125) = (s.fconst(&b, 4.0), s.fconst(&b, 0.125));
+    let px = s.op(61, b.v2_ty, &[io.px_in]);
+    let (p2, p3, p4) = (s.pc_load(&b, 2), s.pc_load(&b, 3), s.pc_load(&b, 4));
+    let uv = s.uv_from_px(&b, px, p3);
+    let (uv_min, uv_max) = (s.shuffle2(&b, p2, 0, 1), s.shuffle2(&b, p2, 2, 3));
+    let (dx, dy) = (s.extract(b.f32_ty, p4, 0), s.extract(b.f32_ty, p4, 1));
+    let (ndx, ndy) = (s.op(127, b.f32_ty, &[dx]), s.op(127, b.f32_ty, &[dy]));
+    let si = s.op(61, io.si_ty, &[io.tex_var]);
+    let c = s.sample_clamped(&b, si, uv, None, uv_min, uv_max);
+    let tl = s.sample_clamped(&b, si, uv, Some((ndx, ndy)), uv_min, uv_max);
+    let tr = s.sample_clamped(&b, si, uv, Some((dx, ndy)), uv_min, uv_max);
+    let bl = s.sample_clamped(&b, si, uv, Some((ndx, dy)), uv_min, uv_max);
+    let br = s.sample_clamped(&b, si, uv, Some((dx, dy)), uv_min, uv_max);
+    let c4 = s.op(142, b.v4_ty, &[c, f4]);
+    let s0 = s.op(129, b.v4_ty, &[tl, tr]);
+    let s1 = s.op(129, b.v4_ty, &[bl, br]);
+    let s2 = s.op(129, b.v4_ty, &[s0, s1]);
+    let sum = s.op(129, b.v4_ty, &[c4, s2]);
+    let out = s.op(142, b.v4_ty, &[sum, f0125]);
+    Spv::emit(&mut s.body, 62, &[io.col_out, out]);
+    s.finish()
+}
+
+/// Fragment shader for 8-tap Dual Kawase upsample, optionally masked by rounded-rect SDF when
+/// `p4.w > 0.5` (against `p5 = [l, t, r, b]` and `radius = p4.z`).
+fn spv_kawase_up_fs() -> Vec<u32> {
+    let (mut s, b) = Spv::new();
+    let io = s.frag_io(&b);
+    let (f0, f05, f1, f2, f1_12) = (s.fconst(&b, 0.0), s.fconst(&b, 0.5), s.fconst(&b, 1.0), s.fconst(&b, 2.0), s.fconst(&b, 1.0 / 12.0));
+    let zero2 = s.id();
+    Spv::emit(&mut s.types, 44, &[b.v2_ty, zero2, f0, f0]);
+    let px = s.op(61, b.v2_ty, &[io.px_in]);
+    let (p2, p3, p4, p5) = (s.pc_load(&b, 2), s.pc_load(&b, 3), s.pc_load(&b, 4), s.pc_load(&b, 5));
+    let uv = s.uv_from_px(&b, px, p3);
+    let (uv_min, uv_max) = (s.shuffle2(&b, p2, 0, 1), s.shuffle2(&b, p2, 2, 3));
+    let (dx, dy) = (s.extract(b.f32_ty, p4, 0), s.extract(b.f32_ty, p4, 1));
+    let (ndx, ndy) = (s.op(127, b.f32_ty, &[dx]), s.op(127, b.f32_ty, &[dy]));
+    let (dx2, dy2) = (s.op(133, b.f32_ty, &[dx, f2]), s.op(133, b.f32_ty, &[dy, f2]));
+    let (ndx2, ndy2) = (s.op(127, b.f32_ty, &[dx2]), s.op(127, b.f32_ty, &[dy2]));
+    let si = s.op(61, io.si_ty, &[io.tex_var]);
+    let l = s.sample_clamped(&b, si, uv, Some((ndx2, f0)), uv_min, uv_max);
+    let r = s.sample_clamped(&b, si, uv, Some((dx2, f0)), uv_min, uv_max);
+    let t = s.sample_clamped(&b, si, uv, Some((f0, ndy2)), uv_min, uv_max);
+    let bt = s.sample_clamped(&b, si, uv, Some((f0, dy2)), uv_min, uv_max);
+    let tl = s.sample_clamped(&b, si, uv, Some((ndx, ndy)), uv_min, uv_max);
+    let tr = s.sample_clamped(&b, si, uv, Some((dx, ndy)), uv_min, uv_max);
+    let bl = s.sample_clamped(&b, si, uv, Some((ndx, dy)), uv_min, uv_max);
+    let br = s.sample_clamped(&b, si, uv, Some((dx, dy)), uv_min, uv_max);
+    let c0 = s.op(129, b.v4_ty, &[l, r]);
+    let c1 = s.op(129, b.v4_ty, &[t, bt]);
+    let card = s.op(129, b.v4_ty, &[c0, c1]);
+    let d0 = s.op(129, b.v4_ty, &[tl, tr]);
+    let d1 = s.op(129, b.v4_ty, &[bl, br]);
+    let diag = s.op(129, b.v4_ty, &[d0, d1]);
+    let diag2 = s.op(142, b.v4_ty, &[diag, f2]);
+    let sum = s.op(129, b.v4_ty, &[card, diag2]);
+    let col = s.op(142, b.v4_ty, &[sum, f1_12]);
+    let (lt, rb) = (s.shuffle2(&b, p5, 0, 1), s.shuffle2(&b, p5, 2, 3));
+    let sum_r = s.op(129, b.v2_ty, &[lt, rb]);
+    let center = s.op(142, b.v2_ty, &[sum_r, f05]);
+    let diff_r = s.op(131, b.v2_ty, &[rb, lt]);
+    let half = s.op(142, b.v2_ty, &[diff_r, f05]);
+    let rad = s.extract(b.f32_ty, p4, 2);
+    let rad2 = s.op(80, b.v2_ty, &[rad, rad]);
+    let rel = s.op(131, b.v2_ty, &[px, center]);
+    let abs_rel = s.ext(&b, b.v2_ty, 4, &[rel]); // FAbs
+    let inner_box = s.op(131, b.v2_ty, &[half, rad2]);
+    let q = s.op(131, b.v2_ty, &[abs_rel, inner_box]);
+    let q_pos = s.ext(&b, b.v2_ty, 40, &[q, zero2]); // FMax
+    let len_pos = s.ext(&b, b.f32_ty, 66, &[q_pos]); // Length
+    let (qx, qy) = (s.extract(b.f32_ty, q, 0), s.extract(b.f32_ty, q, 1));
+    let max_q = s.ext(&b, b.f32_ty, 40, &[qx, qy]); // FMax
+    let neg_q = s.ext(&b, b.f32_ty, 37, &[max_q, f0]); // FMin
+    let d_add = s.op(129, b.f32_ty, &[len_pos, neg_q]);
+    let dist = s.op(131, b.f32_ty, &[d_add, rad]);
+    let edge = s.op(131, b.f32_ty, &[f05, dist]);
+    let cov = s.ext(&b, b.f32_ty, 43, &[edge, f0, f1]); // FClamp
+    let mode = s.extract(b.f32_ty, p4, 3);
+    let masked = s.op(186, b.bool_ty, &[mode, f05]); // FOrdGreaterThan
+    let scale = s.op(169, b.f32_ty, &[masked, cov, f1]);
+    let out = s.op(142, b.v4_ty, &[col, scale]);
+    Spv::emit(&mut s.body, 62, &[io.col_out, out]);
+    s.finish()
+}
+
+/// Fragment shader for compositing an offscreen opacity layer (`col * opacity`).
+fn spv_composite_fs() -> Vec<u32> {
+    let (mut s, b) = Spv::new();
+    let io = s.frag_io(&b);
+    let px = s.op(61, b.v2_ty, &[io.px_in]);
+    let (p3, p4) = (s.pc_load(&b, 3), s.pc_load(&b, 4));
+    let uv = s.uv_from_px(&b, px, p3);
+    let si = s.op(61, io.si_ty, &[io.tex_var]);
+    let col = s.op(87, b.v4_ty, &[si, uv]);
+    let opacity = s.extract(b.f32_ty, p4, 2);
+    let out = s.op(142, b.v4_ty, &[col, opacity]);
+    Spv::emit(&mut s.body, 62, &[io.col_out, out]);
+    s.finish()
 }
 
 /// The vertex shader's GLSL: each quad's six rows in, its corner placed from the vertex id;
@@ -1825,6 +2759,8 @@ pub(crate) mod tests {
             (size_of::<VkSamplerCreateInfo>(), 80),
             (size_of::<VkVertexInputBindingDescription>(), 12),
             (size_of::<VkVertexInputAttributeDescription>(), 16),
+            (size_of::<VkPushConstantRange>(), 12),
+            (size_of::<VkImageCopy>(), 68),
             (std::mem::offset_of!(VkRenderPassBeginInfo, area), 32),
             (std::mem::offset_of!(VkSamplerCreateInfo, unnormalized), 76),
         ];
@@ -2055,6 +2991,259 @@ pub(crate) mod tests {
             let again = bench.drawn(&made, &mut pipeline, &list, scene.size, &scene.under);
             compare(&scene, &again, &format!("Vulkan again at {scale}"));
         }
+        drop(pipeline);
+        bench.finish(made);
+    }
+
+    /// Premultiplied-alpha composite of offscreen `layer` over `dst` inside `part` by `opacity`
+    /// (matches the GPU `ONE, ONE_MINUS_SRC_ALPHA` blend of a premultiplied offscreen layer).
+    fn composite_premul(dst: &mut [u32], layer: &[u32], width: usize, part: [i32; 4], opacity: f32) {
+        for y in part[1]..part[3] {
+            for x in part[0]..part[2] {
+                let idx = y as usize * width + x as usize;
+                let (s, d) = (layer[idx], dst[idx]);
+                let sa = ((s >> 24 & 255) as f32 / 255.0) * opacity;
+                let inv = 1.0 - sa;
+                let blend = |shift: u32| -> u32 {
+                    let sc = ((s >> shift & 255) as f32 / 255.0) * opacity;
+                    let dc = (d >> shift & 255) as f32 / 255.0;
+                    ((sc + dc * inv).clamp(0.0, 1.0) * 255.0).round() as u32
+                };
+                let da = (d >> 24 & 255) as f32 / 255.0;
+                let oa = ((sa + da * inv).clamp(0.0, 1.0) * 255.0).round() as u32;
+                dst[idx] = oa << 24 | blend(16) << 16 | blend(8) << 8 | blend(0);
+            }
+        }
+    }
+
+    /// Max RGB channel difference between two `0xAARRGGBB` pixels.
+    fn pixel_diff(a: u32, b: u32) -> u32 {
+        [16, 8, 0].map(|s| (a >> s & 255).abs_diff(b >> s & 255)).into_iter().max().unwrap_or(0)
+    }
+
+    #[test]
+    fn opacity_single_and_nested_match_cpu_on_vulkan() {
+        use crate::canvas::Canvas;
+        use crate::color::Color;
+        use crate::geom::rect;
+
+        let Some((bench, made)) = Bench::new() else { return println!("no Vulkan CPU device here: nothing to compare") };
+        let mut pipeline = bench.pipeline();
+        let (bg, red, blue, green, yellow, purple, white) =
+            (Color::rgb(0xe8e4dc), Color::rgb(0xd83030), Color::rgb(0x2860c8), Color::rgb(0x2a9458), Color::rgb(0xf0b828), Color::rgb(0x8838b0), Color::rgb(0xfafafa));
+        for (step, scale) in [1.0f32, 1.5].into_iter().enumerate() {
+            pipeline.use_slot(step);
+            let size = [(240.0 * scale) as i32, (160.0 * scale) as i32];
+            let (w, h) = (size[0] as usize, size[1] as usize);
+            let under = vec![bg.0; w * h];
+
+            // CPU ground truth using premultiplied offscreen layers.
+            let mut cpu = under.clone();
+            {
+                let mut c = Canvas::new(&mut cpu, w, h, (0, 0), scale);
+                c.rect(rect(0.0, 0.0, 240.0, 160.0), bg);
+                c.rect(rect(0.0, 50.0, 240.0, 24.0), Color::rgb(0xc8c0b4));
+            }
+            let part_single = [(16.0 * scale) as i32, (16.0 * scale) as i32, (116.0 * scale) as i32, (112.0 * scale) as i32];
+            let mut lay0 = vec![0u32; w * h];
+            {
+                let mut c = Canvas::new(&mut lay0, w, h, (0, 0), scale);
+                c.rounded(rect(20.0, 20.0, 70.0, 65.0), 8.0, red);
+                c.rounded(rect(52.0, 40.0, 60.0, 68.0), 8.0, blue);
+            }
+            composite_premul(&mut cpu, &lay0, w, part_single, 0.5);
+
+            let part_outer = [(122.0 * scale) as i32, (14.0 * scale) as i32, (228.0 * scale) as i32, (146.0 * scale) as i32];
+            let part_inner = [(134.0 * scale) as i32, (34.0 * scale) as i32, (214.0 * scale) as i32, (112.0 * scale) as i32];
+            let mut outer = vec![0u32; w * h];
+            {
+                let mut c = Canvas::new(&mut outer, w, h, (0, 0), scale);
+                c.rounded(rect(124.0, 16.0, 102.0, 128.0), 10.0, green);
+            }
+            let mut inner = vec![0u32; w * h];
+            {
+                let mut c = Canvas::new(&mut inner, w, h, (0, 0), scale);
+                c.rounded(rect(136.0, 36.0, 56.0, 52.0), 6.0, yellow);
+                c.rounded(rect(158.0, 52.0, 52.0, 54.0), 6.0, purple);
+            }
+            composite_premul(&mut outer, &inner, w, part_inner, 0.55);
+            {
+                let mut c = Canvas::new(&mut outer, w, h, (0, 0), scale);
+                c.rounded(rect(140.0, 114.0, 70.0, 20.0), 4.0, white);
+            }
+            composite_premul(&mut cpu, &outer, w, part_outer, 0.7);
+            {
+                let mut c = Canvas::new(&mut cpu, w, h, (0, 0), scale);
+                c.rect(rect(14.0, 126.0, 82.0, 20.0), Color::rgb(0x202830));
+            }
+
+            // Record the exact same scene via GPU offscreen layers.
+            let mut list = DrawList::default();
+            list.begin(size);
+            {
+                let mut c = Canvas::recording(&mut list, w, h, (0, 0), scale);
+                c.rect(rect(0.0, 0.0, 240.0, 160.0), bg);
+                c.rect(rect(0.0, 50.0, 240.0, 24.0), Color::rgb(0xc8c0b4));
+                let p0 = c.push_gpu_layer(rect(16.0, 16.0, 100.0, 96.0)).unwrap();
+                c.rounded(rect(20.0, 20.0, 70.0, 65.0), 8.0, red);
+                c.rounded(rect(52.0, 40.0, 60.0, 68.0), 8.0, blue);
+                c.pop_gpu_layer(p0, 0.5);
+
+                let po = c.push_gpu_layer(rect(122.0, 14.0, 106.0, 132.0)).unwrap();
+                c.rounded(rect(124.0, 16.0, 102.0, 128.0), 10.0, green);
+                let pi = c.push_gpu_layer(rect(134.0, 34.0, 80.0, 78.0)).unwrap();
+                c.rounded(rect(136.0, 36.0, 56.0, 52.0), 6.0, yellow);
+                c.rounded(rect(158.0, 52.0, 52.0, 54.0), 6.0, purple);
+                c.pop_gpu_layer(pi, 0.55);
+                c.rounded(rect(140.0, 114.0, 70.0, 20.0), 4.0, white);
+                c.pop_gpu_layer(po, 0.7);
+                c.rect(rect(14.0, 126.0, 82.0, 20.0), Color::rgb(0x202830));
+            }
+            assert!(list.has_passes && !list.failed);
+
+            let gpu = bench.drawn(&made, &mut pipeline, &list, size, &under);
+            let mut max_diff = 0u32;
+            let mut worst = 0usize;
+            for (i, (&c, &g)) in cpu.iter().zip(&gpu).enumerate() {
+                let d = pixel_diff(c, g);
+                if d > max_diff {
+                    (max_diff, worst) = (d, i);
+                }
+            }
+            eprintln!("Vulkan opacity (scale {scale}): max channel diff {max_diff} at ({}, {})", worst % w, worst / w);
+            assert!(max_diff <= 4, "opacity mismatch at scale {scale}: cpu={:08x} gpu={:08x} at ({}, {})", cpu[worst], gpu[worst], worst % w, worst / w);
+
+            // Verify group opacity in red/blue overlap: blue must fully occlude red inside layer 0.
+            let (ox, oy) = ((72.0 * scale) as usize, (60.0 * scale) as usize);
+            let got = gpu[oy * w + ox];
+            let exp_r = ((0x28 + 0xc8) / 2) as u32; // blue over stripe (0xc8c0b4) at 50%
+            let got_r = got >> 16 & 255;
+            assert!(got_r.abs_diff(exp_r) <= 3, "red leaked through opaque blue in group opacity layer: got={got:08x} exp_r={exp_r}");
+        }
+        drop(pipeline);
+        bench.finish(made);
+    }
+
+    #[test]
+    fn backdrop_blur_2pass_and_4pass_match_cpu_on_vulkan() {
+        use crate::canvas::{Canvas, blur_pixels};
+        use crate::color::Color;
+        use crate::geom::rect;
+
+        let Some((bench, made)) = Bench::new() else { return println!("no Vulkan CPU device here: nothing to compare") };
+        let mut pipeline = bench.pipeline();
+
+        let (size, w, h) = ([260, 180], 260usize, 180usize);
+        let (dark, light, solid) = (Color::rgb(0x182438), Color::rgb(0xf0d060), Color::rgb(0x3468a0));
+        let paint_backdrop = |c: &mut Canvas| {
+            c.rect(rect(0.0, 0.0, 260.0, 180.0), solid);
+            for i in 0..11 {
+                let col = if i % 2 == 0 { dark } else { light };
+                c.rect(rect(i as f32 * 12.0, 0.0, 12.0, 180.0), col);
+            }
+        };
+
+        // CPU reference backdrop + blurred cards.
+        let mut backdrop = vec![0xff00_0000u32; w * h];
+        paint_backdrop(&mut Canvas::new(&mut backdrop, w, h, (0, 0), 1.0));
+        let mut cpu_card1 = Vec::with_capacity(130 * 100);
+        for y in 0..100 {
+            cpu_card1.extend_from_slice(&backdrop[y * w..y * w + 130]);
+        }
+        let mut tmp = Vec::new();
+        blur_pixels(&mut cpu_card1, &mut tmp, 130, 100, 8);
+        let mut cpu_card2 = Vec::with_capacity(260 * 100);
+        for y in 80..180 {
+            cpu_card2.extend_from_slice(&backdrop[y * w..y * w + 260]);
+        }
+        blur_pixels(&mut cpu_card2, &mut tmp, 260, 100, 24);
+
+        // GPU multi-pass list: 2-pass blur (r_px=8) + 4-pass blur (r_px=24) + trailing quad.
+        let mut list = DrawList::default();
+        list.begin(size);
+        {
+            let mut c = Canvas::recording(&mut list, w, h, (0, 0), 1.0);
+            paint_backdrop(&mut c);
+            assert!(c.gpu_blur_backdrop([0, 0, 130, 100], 8));
+            c.gpu_composite_blur([0, 0, 130, 100], rect(16.0, 16.0, 98.0, 68.0), 12.0);
+            assert!(c.gpu_blur_backdrop([0, 80, 260, 180], 24));
+            c.gpu_composite_blur([0, 80, 260, 180], rect(16.0, 96.0, 228.0, 68.0), 16.0);
+            // Trailing quad outside both cards verifies scissor was restored after CompositeBlur.
+            c.rect(rect(236.0, 10.0, 16.0, 16.0), Color::rgb(0xe02040));
+        }
+        assert!(list.has_passes && !list.failed);
+
+        let gpu = bench.drawn(&made, &mut pipeline, &list, size, &backdrop);
+
+        // 1. Solid interior of 4-pass card preserves solid colour (weights sum to 1, UV clamp exact).
+        let mut max_solid_diff = 0u32;
+        for y in 112..148 {
+            for x in 176..228 {
+                max_solid_diff = max_solid_diff.max(pixel_diff(gpu[y * w + x], solid.0));
+            }
+        }
+        assert!(max_solid_diff <= 2, "solid area under 4-pass Kawase drifted by {max_solid_diff}");
+
+        // 2. Pixels outside both rounded cards (including corners outside SDF) remain untouched.
+        for &(x, y) in &[(4usize, 4usize), (17, 17), (112, 17), (17, 82), (17, 97), (242, 97), (242, 162), (180, 40)] {
+            assert_eq!(gpu[y * w + x] & 0x00ff_ffff, backdrop[y * w + x] & 0x00ff_ffff, "outside rounded card pixel ({x}, {y}) was modified");
+        }
+
+        // 3. Trailing quad outside both cards rendered cleanly (scissor restored).
+        assert_eq!(gpu[18 * w + 244] & 0x00ff_ffff, 0x00e0_2040, "trailing quad after CompositeBlur was clipped");
+
+        // 4. Blur smooths the stripes: variance(4-pass) < variance(2-pass) < variance(unblurred),
+        //    and average RGB matches CPU blur_pixels closely.
+        let stats = |buf: &[u32], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize| -> ([f64; 3], f64) {
+            let mut sum = [0.0f64; 3];
+            let mut n = 0.0f64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = buf[y * stride + x];
+                    sum[0] += (p >> 16 & 255) as f64;
+                    sum[1] += (p >> 8 & 255) as f64;
+                    sum[2] += (p & 255) as f64;
+                    n += 1.0;
+                }
+            }
+            let mean = [sum[0] / n, sum[1] / n, sum[2] / n];
+            let mut var = 0.0f64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let r = (buf[y * stride + x] >> 16 & 255) as f64 - mean[0];
+                    var += r * r;
+                }
+            }
+            (mean, var / n)
+        };
+        let (_, var_raw) = stats(&backdrop, w, 28, 30, 100, 70);
+        let (mean_g2, var_g2) = stats(&gpu, w, 28, 30, 100, 70);
+        let (mean_c2, _) = stats(&cpu_card1, 130, 28, 30, 100, 70);
+        let (mean_g4, var_g4) = stats(&gpu, w, 28, 110, 100, 150);
+        let (mean_c4, _) = stats(&cpu_card2, 260, 28, 30, 100, 70);
+        eprintln!("Vulkan Kawase variance: raw={var_raw:.1}, 2-pass={var_g2:.1}, 4-pass={var_g4:.1}");
+        assert!(var_g2 < var_raw * 0.65, "2-pass blur did not smooth stripes enough: {var_g2} vs {var_raw}");
+        assert!(var_g4 < var_g2 * 0.6, "4-pass blur should smooth more than 2-pass: {var_g4} vs {var_g2}");
+        for ch in 0..3 {
+            assert!((mean_g2[ch] - mean_c2[ch]).abs() <= 4.0, "2-pass mean mismatch ch {ch}: gpu={} cpu={}", mean_g2[ch], mean_c2[ch]);
+            assert!((mean_g4[ch] - mean_c4[ch]).abs() <= 4.0, "4-pass mean mismatch ch {ch}: gpu={} cpu={}", mean_g4[ch], mean_c4[ch]);
+        }
+
+        // 5. Exercise slot alternation and growing offscreen targets (deferred retirement path).
+        pipeline.use_slot(1);
+        let big = [300, 210];
+        let big_under = vec![solid.0; (big[0] * big[1]) as usize];
+        let mut big_list = DrawList::default();
+        big_list.begin(big);
+        {
+            let mut c = Canvas::recording(&mut big_list, big[0] as usize, big[1] as usize, (0, 0), 1.0);
+            c.rect(rect(0.0, 0.0, 300.0, 210.0), solid);
+            assert!(c.gpu_blur_backdrop([0, 0, 300, 210], 20));
+            c.gpu_composite_blur([0, 0, 300, 210], rect(20.0, 20.0, 260.0, 170.0), 10.0);
+        }
+        let big_gpu = bench.drawn(&made, &mut pipeline, &big_list, big, &big_under);
+        assert!(pixel_diff(big_gpu[105 * 300 + 150], solid.0) <= 2, "grown 4-pass blur drifted on slot 1");
+
         drop(pipeline);
         bench.finish(made);
     }

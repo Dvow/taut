@@ -118,17 +118,20 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
   HDR output, and the macOS runner's screen has no EDR headroom. What reaches the swap chain,
   layer or buffer is checked by number.
 - `gpu-draw`: scenes, SVG drawings (their blur too: drawn once, then kept), colour emoji, fills
-  of other inks and shapes of over 256 edges in 16 rows are drawn by the CPU (into patches).
-  Steady 1:1 pictures, `El::opacity` layers and `El::backdrop_blur` patches up to 512×512 are
-  kept in the persistent GPU cache texture across frames (larger or uncached ones stream through
-  the patch texture without triggering full-window CPU fallback). On Windows, ASCII runs cache
-  individual ClearType glyphs in the persistent GPU atlas (matching GDI within 1/255), and every
-  `gpu-draw` host resets the cache cleanly between frames after draining in-flight GPU work once
-  occupancy exceeds 80%. Direct3D 12 and Windows Vulkan pipeline two in-flight frames with
-  double-buffered command allocators, upload buffers and descriptor tables; Linux/Android Vulkan
-  waits per part. Tested on WARP, SwiftShader, llvmpipe, lavapipe and an RTX 2080 Ti; Wayland's
-  drawing not run (no device here exports a dmabuf). On Windows, OpenGL's walk can't be pictured on
-  a private desktop.
+  of other inks, shapes of over 256 edges in 16 rows, `El::opacity` layers nested deeper than 4,
+  and `El::backdrop_blur` nested inside an opacity layer are drawn by the CPU (into patches).
+  Top-level `El::backdrop_blur` (2-pass / 4-pass Dual Kawase) and `El::opacity` groups (up to 4
+  deep) render natively on the GPU via pooled offscreen targets across Direct3D 11, Direct3D 12,
+  Vulkan, OpenGL 3.3 / ES 3.0 / WebGL2, and Metal. Steady 1:1 pictures up to 512×512 stay in the
+  persistent GPU cache texture across frames. On Windows, ASCII runs cache individual ClearType
+  glyphs in the persistent GPU atlas (matching GDI within 4/255, automatically switching
+  animating/fading or non-solid backgrounds to a shared background-independent coverage atlas
+  with zero steady uploads), and every `gpu-draw` host resets the cache cleanly between frames
+  after draining in-flight GPU work once occupancy exceeds 80%. Direct3D 12 and Vulkan (Windows,
+  Linux X11/Wayland, and Android) pipeline two in-flight frames with double-buffered command
+  buffers, upload buffers and descriptor sets. Tested on WARP, SwiftShader, llvmpipe, lavapipe
+  and an RTX 2080 Ti; Wayland's drawing not run (no device here exports a dmabuf). On Windows,
+  OpenGL's walk can't be pictured on a private desktop.
 - `gpu` on Windows: the first frames are the CPU's until the device is made (0.3–0.9 s here). A
   window the GPU showed can't go back to GDI: a GPU lost for good leaves it to Direct3D 11's
   software device (WARP). Direct3D 12's device loss is tested for real (`RemoveDevice`), the

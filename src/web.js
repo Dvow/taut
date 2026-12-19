@@ -1254,6 +1254,11 @@ export class Page {
             return made.tautNumber;
         };
         const make = (count, at, made) => ints(at, count).set(Array.from({ length: count }, () => number(made())));
+        const del = (id, remove) => {
+            const obj = page.gl && id > 0 ? page.glObjects[id] : null;
+            obj && (remove(obj), (page.glObjects[id] = null));
+        };
+        const drop = (count, at, remove) => page.gl && new Uint32Array(memory(), at, count).forEach((id) => del(id, remove));
         const text = (at) => {
             const bytes = new Uint8Array(memory(), at);
             return decoder.decode(bytes.subarray(0, bytes.indexOf(0)));
@@ -1262,9 +1267,11 @@ export class Page {
         return {
             glGetError: () => gl().getError(),
             glGetIntegerv: (name, at) => {
-                const value = answer(gl().getParameter(name));
-                value instanceof Int32Array ? ints(at, value.length).set(value) : (ints(at, 1)[0] = Number(value));
+                const value = page.gl ? answer(gl().getParameter(name)) : null;
+                value instanceof Int32Array ? ints(at, value.length).set(value) : value !== null && (ints(at, 1)[0] = Number(value));
             },
+            glClearColor: (r, g, b, a) => gl().clearColor(r, g, b, a),
+            glClear: (mask) => gl().clear(mask),
             glEnable: (what) => gl().enable(what),
             glDisable: (what) => gl().disable(what),
             glBlendFuncSeparate: (a, b, c, d) => gl().blendFuncSeparate(a, b, c, d),
@@ -1272,13 +1279,16 @@ export class Page {
             glScissor: (x, y, width, height) => gl().scissor(x, y, width, height),
             glActiveTexture: (unit) => gl().activeTexture(unit),
             glGenTextures: (count, at) => make(count, at, () => gl().createTexture()),
+            glDeleteTextures: (count, at) => drop(count, at, (texture) => gl().deleteTexture(texture)),
             glBindTexture: (target, texture) => gl().bindTexture(target, of(texture)),
             glTexParameteri: (target, name, value) => gl().texParameteri(target, name, value),
             glTexImage2D: (target, level, inner, width, height, border, format, kind, at) =>
                 gl().texImage2D(target, level, inner, width, height, border, format, kind, at ? new Uint8Array(memory(), at) : null),
             glTexSubImage2D: (target, level, x, y, width, height, format, kind, at) => gl().texSubImage2D(target, level, x, y, width, height, format, kind, new Uint8Array(memory()), at),
+            glCopyTexSubImage2D: (target, level, xoff, yoff, x, y, width, height) => gl().copyTexSubImage2D(target, level, xoff, yoff, x, y, width, height),
             glPixelStorei: (name, value) => gl().pixelStorei(name, value),
             glGenFramebuffers: (count, at) => make(count, at, () => gl().createFramebuffer()),
+            glDeleteFramebuffers: (count, at) => drop(count, at, (frame) => gl().deleteFramebuffer(frame)),
             glBindFramebuffer: (target, frame) => gl().bindFramebuffer(target, of(frame)),
             glFramebufferTexture2D: (target, attachment, textureTarget, texture, level) => gl().framebufferTexture2D(target, attachment, textureTarget, of(texture), level),
             glCheckFramebufferStatus: (target) => gl().checkFramebufferStatus(target),
@@ -1287,6 +1297,7 @@ export class Page {
             glBufferData: (target, size, at, usage) => (at ? gl().bufferData(target, new Uint8Array(memory(), at, size), usage) : gl().bufferData(target, size, usage)),
             glBufferSubData: (target, offset, size, at) => gl().bufferSubData(target, offset, new Uint8Array(memory()), at, size),
             glGenVertexArrays: (count, at) => make(count, at, () => gl().createVertexArray()),
+            glDeleteVertexArrays: (count, at) => drop(count, at, (array) => gl().deleteVertexArray(array)),
             glBindVertexArray: (array) => gl().bindVertexArray(of(array)),
             glEnableVertexAttribArray: (index) => gl().enableVertexAttribArray(index),
             glVertexAttribPointer: (index, size, kind, normalized, stride, offset) => gl().vertexAttribPointer(index, size, kind, normalized !== 0, stride, offset),
@@ -1302,18 +1313,19 @@ export class Page {
             },
             glCompileShader: (shader) => gl().compileShader(of(shader)),
             glGetShaderiv: (shader, name, at) => (ints(at, 1)[0] = Number(gl().getShaderParameter(of(shader), name))),
-            glDeleteShader: (shader) => gl().deleteShader(of(shader)),
+            glDeleteShader: (shader) => del(shader, (s) => gl().deleteShader(s)),
             glCreateProgram: () => number(gl().createProgram()),
             glAttachShader: (program, shader) => gl().attachShader(of(program), of(shader)),
             glLinkProgram: (program) => gl().linkProgram(of(program)),
             glGetProgramiv: (program, name, at) => (ints(at, 1)[0] = Number(gl().getProgramParameter(of(program), name))),
-            glDeleteProgram: (program) => gl().deleteProgram(of(program)),
+            glDeleteProgram: (program) => del(program, (p) => gl().deleteProgram(p)),
             glUseProgram: (program) => gl().useProgram(of(program)),
             glGetUniformLocation: (program, at) => {
                 const place = gl().getUniformLocation(of(program), text(at));
                 return place ? number(place) : -1;
             },
             glUniform1i: (place, value) => place >= 0 && gl().uniform1i(of(place), value),
+            glUniform4f: (place, x, y, z, w) => place >= 0 && gl().uniform4f(of(place), x, y, z, w),
         };
     }
 

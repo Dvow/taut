@@ -34,6 +34,8 @@ use std::time::Duration;
 const HISTORY: usize = 500;
 /// An edit at more places than this re-indexes every line, not line by line.
 const MANY: usize = 64;
+/// Maximum incremental edits queued before [`CodeEditor::edits_overflowed`] is flagged.
+const MAX_PENDING_EDITS: usize = 1024;
 /// How many lines away a matching bracket is searched for.
 const PAIRED_WITHIN: usize = 2000;
 /// Line-end state: inside a block comment.
@@ -679,6 +681,9 @@ pub struct CodeEditor {
     /// Incremental edits queued since the last [`CodeEditor::take_edits`] call (bounded so apps
     /// that never drain edits do not accumulate memory).
     pending_edits: Vec<CodeEdit>,
+    /// Whether edits were dropped since the last [`CodeEditor::take_edits`] or
+    /// [`CodeEditor::set_text`] call because `pending_edits` reached `MAX_PENDING_EDITS`.
+    edits_overflowed: bool,
     /// Last painted window-coordinate rectangle of the primary cursor (`Rect::EMPTY` if off-screen).
     cursor_rect: Rect,
 }
@@ -751,6 +756,7 @@ impl CodeEditor {
             ghost: None,
             gutter_marks: Vec::new(),
             pending_edits: Vec::new(),
+            edits_overflowed: false,
             cursor_rect: Rect::EMPTY,
         };
         code.index();
@@ -775,9 +781,19 @@ impl CodeEditor {
         self.version
     }
     /// Drains all incremental text edits recorded since the last call, in application order,
-    /// ready to forward to LSP `textDocument/didChange`.
+    /// ready to forward to LSP `textDocument/didChange`. Also resets [`edits_overflowed`](Self::edits_overflowed)
+    /// to `false`; check [`edits_overflowed`](Self::edits_overflowed) before draining to know
+    /// whether a full-document resync is needed.
     pub fn take_edits(&mut self) -> Vec<CodeEdit> {
+        self.edits_overflowed = false;
         std::mem::take(&mut self.pending_edits)
+    }
+    /// Returns `true` if incremental edits were dropped since the last [`take_edits`](Self::take_edits)
+    /// or [`set_text`](Self::set_text) call because the pending queue exceeded its capacity.
+    /// When `true`, an LSP client should send a full-document sync instead of relying on
+    /// [`take_edits`](Self::take_edits).
+    pub fn edits_overflowed(&self) -> bool {
+        self.edits_overflowed
     }
     /// Replaces UTF-8 byte `range` with `text` as a single undoable edit, keeping cursors and
     /// selections in sync. Out-of-bounds or mid-character offsets clamp down to valid boundaries.
@@ -880,6 +896,7 @@ impl CodeEditor {
         (self.sels, self.undone, self.version, self.hovered_diag) = (vec![Sel::at(0)], 0, self.version + 1, None);
         self.changes.clear();
         self.pending_edits.clear();
+        self.edits_overflowed = false;
         self.cursor_rect = Rect::EMPTY;
         self.index();
     }
@@ -1575,9 +1592,11 @@ impl CodeEditor {
         self.flat.take();
         let many = edits.len() > MANY;
         for (range, with) in edits.iter().rev() {
-            if self.pending_edits.len() < 1024 {
+            if !self.edits_overflowed && self.pending_edits.len() < MAX_PENDING_EDITS {
                 let (start, end) = (self.rope.byte_to_line_col(range.start), self.rope.byte_to_line_col(range.end));
                 self.pending_edits.push(CodeEdit { range: range.clone(), start, end, text: with.clone() });
+            } else {
+                self.edits_overflowed = true;
             }
             let first = self.rope.byte_to_line(range.start);
             let old_last = self.rope.byte_to_line(range.end);
@@ -3679,5 +3698,71 @@ mod tests {
         code.reveal = false;
         ui.run(&mut |ui| _ = ui.code_editor(&mut code, "Source"));
         assert_eq!(code.cursor_rect(), Rect::EMPTY, "off-screen cursor must report Rect::EMPTY");
+    }
+
+    #[test]
+    fn pending_edits_overflow_flag_tracks_cap_and_resets_on_take_and_set_text() {
+        let mut code = CodeEditor::new("", &Syntax::PLAIN);
+        assert!(!code.edits_overflowed());
+
+        // Exactly MAX_PENDING_EDITS (1,024) single edits fit without overflowing.
+        for _ in 0..MAX_PENDING_EDITS {
+            let end = code.len_bytes();
+            code.replace_range(end..end, "a");
+        }
+        assert!(!code.edits_overflowed(), "exactly {MAX_PENDING_EDITS} edits must not overflow");
+        assert_eq!(code.pending_edits.len(), MAX_PENDING_EDITS);
+
+        // Edit #1,025 (and any further edits) overflows; pending_edits stays capped at 1,024.
+        let end = code.len_bytes();
+        code.replace_range(end..end, "b");
+        assert!(code.edits_overflowed(), "edit #{} must flag overflow", MAX_PENDING_EDITS + 1);
+        assert_eq!(code.pending_edits.len(), MAX_PENDING_EDITS);
+        let end = code.len_bytes();
+        code.replace_range(end..end, "c");
+        assert!(code.edits_overflowed());
+        assert_eq!(code.pending_edits.len(), MAX_PENDING_EDITS);
+
+        // take_edits drains the 1,024 recorded edits and resets edits_overflowed to false.
+        let drained = code.take_edits();
+        assert_eq!(drained.len(), MAX_PENDING_EDITS);
+        assert!(!code.edits_overflowed());
+        assert!(code.take_edits().is_empty());
+
+        // Subsequent edits after draining are recorded cleanly without overflow.
+        code.replace_range(0..1, "Z");
+        assert!(!code.edits_overflowed());
+        let next = code.take_edits();
+        assert_eq!(next.len(), 1);
+        assert_eq!((next[0].range.clone(), next[0].text.as_str()), (0..1, "Z"));
+
+        // Large batch apply_edits (> MAX_PENDING_EDITS) flags overflow and caps queued edits.
+        let batch_len = MAX_PENDING_EDITS + 25;
+        code.set_text("x".repeat(batch_len));
+        assert!(!code.edits_overflowed());
+        let batch: Vec<(Range<usize>, String)> = (0..batch_len).map(|i| (i..i + 1, "y".into())).collect();
+        code.apply_edits(&batch);
+        assert!(code.edits_overflowed());
+        assert_eq!(code.text().len(), batch_len);
+        assert!(code.text().bytes().all(|b| b == b'y'));
+        let drained_batch = code.take_edits();
+        assert_eq!(drained_batch.len(), MAX_PENDING_EDITS);
+        assert!(!code.edits_overflowed());
+
+        // set_text clears overflow state and pending_edits.
+        let batch2: Vec<(Range<usize>, String)> = (0..batch_len).map(|i| (i..i + 1, "z".into())).collect();
+        code.apply_edits(&batch2);
+        assert!(code.edits_overflowed());
+        code.set_text("fresh");
+        assert!(!code.edits_overflowed());
+        assert!(code.take_edits().is_empty());
+
+        // Subsequent edits after set_text are recorded cleanly.
+        code.replace_range(5..5, "!");
+        assert!(!code.edits_overflowed());
+        let after_reset = code.take_edits();
+        assert_eq!(after_reset.len(), 1);
+        assert_eq!(after_reset[0].text, "!");
+        assert_eq!(code.text(), "fresh!");
     }
 }

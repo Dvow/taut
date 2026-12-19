@@ -234,7 +234,7 @@ pub(crate) const USAGE_SAMPLED: u32 = 0x4;
 #[cfg(all(feature = "gpu", not(target_vendor = "apple"), any(feature = "gpu-draw", all(windows, feature = "hdr"))))]
 pub(crate) const SAMPLED: u32 = 1;
 
-#[cfg(all(feature = "gpu", any(windows, all(feature = "gpu-draw", unix, not(any(target_vendor = "apple", target_os = "android"))))))]
+#[cfg(all(feature = "gpu", not(target_vendor = "apple"), any(windows, feature = "gpu-draw")))]
 structures! {
     VkImageCopy { source_layers: [u32; 4], source_offset: [i32; 3], destination_layers: [u32; 4], destination_offset: [i32; 3], extent: [u32; 3], }
 }

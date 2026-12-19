@@ -216,7 +216,7 @@ impl Gpu {
             self.vulkan.destroy(surface);
             return None;
         }
-        self.shows(surface, Picture::default())
+        Some(self.shows(surface, Picture::default()))
     }
 
     /// Gives a window its size (`window` pixels), and its pixels theirs (`size`, at `at` in the
@@ -228,6 +228,7 @@ impl Gpu {
             return true;
         }
         self.idle();
+        shows.upload_slot = None;
         (shows.system.at, shows.system.whole) = (at, true);
         if (shows.size != size || shows.buffer == 0) && !self.pixels(shows, size) {
             return false;
@@ -315,7 +316,7 @@ impl Gpu {
     /// Puts `place` of a block of pixels (left, top, right, bottom) into the window's pixels at
     /// the same place, as far as both reach, to be shown with the next frame.
     pub(crate) fn put(&mut self, shows: &mut Shows, block: &Block, place: [i32; 4]) {
-        let Some(place) = block.cut(place, shows.size).filter(|_| !shows.pixels.is_null() && self.wait(shows)) else { return };
+        let Some(place) = block.cut(place, shows.size).filter(|_| !shows.pixels.is_null() && self.wait_uploads(shows)) else { return };
         let wide = shows.size[0] as usize;
         for (row, from) in block.rows(place) {
             // SAFETY: the pixels are mapped, `wide` by `high`, and the place lies inside them
@@ -333,7 +334,7 @@ impl Gpu {
     pub(crate) fn show(&mut self, shows: &mut Shows, background: u32, again: bool) {
         let fresh_background = std::mem::replace(&mut shows.system.background, background) != background;
         shows.system.whole |= again || fresh_background;
-        if shows.system.changed.is_empty() && !shows.system.whole || !self.wait(shows) {
+        if shows.system.changed.is_empty() && !shows.system.whole || self.lost {
             return;
         }
         #[cfg(test)]
@@ -343,6 +344,9 @@ impl Gpu {
         }
         if shows.remake && !self.chain(shows) {
             self.lost |= !shows.system.gone;
+            return;
+        }
+        if self.advance().is_none() {
             return;
         }
         let Some(at) = self.acquire(shows) else { return };
@@ -376,9 +380,11 @@ impl Gpu {
     /// while new), the background is cleared in where the picture leaves room, and the picture
     /// blitted in. Says whether it was given to the queue; if not, the device is lost.
     fn record(&mut self, shows: &mut Shows, at: usize) -> bool {
-        let (calls, commands, image) = (&self.system.calls, shows.commands, shows.images[at].image);
-        self.begin(shows);
+        if !self.begin_current() {
+            return false;
+        }
         self.fill_picture(shows);
+        let (calls, on, commands, image) = (&self.system.calls, &self.calls, self.commands(), shows.images[at].image);
         let to_blit = barrier(image, LAYOUT_UNDEFINED, LAYOUT_TRANSFER_DESTINATION, 0, ACCESS_TRANSFER_WRITE);
         // (The clear and the blit both write the image: the blit waits for the clear.)
         let cleared = barrier(image, LAYOUT_TRANSFER_DESTINATION, LAYOUT_TRANSFER_DESTINATION, ACCESS_TRANSFER_WRITE, ACCESS_TRANSFER_WRITE);
@@ -392,7 +398,6 @@ impl Gpu {
             destination_layers: LAYER,
             destination_offsets: [[left, top, 0], [left + shown[0], top + shown[1], 1]],
         };
-        let on = &self.calls;
         // SAFETY: Vulkan's documented calls; the commands are being recorded, the picture is laid
         // out to be copied from (see `fill_picture`), the image to be written; the blit lies
         // inside both (`shown`).
@@ -439,6 +444,7 @@ impl Gpu {
     /// `ANativeWindow` goes.)
     pub(crate) fn forget(&mut self, mut shows: Shows) {
         self.idle();
+        shows.upload_slot = None;
         self.unpicture(&mut shows);
         self.let_go(shows);
     }
@@ -448,27 +454,36 @@ impl Gpu {
     /// is made the first time. Says whether it could: if not, the CPU is to.
     #[cfg(feature = "gpu-draw")]
     pub(crate) fn draw(&mut self, shows: &mut Shows, list: &crate::gpu_draw::DrawList, place: [i32; 4]) -> bool {
-        if shows.pixels.is_null() || !self.wait(shows) {
+        if shows.pixels.is_null() || self.lost {
             return false;
         }
+        let Some(slot) = self.advance() else { return false };
         let mut made = self.pipeline.take().unwrap_or_else(|| self.drawer());
-        let drawn = made.as_mut().is_some_and(|pipeline| pipeline.ready_frames(list) && self.draw_with(shows, pipeline, list, place));
+        let drawn = made.as_mut().is_some_and(|pipeline| {
+            pipeline.use_slot(slot);
+            pipeline.ready_frames(list) && self.draw_with(shows, pipeline, list, place)
+        });
         self.pipeline = Some(made);
+        #[cfg(feature = "video")]
+        let drawn = drawn && (list.frames.is_empty() || self.wait_slot(slot));
         if drawn {
             shows.system.changed.push(place);
         }
         drawn
     }
 
-    /// Records and runs the paint drawn by `pipeline`, as `draw` says, and waits for it. A
-    /// failure loses the device: the window's picture and pixels no longer agree.
+    /// Records and runs the paint drawn by `pipeline`, as `draw` says, without waiting (the ring
+    /// slot's fence guards reuse). A failure loses the device: the window's picture and pixels no
+    /// longer agree.
     #[cfg(feature = "gpu-draw")]
     fn draw_with(&mut self, shows: &mut Shows, pipeline: &mut crate::gpu_draw_vulkan::Pipeline, list: &crate::gpu_draw::DrawList, place: [i32; 4]) -> bool {
-        self.begin(shows);
+        if !self.begin_current() {
+            return false;
+        }
         self.fill_picture(shows);
         let was = crate::gpu_draw_vulkan::Was { layout: LAYOUT_TRANSFER_SOURCE, access: ACCESS_TRANSFER_READ, stage: STAGE_TRANSFER };
-        let recorded = pipeline.record(shows.commands, shows.system.image, shows.size, list, place, was, LAYOUT_TRANSFER_SOURCE);
-        self.run(shows, recorded)
+        let recorded = pipeline.record(self.commands(), shows.system.image, shows.size, list, place, was, LAYOUT_TRANSFER_SOURCE);
+        self.run(recorded)
     }
 
     /// Tests: the places the last frame named, in the pixels.

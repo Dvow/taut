@@ -35,6 +35,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn glGetError() -> c_uint;
     fn glGetIntegerv(name: c_uint, into: *mut c_int);
+    fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+    fn glClear(mask: c_uint);
     fn glEnable(what: c_uint);
     fn glDisable(what: c_uint);
     fn glBlendFuncSeparate(color_from: c_uint, color_to: c_uint, alpha_from: c_uint, alpha_to: c_uint);
@@ -42,12 +44,15 @@ unsafe extern "C" {
     fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glActiveTexture(unit: c_uint);
     fn glGenTextures(count: c_int, into: *mut c_uint);
+    fn glDeleteTextures(count: c_int, textures: *const c_uint);
     fn glBindTexture(target: c_uint, texture: c_uint);
     fn glTexParameteri(target: c_uint, name: c_uint, value: c_int);
     fn glTexImage2D(target: c_uint, level: c_int, inner: c_int, width: c_int, height: c_int, border: c_int, format: c_uint, kind: c_uint, pixels: *const c_void);
     fn glTexSubImage2D(target: c_uint, level: c_int, x: c_int, y: c_int, width: c_int, height: c_int, format: c_uint, kind: c_uint, pixels: *const c_void);
+    fn glCopyTexSubImage2D(target: c_uint, level: c_int, xoff: c_int, yoff: c_int, x: c_int, y: c_int, width: c_int, height: c_int);
     fn glPixelStorei(name: c_uint, value: c_int);
     fn glGenFramebuffers(count: c_int, into: *mut c_uint);
+    fn glDeleteFramebuffers(count: c_int, frames: *const c_uint);
     fn glBindFramebuffer(target: c_uint, frame: c_uint);
     fn glFramebufferTexture2D(target: c_uint, attachment: c_uint, texture_target: c_uint, texture: c_uint, level: c_int);
     fn glCheckFramebufferStatus(target: c_uint) -> c_uint;
@@ -56,6 +61,7 @@ unsafe extern "C" {
     fn glBufferData(target: c_uint, size: isize, data: *const c_void, usage: c_uint);
     fn glBufferSubData(target: c_uint, offset: isize, size: isize, data: *const c_void);
     fn glGenVertexArrays(count: c_int, into: *mut c_uint);
+    fn glDeleteVertexArrays(count: c_int, arrays: *const c_uint);
     fn glBindVertexArray(array: c_uint);
     fn glEnableVertexAttribArray(index: c_uint);
     fn glVertexAttribPointer(index: c_uint, size: c_int, kind: c_uint, normalized: u8, stride: c_int, offset: *const c_void);
@@ -75,6 +81,7 @@ unsafe extern "C" {
     fn glUseProgram(program: c_uint);
     fn glGetUniformLocation(program: c_uint, name: *const c_char) -> c_int;
     fn glUniform1i(location: c_int, value: c_int);
+    fn glUniform4f(location: c_int, x: f32, y: f32, z: f32, w: f32);
 }
 
 // From OpenGL ES 3's header (gl3.h).
@@ -288,6 +295,10 @@ impl Gpu {
 impl Drop for Gpu {
     /// The 2D canvas shows the page again.
     fn drop(&mut self) {
+        #[cfg(feature = "gpu-draw")]
+        {
+            self.pipeline = None;
+        }
         close();
     }
 }
@@ -362,6 +373,8 @@ fn found(name: &CStr) -> *const c_void {
     by_name!(
         glGetError,
         glGetIntegerv,
+        glClearColor,
+        glClear,
         glEnable,
         glDisable,
         glBlendFuncSeparate,
@@ -369,12 +382,15 @@ fn found(name: &CStr) -> *const c_void {
         glScissor,
         glActiveTexture,
         glGenTextures,
+        glDeleteTextures,
         glBindTexture,
         glTexParameteri,
         glTexImage2D,
         glTexSubImage2D,
+        glCopyTexSubImage2D,
         glPixelStorei,
         glGenFramebuffers,
+        glDeleteFramebuffers,
         glBindFramebuffer,
         glFramebufferTexture2D,
         glCheckFramebufferStatus,
@@ -383,10 +399,12 @@ fn found(name: &CStr) -> *const c_void {
         glBufferData,
         glBufferSubData,
         glGenVertexArrays,
+        glDeleteVertexArrays,
         glBindVertexArray,
         glEnableVertexAttribArray,
         glVertexAttribPointer,
         glVertexAttribDivisor,
+        glDrawArrays,
         glDrawArraysInstanced,
         glCreateShader,
         glShaderSource,
@@ -400,6 +418,7 @@ fn found(name: &CStr) -> *const c_void {
         glDeleteProgram,
         glUseProgram,
         glGetUniformLocation,
-        glUniform1i
+        glUniform1i,
+        glUniform4f
     )
 }

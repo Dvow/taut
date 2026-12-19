@@ -95,6 +95,59 @@ impl<'a> Canvas<'a> {
     pub(crate) fn is_recording(&self) -> bool {
         self.list.is_some()
     }
+    /// Current GPU offscreen opacity layer nesting depth (`0` on the window target or CPU).
+    #[cfg(feature = "gpu-draw")]
+    #[inline]
+    pub(crate) fn gpu_layer_depth(&self) -> u8 {
+        self.list.as_deref().map_or(0, |list| list.layer_depth())
+    }
+    /// Begins a pooled GPU offscreen opacity layer covering the clipped window pixels of `area`.
+    /// Returns the clamped pixel rect `part` if pushed, or `None` if not recording, empty, or at
+    /// `MAX_LAYERS`.
+    #[cfg(feature = "gpu-draw")]
+    pub(crate) fn push_gpu_layer(&mut self, area: Rect) -> Option<[i32; 4]> {
+        let part = self.within_clip(self.pixels_of(area));
+        let part = [part[0].max(0), part[1].max(0), part[2].min(self.width), part[3].min(self.height)];
+        if part[0] >= part[2] || part[1] >= part[3] {
+            return None;
+        }
+        self.list.as_deref_mut()?.push_layer(part).then_some(part)
+    }
+    /// Ends the current GPU offscreen opacity layer and composites `part` multiplied by `opacity`.
+    #[cfg(feature = "gpu-draw")]
+    #[inline]
+    pub(crate) fn pop_gpu_layer(&mut self, part: [i32; 4], opacity: f32) {
+        if let Some(list) = self.list.as_deref_mut() {
+            list.pop_layer(part, opacity);
+        }
+    }
+    /// Captures and blurs `area` (clamped to window bounds) on the GPU via Dual Kawase blur of
+    /// `r_px` pixels. Returns `false` if not recording, inside an opacity layer, or empty.
+    #[cfg(feature = "gpu-draw")]
+    pub(crate) fn gpu_blur_backdrop(&mut self, area: [i32; 4], r_px: u16) -> bool {
+        let capture = [area[0].max(0), area[1].max(0), area[2].min(self.width), area[3].min(self.height)];
+        if capture[0] >= capture[2] || capture[1] >= capture[3] {
+            return false;
+        }
+        let Some(list) = self.list.as_deref_mut() else { return false };
+        if list.layer_depth() != 0 {
+            return false;
+        }
+        list.blur_backdrop(capture, r_px);
+        true
+    }
+    /// Composites the GPU-blurred `capture` region onto the active target over `r` (units) with
+    /// rounded-corner `radius` (units), clipped to the current canvas clip.
+    #[cfg(feature = "gpu-draw")]
+    pub(crate) fn gpu_composite_blur(&mut self, capture: [i32; 4], r: Rect, radius: f32) {
+        let capture = [capture[0].max(0), capture[1].max(0), capture[2].min(self.width), capture[3].min(self.height)];
+        let rect = self.backdrop_rect(r).map(|side| side as f32);
+        let rad = (radius * self.scale).min((rect[2] - rect[0]) * 0.5).min((rect[3] - rect[1]) * 0.5).max(0.0);
+        let clip = self.clip;
+        if let Some(list) = self.list.as_deref_mut() {
+            list.composite_blur(capture, rect, rad, clip);
+        }
+    }
     /// What drawing is recorded into for the GPU, if it is.
     #[cfg(all(windows, feature = "gpu-draw"))]
     #[inline]

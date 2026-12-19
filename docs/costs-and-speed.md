@@ -74,7 +74,7 @@ dialog are compiled in only when called. What calls can't reveal is a feature, o
   AT-SPI, since which is needed is known only at run time.
 
 Same window, same profile (Windows, 2026-12-19, `rustc 1.100.1`, `benchmarks/run.ps1`): taut
-0.6.2 366.5 KB (0 third-party crates); Dioxus 0.7.10 (WebView2) 2.8 MB,
+0.7.0 366.5 KB (0 third-party crates); Dioxus 0.7.10 (WebView2) 2.8 MB,
 356 crates; Tauri 2.13.1 (WebView2, embedded HTML) 2.9 MB, 277 crates; iced 0.14.0 (wgpu, tiny-skia)
 5.4 MB, 202 crates; GPUI 0.3.0 (Direct3D 11, AccessKit) 6.2 MB, 334 crates; egui 0.38.1 (eframe,
 wgpu, glow, AccessKit) 7.6 MB, 228 crates; Slint 1.19.1 (femtovg, software, AccessKit) 7.8 MB, 325
@@ -211,18 +211,32 @@ math:
 | 3840×2160 | 99,161 | 149,094 | 4,504 | 7,306 | 4,357 | 5,927 |
 | Frame, 3840×2160 | 110 ms | 159 ms | 16 ms | 20 ms | 16 ms | 18 ms |
 
+4K (`3840×2160`) with `v0.7.0` native GPU offscreen layers, Dual-Kawase `backdrop_blur`, and
+background-independent Windows ClearType glyph caching (Windows 11, RTX 2080 Ti, 2026-12-19,
+`cargo test --release --lib --features gpu-draw -- gpu_4k_live_frosted_overlay_and_scrolling_benchmark --ignored --nocapture`,
+108 rounded cards × 2 GDI labels, 60 frames after 12 warmup frames, 0 steady uploads, 0 CPU
+patches):
+
+| 4K (`3840×2160`) workload | Direct3D 11 CPU (µs) | Direct3D 11 GPU+sync (µs) | CPU (GDI, µs) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Scrolling cards (steady bg) | 585 | 1,482 | 5,074 | 3.4× |
+| All-changed animated card bg | 505 | 1,312 | 5,258 | 4.0× |
+| Live-moving frosted `backdrop_blur(12)` + `opacity(0.85)` over scroll | 796 | 1,132 | 9,034 | 8.0× |
+
 - Where the CPU fills or blends many pixels (large windows, scrolling), drawing on the GPU takes
   a fifth to a twelfth of the CPU time; with gradients and shapes, 13 to 22 times less.
   For small changes it costs what showing costs: a present.
 - `Auto` therefore draws parts of 65,536 pixels or more (256×256) on the GPU, smaller ones on the
   CPU: below that both cost about a present.
-- 4K, all changed: the cards' colours change every frame, so each label's run is drawn by GDI
-  again on its new colour; that is most of the 33–48 ms.
-- A see-through panel of 24 lines fading over a page of cards (Windows, CPU time a frame,
-  2026-11-25), before and after its layer was kept: 1280×800 CPU 7.4 → 6.1 ms, Direct3D 11
-  drawing 11.7 → 5.3 ms, OpenGL drawing 12.9 → 6.9 ms; 2560×1440 CPU 12.9 → 11.4 ms, Direct3D 11
-  18.5 → 10.0 ms, OpenGL 20.6 → 11.0 ms. Where the page under it changes too, no change.
-- Direct3D 12 and Vulkan wait for each part they draw before the next; Direct3D 11 does not.
+- 4K animated card backgrounds: since `v0.7.0`, Windows ClearType glyph caching detects
+  animating/fading backgrounds and switches to a shared full-range `(face, px, dark)` coverage
+  atlas with zero steady uploads—cutting 4K all-changed CPU time from 33–48 ms down to 0.50 ms.
+- Live-moving `El::opacity` layers (up to 4 deep) and `El::backdrop_blur` panels render natively
+  on the GPU via pooled offscreen targets and 2-pass/4-pass Dual-Kawase blur across Direct3D 11,
+  Direct3D 12, Vulkan, OpenGL 3.3 / ES 3.0 / WebGL2, and Metal—keeping a moving 960×540 frosted
+  command palette + translucent card over scrolling 4K text at 0.80 ms CPU / 1.13 ms GPU+sync.
+- Direct3D 12 and Vulkan (Windows, Linux X11/Wayland, and Android) pipeline two frames in flight
+  with double-buffered command buffers, upload slots, and fences.
 - A shape is drawn in bands of 16 rows, each pixel visiting the edges of its band; one with
   more than 256 edges in a band stays on the CPU. Blur (SVG filters only) stays on the CPU: a
   drawing is drawn once and kept, so the GPU would gain nothing a frame.
@@ -280,7 +294,7 @@ move in ns:
 
 | Virtualized list (10,000 rows) | Ends at | Hover (µs) | Click (µs) | Whole redraw (µs) | Quiet move (ns) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **taut 0.6.2** (`rows`) | pixels | 9.6 | 10.2 | 188.6 | 1.8 |
+| **taut 0.7.0** (`rows`) | pixels | 8.4 | 8.9 | 174.8 | 2.5 |
 | Dear ImGui 0.12.0 (`ListClipper`) | GPU triangles | 17.0 | 17.2 | 17.0 | 17,000 |
 | Slint 1.19.1 (`ListView`) | pixels | 128.5 | 215.4 | 652.2 | 5,363 |
 | GPUI 0.3.0 (`uniform_list`) | GPU scene | 236.0 | 268.8 | 264.4 | 1,211 |
@@ -288,7 +302,7 @@ move in ns:
 
 | Plain scroll column (10,000 rows) | Ends at | Hover (µs) | Click (µs) | Whole redraw (µs) | Quiet move (ns) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **taut 0.6.2** | pixels | 776 | 1,155 | 1,023 | 1.7 |
+| **taut 0.7.0** | pixels | 783 | 1,185 | 1,164 | 3.2 |
 | Dear ImGui 0.12.0 | GPU triangles | 1,719 | 1,713 | 2,214 | 1,711,800 |
 | iced 0.14.0 | pixels | 5,045 | 13,542 | 18,741 | 2,289,150 |
 | egui 0.38.1 | GPU triangles | 65,612 | 63,494 | 66,496 | 61,489,100 |

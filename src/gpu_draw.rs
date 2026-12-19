@@ -56,9 +56,26 @@ const BAND: i32 = 16;
 /// more, and the CPU draws it into a patch.
 pub(crate) const MOST_EDGES: usize = 256;
 
+/// Maximum nesting depth of GPU offscreen opacity layers (`Op::PushLayer` / `Op::PopLayer`).
+pub(crate) const MAX_LAYERS: usize = 4;
+
 /// How many quads back a run of text looks for the solid colour it lies on.
 #[cfg(windows)]
 const LOOKED_BACK: usize = 512;
+
+/// Maximum distinct solid backgrounds cached per `(Face, px, ink)` before falling back to
+/// background-agnostic ClearType glyph caching (`under = None`).
+#[cfg(windows)]
+const MAX_SOLID_BGS: usize = 8;
+/// Maximum `(Face, px, ink)` style trackers retained in `DrawList::bg_trackers`.
+#[cfg(windows)]
+const MAX_BG_TRACKERS: usize = 64;
+/// Frame window over which repeated background churn triggers fallback to `under = None`.
+#[cfg(windows)]
+const CHURN_WINDOW: u32 = 4;
+/// Number of distinct new-background frames within `CHURN_WINDOW` that marks a style as churning.
+#[cfg(windows)]
+const CHURN_THRESHOLD: u8 = 2;
 
 /// The side of the two textures quads read: kept glyphs and runs; this part's patches and
 /// pictures.
@@ -150,12 +167,74 @@ pub(crate) struct AsciiFont {
     pub(crate) glyphs: [[i32; 3]; 95],
 }
 
+/// One step in a multi-pass GPU draw (offscreen `El::opacity` layers and `El::backdrop_blur`).
+/// Unused when `DrawList::has_passes` is `false` so normal frames keep the single-draw fast path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Op {
+    /// Draws `quads[start..end]` into the currently active render target (window or layer).
+    Quads { start: u32, end: u32 },
+    /// Clears `part` in pooled offscreen layer `depth` (0..MAX_LAYERS) to transparent black
+    /// and makes it the active render target.
+    PushLayer { depth: u8, part: [i32; 4] },
+    /// Composites pooled offscreen layer `depth` over `part` onto the parent target (window
+    /// if `depth == 0`, else layer `depth - 1`) multiplied by `opacity` (`0.0..=1.0`).
+    PopLayer { depth: u8, part: [i32; 4], opacity: f32 },
+    /// Captures `capture` (clamped window pixels) from the active target and runs Dual Kawase
+    /// blur (`r_px` logical*scale radius in pixels) into the half-res pooled blur texture.
+    BlurBackdrop { capture: [i32; 4], r_px: u16 },
+    /// Final Kawase upsample + rounded-rectangle SDF AA composite from the half-res blur
+    /// texture onto the active target over `rect` (`[l, t, r, b]` in window pixels) with
+    /// corner `radius` (pixels), clipped to `clip`.
+    CompositeBlur { capture: [i32; 4], rect: [f32; 4], radius: f32, clip: [i32; 4] },
+}
+
 /// One entry checked by `solid_under`: either a single quad or a whole text line's box.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 enum Cover {
     Quad(usize),
     Box([f32; 4]),
+}
+
+/// Per-`(Face, px, ink)` solid-background tracker for Windows ClearType glyph caching: caps
+/// distinct solid backgrounds at `MAX_SOLID_BGS` and detects animated background churn across
+/// frames so transitioning colors fall back to background-agnostic `RUN` blending (`None`).
+#[cfg(windows)]
+struct GlyphBgTracker {
+    key: (crate::text::Face, i32, Color),
+    bgs: [u32; MAX_SOLID_BGS],
+    count: u8,
+    last_new_frame: u32,
+    last_bg: u32,
+    churn_hits: u8,
+}
+
+#[cfg(windows)]
+impl GlyphBgTracker {
+    /// Returns whether `rgb` should be cached as a solid ClearType background on `frame_gen`.
+    fn accept(&mut self, rgb: u32, frame_gen: u32, cache_tight: bool) -> bool {
+        let n = self.count as usize;
+        if self.bgs[..n].contains(&rgb) {
+            return true;
+        }
+        if cache_tight || n >= MAX_SOLID_BGS {
+            return false;
+        }
+        let dt = frame_gen.wrapping_sub(self.last_new_frame);
+        if frame_gen != self.last_new_frame && rgb != self.last_bg {
+            self.churn_hits = if dt <= CHURN_WINDOW { self.churn_hits.saturating_add(1) } else { 1 };
+            (self.last_new_frame, self.last_bg) = (frame_gen, rgb);
+        } else if rgb == self.last_bg && dt > CHURN_WINDOW {
+            (self.last_new_frame, self.churn_hits) = (frame_gen, 0);
+        }
+        if self.churn_hits >= CHURN_THRESHOLD {
+            return false;
+        }
+        self.bgs[n] = rgb;
+        self.count += 1;
+        self.last_bg = rgb;
+        true
+    }
 }
 
 /// A paint recorded for the GPU: its quads, and the texels they need put in first. Kept by a
@@ -165,6 +244,13 @@ pub(crate) struct DrawList {
     pub(crate) quads: Vec<Quad>,
     pub(crate) uploads: Vec<Upload>,
     pub(crate) staging: Vec<u32>,
+    /// Multi-pass command list for offscreen opacity layers and Dual Kawase backdrop blurs.
+    pub(crate) ops: Vec<Op>,
+    /// Whether this draw uses multi-pass ops (`PushLayer` / `BlurBackdrop`). When `false`,
+    /// backends execute the single-pass `quads` fast path directly.
+    pub(crate) has_passes: bool,
+    layer_depth: u8,
+    op_quad_start: u32,
     /// What was put in the cache texture, by key: left, top, width, height.
     cache: HashMap<u64, [i32; 4]>,
     cache_room: Shelves,
@@ -173,6 +259,16 @@ pub(crate) struct DrawList {
     /// Quads and text-line boxes checked by `solid_under`, kept O(lines) instead of O(glyphs).
     #[cfg(windows)]
     covers: Vec<Cover>,
+    /// `covers.len()` floor for each active offscreen layer so `solid_under` never reads through
+    /// a transparent layer into the parent target's opaque fills.
+    #[cfg(windows)]
+    covers_base: Vec<usize>,
+    /// Monotonic draw counter incremented in `begin()` for ClearType background churn detection.
+    #[cfg(windows)]
+    frame_gen: u32,
+    /// Bounded per-`(Face, px, ink)` solid-background churn trackers (cleared on `reset_cache`).
+    #[cfg(windows)]
+    bg_trackers: Vec<GlyphBgTracker>,
     /// Cached printable-ASCII GDI metrics per `(HFONT, Face, px)` (bounded to 32 entries).
     #[cfg(windows)]
     ascii_fonts: Vec<AsciiFont>,
@@ -259,14 +355,96 @@ impl DrawList {
     #[inline]
     pub(crate) fn begin(&mut self, size: [i32; 2]) {
         (self.size, self.failed, self.patch_room) = (size.map(|side| side as f32), false, Shelves::default());
+        (self.has_passes, self.layer_depth, self.op_quad_start) = (false, 0, 0);
         self.quads.clear();
         self.uploads.clear();
         self.staging.clear();
+        self.ops.clear();
         self.patch_cache.clear();
         #[cfg(windows)]
-        self.covers.clear();
+        {
+            self.covers.clear();
+            self.covers_base.clear();
+            self.frame_gen = self.frame_gen.wrapping_add(1);
+        }
         #[cfg(all(feature = "video", not(target_family = "wasm")))]
         self.frames.clear();
+    }
+
+    /// Flushes quads recorded since `op_quad_start` into `ops` as a single `Op::Quads`.
+    #[inline]
+    fn flush_quads(&mut self) {
+        let end = self.quads.len() as u32;
+        if end > self.op_quad_start {
+            self.ops.push(Op::Quads { start: self.op_quad_start, end });
+            self.op_quad_start = end;
+        }
+    }
+
+    /// Current nesting depth of active GPU offscreen opacity layers (`0..=MAX_LAYERS`).
+    #[inline]
+    pub(crate) fn layer_depth(&self) -> u8 {
+        self.layer_depth
+    }
+
+    /// Begins a pooled GPU offscreen opacity layer over `part` (clipped window pixels), returning
+    /// `false` if already at `MAX_LAYERS`.
+    pub(crate) fn push_layer(&mut self, part: [i32; 4]) -> bool {
+        if self.layer_depth as usize >= MAX_LAYERS {
+            return false;
+        }
+        self.flush_quads();
+        self.has_passes = true;
+        self.ops.push(Op::PushLayer { depth: self.layer_depth, part });
+        self.layer_depth += 1;
+        #[cfg(windows)]
+        self.covers_base.push(self.covers.len());
+        true
+    }
+
+    /// Ends the current GPU offscreen opacity layer and composites `part` onto its parent target
+    /// multiplied by `opacity` (`0.0..=1.0`).
+    pub(crate) fn pop_layer(&mut self, part: [i32; 4], opacity: f32) {
+        debug_assert!(self.layer_depth > 0);
+        self.flush_quads();
+        self.layer_depth -= 1;
+        self.ops.push(Op::PopLayer { depth: self.layer_depth, part, opacity });
+        #[cfg(windows)]
+        {
+            let base = self.covers_base.pop().unwrap_or(0);
+            self.covers.truncate(base);
+            self.cover_box(part);
+        }
+    }
+
+    /// Captures `capture` (clamped window pixels) from the active target and runs Dual Kawase
+    /// blur of radius `r_px` pixels into the pooled half-res blur target.
+    pub(crate) fn blur_backdrop(&mut self, capture: [i32; 4], r_px: u16) {
+        self.flush_quads();
+        self.has_passes = true;
+        self.ops.push(Op::BlurBackdrop { capture, r_px });
+    }
+
+    /// Composites the blurred `capture` region onto the active target over `rect` (`[l, t, r, b]`
+    /// in window pixels) with corner `radius` (pixels), clipped to `clip`.
+    pub(crate) fn composite_blur(&mut self, capture: [i32; 4], rect: [f32; 4], radius: f32, clip: [i32; 4]) {
+        self.flush_quads();
+        self.ops.push(Op::CompositeBlur { capture, rect, radius, clip });
+        #[cfg(windows)]
+        self.cover_box(cut(rect.map(|s| s.round() as i32), clip));
+    }
+
+    /// Visits every recorded `Op` in execution order, including any trailing quads emitted after
+    /// the last layer or blur boundary. Takes `&self` so all backends can replay without mutation.
+    #[inline]
+    pub(crate) fn for_each_op(&self, mut f: impl FnMut(Op)) {
+        for &op in &self.ops {
+            f(op);
+        }
+        let end = self.quads.len() as u32;
+        if end > self.op_quad_start {
+            f(Op::Quads { start: self.op_quad_start, end });
+        }
     }
 
     /// Whether the persistent cache texture is past 80% full (or was reset mid-frame without an
@@ -284,7 +462,10 @@ impl DrawList {
         self.cache.clear();
         self.extents.clear();
         #[cfg(windows)]
-        self.ascii_fonts.clear();
+        {
+            self.ascii_fonts.clear();
+            self.bg_trackers.clear();
+        }
         self.needs_idle = false;
     }
 
@@ -501,14 +682,14 @@ impl DrawList {
     }
 
     /// Records one non-solid bounding box for a batch of glyph quads in `covers`, merging
-    /// adjacent spans on the same row so `solid_under` stays O(lines).
+    /// adjacent spans on the same row within the active layer so `solid_under` stays O(lines).
     #[cfg(windows)]
     pub(crate) fn cover_box(&mut self, area: [i32; 4]) {
         if area[0] >= area[2] || area[1] >= area[3] {
             return;
         }
-        let box_ = area.map(|side| side as f32);
-        if let Some(Cover::Box(prev)) = self.covers.last_mut()
+        let (box_, base) = (area.map(|side| side as f32), self.covers_base.last().copied().unwrap_or(0));
+        if let Some(Cover::Box(prev)) = self.covers[base..].last_mut()
             && prev[1] == box_[1]
             && prev[3] == box_[3]
             && (prev[2] == box_[0] || box_[2] == prev[0])
@@ -517,6 +698,28 @@ impl DrawList {
             return;
         }
         self.covers.push(Cover::Box(box_));
+    }
+
+    /// Filters a `solid_under` background color for Windows ClearType glyph caching: allows up to
+    /// `MAX_SOLID_BGS` steady backgrounds per `(face, px, ink)`, falling back to `None` when the
+    /// background is churning across frames or the persistent cache texture is past 60% full.
+    #[cfg(windows)]
+    pub(crate) fn solid_glyph_under(&mut self, face: crate::text::Face, px: i32, ink: Color, under: Option<Color>) -> Option<Color> {
+        let bg = under?;
+        let (key, rgb, tight) = ((face, px, ink), bg.0 | 0xff00_0000, self.cache_room.y > SIDE * 3 / 5);
+        if let Some(tracker) = self.bg_trackers.iter_mut().find(|t| t.key == key) {
+            return tracker.accept(rgb, self.frame_gen, tight).then_some(bg);
+        }
+        if tight {
+            return None;
+        }
+        if self.bg_trackers.len() >= MAX_BG_TRACKERS {
+            self.bg_trackers.remove(0);
+        }
+        let mut bgs = [0u32; MAX_SOLID_BGS];
+        bgs[0] = rgb;
+        self.bg_trackers.push(GlyphBgTracker { key, bgs, count: 1, last_new_frame: self.frame_gen, last_bg: rgb, churn_hits: 0 });
+        Some(bg)
     }
 
     /// A run of text as `run`, but drawn by `draw` on the opaque colour `under`, and laid as it
@@ -545,13 +748,14 @@ impl DrawList {
         true
     }
 
-    /// The opaque colour all of `area` (window pixels) shows so far, if one does: the last quad
-    /// drawn over any of it, if that is a solid colour over all of it (a rectangle, or a
-    /// rounded one away from its corners). Only the last `LOOKED_BACK` entries are looked at.
+    /// The opaque colour all of `area` (window pixels) shows so far inside the active target, if
+    /// one does: the last quad drawn over any of it, if that is a solid colour over all of it (a
+    /// rectangle, or a rounded one away from its corners). Only the last `LOOKED_BACK` entries
+    /// within the active layer are looked at.
     #[cfg(windows)]
     pub(crate) fn solid_under(&self, area: [i32; 4]) -> Option<Color> {
-        let area = area.map(|side| side as f32);
-        self.covers.iter().rev().take(LOOKED_BACK).find_map(|&item| self.solid_at(item, area)).flatten()
+        let (area, base) = (area.map(|side| side as f32), self.covers_base.last().copied().unwrap_or(0));
+        self.covers[base..].iter().rev().take(LOOKED_BACK).find_map(|&item| self.solid_at(item, area)).flatten()
     }
 
     /// Checks one `covers` entry against `area`: `None` if it does not overlap (keep scanning),
@@ -1536,5 +1740,123 @@ pub(crate) mod tests {
         assert_eq!(premultiply_pixel(0xffff_0000, 128), 0x8080_0000);
         assert_eq!(premultiply_pixel(0x00ff_ffff, 255), 0);
         assert_eq!(premultiply_pixel(0xffff_8040, 255), 0xffff_8040);
+    }
+
+    #[test]
+    fn multi_pass_ops_record_layers_blurs_and_trailing_quads() {
+        let mut list = DrawList::default();
+        let clip = [0, 0, 200, 200];
+        list.begin([200, 200]);
+        assert!(!list.has_passes && list.layer_depth() == 0);
+        list.rect(crate::geom::rect(0.0, 0.0, 200.0, 200.0), Color::WHITE, 1.0, clip);
+        // Single-pass fast path: `has_passes` stays false, `for_each_op` still yields the quads.
+        let mut single = Vec::new();
+        list.for_each_op(|op| single.push(op));
+        assert!(!list.has_passes && single == [Op::Quads { start: 0, end: 1 }]);
+
+        // Push up to MAX_LAYERS nested layers; the 5th is rejected cleanly.
+        assert!(list.push_layer([10, 10, 100, 100]));
+        assert!(list.has_passes && list.layer_depth() == 1);
+        list.rect(crate::geom::rect(10.0, 10.0, 90.0, 90.0), Color::rgb(0x204080), 1.0, clip);
+        for d in 1..MAX_LAYERS {
+            assert!(list.push_layer([20, 20, 80, 80]), "layer depth {d} must push");
+        }
+        assert!(!list.push_layer([20, 20, 80, 80]), "layer past MAX_LAYERS must return false");
+        for _ in 1..MAX_LAYERS {
+            list.pop_layer([20, 20, 80, 80], 0.5);
+        }
+        list.pop_layer([10, 10, 100, 100], 0.75);
+        assert_eq!(list.layer_depth(), 0);
+
+        // Backdrop blur + shadow quad + composite + trailing quad.
+        list.blur_backdrop([0, 0, 120, 80], 12);
+        list.shadow(crate::geom::rect(12.0, 12.0, 96.0, 56.0), 8.0, 6.0, Color::BLACK, 1.0, clip);
+        list.composite_blur([0, 0, 120, 80], [12.0, 12.0, 108.0, 68.0], 8.0, clip);
+        list.rect(crate::geom::rect(12.0, 12.0, 96.0, 56.0), Color::rgba(255, 255, 255, 40), 1.0, clip);
+
+        let mut ops = Vec::new();
+        list.for_each_op(|op| ops.push(op));
+        assert_eq!(ops.first(), Some(&Op::Quads { start: 0, end: 1 }));
+        assert_eq!(ops.last(), Some(&Op::Quads { start: 3, end: 4 }));
+        assert!(ops.contains(&Op::PushLayer { depth: 0, part: [10, 10, 100, 100] }));
+        assert!(ops.contains(&Op::PopLayer { depth: 0, part: [10, 10, 100, 100], opacity: 0.75 }));
+        assert!(ops.contains(&Op::BlurBackdrop { capture: [0, 0, 120, 80], r_px: 12 }));
+        assert!(ops.contains(&Op::CompositeBlur { capture: [0, 0, 120, 80], rect: [12.0, 12.0, 108.0, 68.0], radius: 8.0, clip }));
+
+        // Next frame resets multi-pass state cleanly.
+        list.begin([200, 200]);
+        assert!(!list.has_passes && list.ops.is_empty() && list.layer_depth() == 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn solid_under_isolates_offscreen_layers_and_blurs() {
+        let mut list = DrawList::default();
+        let clip = [0, 0, 200, 200];
+        list.begin([200, 200]);
+        list.rect(crate::geom::rect(0.0, 0.0, 200.0, 200.0), Color::WHITE, 1.0, clip);
+        assert_eq!(list.solid_under([20, 20, 60, 40]), Some(Color::WHITE));
+
+        assert!(list.push_layer([10, 10, 100, 100]));
+        assert_eq!(list.solid_under([20, 20, 60, 40]), None, "transparent offscreen layer must not inherit parent solid fill");
+        let blue = Color::rgb(0x204080);
+        list.rect(crate::geom::rect(10.0, 10.0, 90.0, 90.0), blue, 1.0, clip);
+        assert_eq!(list.solid_under([20, 20, 60, 40]), Some(blue));
+        list.pop_layer([10, 10, 100, 100], 0.5);
+
+        assert_eq!(list.solid_under([20, 20, 60, 40]), None, "translucent popped layer invalidates solid fill under its part");
+        assert_eq!(list.solid_under([120, 20, 180, 40]), Some(Color::WHITE), "area outside popped layer remains solid");
+
+        list.blur_backdrop([110, 10, 190, 90], 8);
+        list.composite_blur([110, 10, 190, 90], [120.0, 20.0, 180.0, 80.0], 6.0, clip);
+        assert_eq!(list.solid_under([130, 30, 170, 50]), None, "composite_blur invalidates solid fill under blurred glass");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn glyph_bg_tracker_caps_static_bgs_detects_churn_and_respects_cache_valve() {
+        use crate::text::Face;
+        let mut list = DrawList::default();
+        // Frame 1: 8 distinct static backgrounds on the same frame are all accepted; 9th is capped.
+        list.begin([200, 200]);
+        for i in 0..MAX_SOLID_BGS as u32 {
+            let bg = Color::rgb(0x10_10_10 * (i + 1));
+            assert_eq!(list.solid_glyph_under(Face::Regular, 14, Color::BLACK, Some(bg)), Some(bg));
+        }
+        let ninth = Color::rgb(0xab_cd_ef);
+        assert_eq!(list.solid_glyph_under(Face::Regular, 14, Color::BLACK, Some(ninth)), None);
+        assert_eq!(list.solid_glyph_under(Face::Regular, 14, Color::BLACK, Some(Color::rgb(0x10_10_10))), Some(Color::rgb(0x10_10_10)));
+
+        // Different style: animated background changing every frame triggers churn on the 2nd new frame.
+        let ink = Color::WHITE;
+        assert_eq!(list.solid_glyph_under(Face::Mono, 14, ink, Some(Color::rgb(0x101010))), Some(Color::rgb(0x101010)));
+        list.begin([200, 200]);
+        assert_eq!(list.solid_glyph_under(Face::Mono, 14, ink, Some(Color::rgb(0x141414))), Some(Color::rgb(0x141414)));
+        list.begin([200, 200]);
+        assert_eq!(list.solid_glyph_under(Face::Mono, 14, ink, Some(Color::rgb(0x181818))), None, "2nd new bg within churn window must fall back");
+        for step in 1..=6u32 {
+            list.begin([200, 200]);
+            let anim = Color::rgb(0x181818 + step * 0x040404);
+            assert_eq!(list.solid_glyph_under(Face::Mono, 14, ink, Some(anim)), None);
+        }
+        // Holding the final color steady for CHURN_WINDOW frames stays None; the next frame caches it.
+        let settled = Color::rgb(0x303030);
+        for _ in 0..CHURN_WINDOW {
+            list.begin([200, 200]);
+            assert_eq!(list.solid_glyph_under(Face::Mono, 14, ink, Some(settled)), None);
+        }
+        list.begin([200, 200]);
+        assert_eq!(list.solid_glyph_under(Face::Mono, 14, ink, Some(settled)), Some(settled));
+
+        // 60% cache pressure safety valve blocks new backgrounds while allowing already-cached ones.
+        list.cache_room.y = SIDE * 3 / 5 + 1;
+        assert_eq!(list.solid_glyph_under(Face::Mono, 14, ink, Some(settled)), Some(settled));
+        assert_eq!(list.solid_glyph_under(Face::Mono, 14, ink, Some(Color::rgb(0x778899))), None);
+        assert_eq!(list.solid_glyph_under(Face::Bold, 16, Color::BLACK, Some(Color::WHITE)), None);
+
+        // `reset_cache` clears trackers.
+        list.reset_cache();
+        assert!(list.bg_trackers.is_empty());
+        assert_eq!(list.solid_glyph_under(Face::Bold, 16, Color::BLACK, Some(Color::WHITE)), Some(Color::WHITE));
     }
 }
