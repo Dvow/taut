@@ -945,9 +945,9 @@ impl Showcase {
             game: VoidRunner::new(),
             world: AetherWorld::new(),
         };
-        for i in 0..12 {
+        for i in 0..6 {
             let (nx, ny) = (app.next_rand(), app.next_rand());
-            let radius = 26.0 + app.next_rand() * 68.0;
+            let radius = 22.0 + app.next_rand() * 38.0;
             let speed = 0.25 + app.next_rand() * 0.42;
             let phase = app.next_rand() * TAU;
             let depth = 0.35 + app.next_rand() * 0.85;
@@ -1941,7 +1941,8 @@ fn terrain_topology() -> Vec<[u32; 3]> {
     for z in 0..(GRID - 1) {
         for x in 0..(GRID - 1) {
             let a = (z * GRID + x) as u32;
-            tris.extend([[a, a + GRID as u32, a + 1], [a + 1, a + GRID as u32, a + GRID as u32 + 1]]);
+            // Upward-facing CW winding so the animated wave grid can use `.one_sided()`.
+            tris.extend([[a, a + 1, a + GRID as u32], [a + 1, a + GRID as u32 + 1, a + GRID as u32]]);
         }
     }
     tris
@@ -1977,7 +1978,7 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
     let pal = app.active_palette();
     if let Some(meshes) = &mut app.meshes {
         if app.applied_palette != app.palette {
-            let (_, _, r_cols) = build_ring(64, 10, 5.2, 0.075, pal);
+            let (_, _, r_cols) = build_ring(40, 6, 5.2, 0.075, pal);
             ui.color_mesh(meshes.ring, r_cols);
             let (_, _, c_cols) = build_crystal(6, pal);
             ui.color_mesh(meshes.crystal, c_cols);
@@ -2028,7 +2029,7 @@ fn ensure_meshes(app: &mut Showcase, ui: &mut Ui) {
     let (tw, tpx) = build_holo_texture(pal);
     let holo_tex = ui.add_picture(tw, tpx);
 
-    let (r_pts, r_tris, r_cols) = build_ring(64, 10, 5.2, 0.075, pal);
+    let (r_pts, r_tris, r_cols) = build_ring(40, 6, 5.2, 0.075, pal);
     let ring_count = r_tris.len();
     let ring = ui.add_mesh(r_pts, r_tris);
     ui.color_mesh(ring, r_cols);
@@ -2286,7 +2287,7 @@ fn describe(app: &mut Showcase, ui: &mut Ui) {
     };
 
     let mut instances: Vec<MeshInstance> = Vec::with_capacity(30);
-    let terrain_inst = if app.cfg.wireframe { terrain_m.filled(Color::WHITE).outlined(pal.wire.with_alpha(0.32)) } else { terrain_m.filled(Color::WHITE) };
+    let terrain_inst = if app.cfg.wireframe { terrain_m.filled(Color::WHITE).outlined(pal.wire.with_alpha(0.32)).one_sided() } else { terrain_m.filled(Color::WHITE).one_sided() };
     instances.push(terrain_inst);
 
     let mut center_inst = match app.sculpture {

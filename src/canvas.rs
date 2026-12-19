@@ -691,16 +691,39 @@ impl<'a> Canvas<'a> {
             return self.gradient_vertical([x0, y0, x1, y1], [ix0, iy0, ix1, iy1], [left, top, right, bottom], radius, ends, [mid_y, cos, 2.0 * reach], colors);
         }
         let denom = 2.0 * reach;
+        if turn.is_none() {
+            return self.gradient_radial([x0, y0, x1, y1], [ix0, iy0, ix1, iy1], [left, top, right, bottom], radius, ends, [mid_x, mid_y, 1.0 / half_x, 1.0 / half_y], colors);
+        }
         for y in top..bottom {
             let (dy, cornered) = (y as f32 + 0.5 - mid_y, radius > 0.0 && (y < iy0 + ends || y >= iy1 - ends));
-            let (dy_cos, dy_h) = (dy * cos, dy / half_y);
-            for (i, p) in self.row(y, left, right).iter_mut().enumerate() {
-                let x = left + i as i32;
-                let dx = x as f32 + 0.5 - mid_x;
-                let along = if turn.is_some() { 0.5 + (dx * sin - dy_cos) / denom } else { (dx / half_x).hypot(dy_h) };
-                let cov = if cornered && (x < ix0 + ends || x >= ix1 - ends) { (inside(x, y, x0, y0, x1, y1, radius) * 255.0) as u32 } else { 255 };
-                *p = color_at(colors, along).over(*p, cov);
+            let row = self.row(y, left, right);
+            gradient_diag_row(row, left, y, [x0, y0, x1, y1], [ix0, ix1, ends], radius, cornered, [mid_x, sin, dy * cos, denom], colors);
+        }
+    }
+
+    /// A radial gradient from box centre to edges: skips transparent outside-circle corners.
+    #[allow(clippy::too_many_arguments)]
+    fn gradient_radial(
+        &mut self,
+        [x0, y0, x1, y1]: [f32; 4],
+        [ix0, iy0, ix1, iy1]: [i32; 4],
+        [left, top, right, bottom]: [i32; 4],
+        radius: f32,
+        ends: i32,
+        [mid_x, mid_y, inv_hx, inv_hy]: [f32; 4],
+        colors: &[(f32, Color)],
+    ) {
+        let end_none = colors.last().is_none_or(|(_, c)| c.is_none());
+        let last_t2 = colors.last().map_or(1.0, |(t, _)| *t * *t);
+        for y in top..bottom {
+            let dy_h = (y as f32 + 0.5 - mid_y) * inv_hy;
+            let dy2 = dy_h * dy_h;
+            if end_none && dy2 >= last_t2 {
+                continue;
             }
+            let cornered = radius > 0.0 && (y < iy0 + ends || y >= iy1 - ends);
+            let row = self.row(y, left, right);
+            gradient_radial_row(row, left, y, [x0, y0, x1, y1], [ix0, ix1, ends], radius, cornered, [mid_x, inv_hx, dy2, last_t2], end_none, colors);
         }
     }
 
@@ -1578,13 +1601,77 @@ fn fill_inset_shadow_row(row: &mut [u32], left: i32, py: f32, base: [f32; 4], ou
 
 fn fill_outer_shadow_row(row: &mut [u32], left: i32, py: f32, shape: [f32; 4], radii: [f32; 4], blur: f32, blend: Blend) {
     let inv_blur = 1.0 / blur.max(1.0);
-    for (i, dst) in row.iter_mut().enumerate() {
-        let d = sdf_corners((left + i as i32) as f32 + 0.5, py, shape, radii);
-        let strength = if blur <= 0.0 { (0.5 - d).clamp(0.0, 1.0) } else { (1.0 - d * inv_blur).clamp(0.0, 1.0).powi(2) };
-        let cov = (strength * 255.0 + 0.5) as u32;
-        if cov != 0 {
-            *dst = blend.over(*dst, cov);
+    let max_r = radii[0].max(radii[1]).max(radii[2]).max(radii[3]);
+    let right = left + row.len() as i32;
+    let solid_y = py >= shape[1] + max_r && py <= shape[3] - max_r;
+    let (in_l, in_r) = if solid_y { (((shape[0] + max_r).ceil() as i32).clamp(left, right), ((shape[2] - max_r).floor() as i32).clamp(left, right)) } else { (left, left) };
+    let (left_n, mid_n) = ((in_l - left) as usize, (in_r - in_l).max(0) as usize);
+    let (near, rest) = row.split_at_mut(left_n);
+    let (mid, far) = rest.split_at_mut(mid_n);
+    for (i, dst) in near.iter_mut().enumerate() {
+        outer_shadow_px(dst, (left + i as i32) as f32 + 0.5, py, shape, radii, blur, inv_blur, blend);
+    }
+    if !mid.is_empty() {
+        blend.span(mid);
+    }
+    for (i, dst) in far.iter_mut().enumerate() {
+        outer_shadow_px(dst, (in_l + mid_n as i32 + i as i32) as f32 + 0.5, py, shape, radii, blur, inv_blur, blend);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn outer_shadow_px(dst: &mut u32, px: f32, py: f32, shape: [f32; 4], radii: [f32; 4], blur: f32, inv_blur: f32, blend: Blend) {
+    let d = sdf_corners(px, py, shape, radii);
+    let strength = if blur <= 0.0 { (0.5 - d).clamp(0.0, 1.0) } else { (1.0 - d * inv_blur).clamp(0.0, 1.0).powi(2) };
+    let cov = (strength * 255.0 + 0.5) as u32;
+    if cov != 0 {
+        *dst = blend.over(*dst, cov);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn gradient_diag_row(row: &mut [u32], left: i32, y: i32, box_r: [f32; 4], [ix0, ix1, ends]: [i32; 3], radius: f32, cornered: bool, [mid_x, sin, dy_cos, denom]: [f32; 4], colors: &[(f32, Color)]) {
+    for (i, p) in row.iter_mut().enumerate() {
+        let x = left + i as i32;
+        let dx = x as f32 + 0.5 - mid_x;
+        let c = color_at(colors, 0.5 + (dx * sin - dy_cos) / denom);
+        if c.is_none() {
+            continue;
         }
+        let cov = if cornered && (x < ix0 + ends || x >= ix1 - ends) { (inside(x, y, box_r[0], box_r[1], box_r[2], box_r[3], radius) * 255.0) as u32 } else { 255 };
+        *p = c.over(*p, cov);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn gradient_radial_row(
+    row: &mut [u32],
+    left: i32,
+    y: i32,
+    box_r: [f32; 4],
+    [ix0, ix1, ends]: [i32; 3],
+    radius: f32,
+    cornered: bool,
+    [mid_x, inv_hx, dy2, last_t2]: [f32; 4],
+    end_none: bool,
+    colors: &[(f32, Color)],
+) {
+    for (i, p) in row.iter_mut().enumerate() {
+        let x = left + i as i32;
+        let nx = (x as f32 + 0.5 - mid_x) * inv_hx;
+        let d2 = nx * nx + dy2;
+        if end_none && d2 >= last_t2 {
+            continue;
+        }
+        let c = color_at(colors, d2.sqrt());
+        if c.is_none() {
+            continue;
+        }
+        let cov = if cornered && (x < ix0 + ends || x >= ix1 - ends) { (inside(x, y, box_r[0], box_r[1], box_r[2], box_r[3], radius) * 255.0) as u32 } else { 255 };
+        *p = c.over(*p, cov);
     }
 }
 
