@@ -12,3 +12,8 @@ header_pages:
   - what-is-in-it.md
   - what-is-missing.md
   - costs-and-speed.md
+plugins:
+  - jekyll-seo-tag
+  - jekyll-sitemap
+webmaster_verifications:
+  google: 1zcrztsFMrloFleekro3RjjqbdK7gKF6RxgXrzoS4oY
