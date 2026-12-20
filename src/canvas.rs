@@ -45,7 +45,16 @@ pub struct Canvas<'a> {
     /// Where drawing is recorded for the GPU instead (see `gpu_draw`).
     #[cfg(feature = "gpu-draw")]
     list: Option<&'a mut crate::gpu_draw::DrawList>,
+    /// Window-pixel bounding box `[left, top, right, bottom]` of queued, unflushed GDI
+    /// `ExtTextOutW` calls into this canvas's strip (`[i32::MAX, i32::MAX, i32::MIN, i32::MIN]`
+    /// when empty), flushed lazily only when a later CPU read/write overlaps it or before CPU
+    /// reads of the strip buffer (GPU upload).
+    #[cfg(windows)]
+    gdi_dirty: [i32; 4],
 }
+
+#[cfg(windows)]
+const NO_GDI_DIRTY: [i32; 4] = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
 
 impl std::fmt::Debug for Canvas<'_> {
     /// Its size, position and scale; not its pixels.
@@ -75,9 +84,45 @@ impl<'a> Canvas<'a> {
             cells: Vec::new(),
             #[cfg(feature = "gpu-draw")]
             list: None,
+            #[cfg(windows)]
+            gdi_dirty: NO_GDI_DIRTY,
         };
         canvas.restore_clip([origin.0, origin.1, origin.0 + width, origin.1 + height]);
         canvas
+    }
+    /// Records the window-pixel bounding box `[left, top, right, bottom]` of a queued GDI text
+    /// draw into this canvas's strip so later overlapping CPU draws flush GDI before writing.
+    #[cfg(windows)]
+    #[inline]
+    pub(crate) fn note_gdi_text(&mut self, area: [i32; 4]) {
+        if area[0] < area[2] && area[1] < area[3] {
+            let d = &mut self.gdi_dirty;
+            *d = [d[0].min(area[0]), d[1].min(area[1]), d[2].max(area[2]), d[3].max(area[3])];
+        }
+    }
+    /// Flushes any queued GDI text draws into this canvas's strip immediately.
+    #[cfg(windows)]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn flush_gdi(&mut self) {
+        if self.gdi_dirty[0] < self.gdi_dirty[2] {
+            self.gdi_dirty = NO_GDI_DIRTY;
+            crate::windows::flush_gdi();
+        }
+    }
+    #[cfg(all(windows, test))]
+    pub(crate) fn has_pending_gdi(&self) -> bool {
+        self.gdi_dirty[0] < self.gdi_dirty[2]
+    }
+    /// Flushes queued GDI text only if `area` overlaps any unflushed GDI text bounds.
+    #[inline(always)]
+    fn sync_gdi(&mut self, area: [i32; 4]) {
+        #[cfg(windows)]
+        if self.gdi_dirty[0] < area[2] && self.gdi_dirty[2] > area[0] && self.gdi_dirty[1] < area[3] && self.gdi_dirty[3] > area[1] {
+            self.flush_gdi();
+        }
+        #[cfg(not(windows))]
+        let _ = area;
     }
     /// A canvas recording into `list` what is drawn on it, for the GPU: `width` by `height`
     /// pixels at `origin` in the window. It has no pixels of its own.
@@ -217,12 +262,13 @@ impl<'a> Canvas<'a> {
         x0 >= self.origin.0 && y0 >= self.origin.1 && x1 <= self.origin.0 + self.width && y1 <= self.origin.1 + self.height && x0 >= cx0 && y0 >= cy0 && x1 <= cx1 && y1 <= cy1
     }
     /// Copies window pixels `area` out of this canvas into `out` (reusing its allocation).
-    pub(crate) fn copy_rect(&self, [x0, y0, x1, y1]: [i32; 4], out: &mut Vec<u32>) {
+    pub(crate) fn copy_rect(&mut self, [x0, y0, x1, y1]: [i32; 4], out: &mut Vec<u32>) {
         out.clear();
         let (w, stride) = ((x1 - x0).max(0) as usize, self.width as usize);
         if w == 0 || y0 >= y1 {
             return;
         }
+        self.sync_gdi([x0, y0, x1, y1]);
         out.reserve(w * (y1 - y0) as usize);
         let mut at = ((y0 - self.origin.1) * self.width + (x0 - self.origin.0)) as usize;
         for _ in y0..y1 {
@@ -308,6 +354,7 @@ impl<'a> Canvas<'a> {
         if fade == 0 {
             return kept.truncate(from);
         }
+        self.sync_gdi([left, top, right, bottom]);
         let stride = self.width as usize;
         let mut at = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
         for under in kept[from..].chunks_exact(wide) {
@@ -360,6 +407,7 @@ impl<'a> Canvas<'a> {
         if left >= right || top >= bottom || fade == 255 {
             return;
         }
+        self.sync_gdi([left, top, right, bottom]);
         let (span, stride) = ((right - left) as usize, self.width as usize);
         let mut dst = ((top - self.origin.1) * self.width + (left - self.origin.0)) as usize;
         let mut src = (top - area[1]) as usize * wide + (left - area[0]) as usize;
@@ -378,6 +426,7 @@ impl<'a> Canvas<'a> {
     /// per-row helpers: drawing speed must not depend on the optimizer's choices.)
     #[inline(always)]
     fn row(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u32] {
+        self.sync_gdi([x0, y, x1, y + 1]);
         let at = ((y - self.origin.1) * self.width + (x0 - self.origin.0)) as usize;
         &mut self.pixels[at..at + (x1 - x0) as usize]
     }
@@ -388,6 +437,8 @@ impl<'a> Canvas<'a> {
         if let Some(list) = self.list.as_deref_mut() {
             return list.failed = true;
         }
+        #[cfg(windows)]
+        self.flush_gdi();
         self.pixels.fill(color.over(0, 255));
     }
     /// Clears the clip rect to transparent.
@@ -400,6 +451,7 @@ impl<'a> Canvas<'a> {
         if left >= right || top >= bottom {
             return;
         }
+        self.sync_gdi([left, top, right, bottom]);
         let (stride, mut span, mut rows) = (self.width as usize, (right - left) as usize, (bottom - top) as usize);
         if left == self.origin.0 && right == self.origin.0 + self.width {
             (span, rows) = (span * rows, 1);
@@ -417,6 +469,7 @@ impl<'a> Canvas<'a> {
         if left >= right || top >= bottom {
             return;
         }
+        self.sync_gdi([left, top, right, bottom]);
         let (stride, mut span, mut rows) = (self.width as usize, (right - left) as usize, (bottom - top) as usize);
         if left == self.origin.0 && right == self.origin.0 + self.width {
             (span, rows) = (span * rows, 1);
@@ -536,6 +589,7 @@ impl<'a> Canvas<'a> {
         if rows.is_empty() {
             return;
         }
+        self.sync_gdi([left, rows.start, right, rows.end]);
         let (nl, nr) = ((left - x_start).min(side as i32) as usize, (mid_l - x_start).min(side as i32) as usize);
         let (fl, fr) = ((x_end - right).min(side as i32) as usize, (x_end - mid_r).min(side as i32) as usize);
         let (left_n, mid_n, solid) = ((mid_l - left) as usize, (mid_r - mid_l) as usize, blend.is_solid());
@@ -570,6 +624,7 @@ impl<'a> Canvas<'a> {
         if rows.is_empty() {
             return;
         }
+        self.sync_gdi([left, rows.start, right, rows.end]);
         let (left_n, mid_n, stride, span) = ((mid_l - left) as usize, (mid_r - mid_l) as usize, self.width as usize, (right - left) as usize);
         let mut at = ((rows.start - self.origin.1) * self.width + (left - self.origin.0)) as usize;
         for y in rows {
@@ -593,6 +648,7 @@ impl<'a> Canvas<'a> {
         if rows.is_empty() {
             return;
         }
+        self.sync_gdi([left, rows.start, right, rows.end]);
         let (left_n, mid_n, far_n) = ((mid_l - left) as usize, (mid_r - mid_l) as usize, (right - mid_r) as usize);
         let (mut lbuf, mut rbuf) = ([0u8; 64], [0u8; 64]);
         let (lo, ln) = shadow_profile(&mut lbuf, left, left_n, [x_lo, x_hi], [radius, reach], blend);
@@ -1006,6 +1062,7 @@ impl<'a> Canvas<'a> {
 
     /// Lays coverage summed over `area` down in `ink`: by the even-odd rule, or nonzero.
     fn lay_summed(&mut self, area: &Summed, even_odd: bool, mut ink: impl FnMut(i32, i32) -> Color) {
+        self.sync_gdi([area.from, area.top, area.to, area.bottom]);
         let (cover, (stride, _)) = (std::mem::take(&mut self.cover), area.size());
         let (skipped, row_stride, span) = ((area.from - area.left) as usize, self.width as usize, (area.to - area.from) as usize);
         let mut at = ((area.top - self.origin.1) * self.width + (area.from - self.origin.0)) as usize;
@@ -1019,6 +1076,7 @@ impl<'a> Canvas<'a> {
 
     /// Lays coverage summed over `area` down in a single colour by the nonzero rule.
     fn lay_summed_solid(&mut self, area: &Summed, color: Color) {
+        self.sync_gdi([area.from, area.top, area.to, area.bottom]);
         let (cover, (stride, _)) = (std::mem::take(&mut self.cover), area.size());
         let (skipped, blend) = ((area.from - area.left) as usize, Blend::new(color));
         let (row_stride, span) = (self.width as usize, (area.to - area.from) as usize);
@@ -1184,6 +1242,7 @@ impl<'a> Canvas<'a> {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        self.sync_gdi([x0 as i32, y0 as i32, x1 as i32, y1 as i32]);
         let (span, rows, stride, blend) = ((x1 - x0) as usize, (y1 - y0) as usize, self.width as usize, Blend::new(color));
         let mut dst = ((y0 as i32 - self.origin.1) * self.width + (x0 as i32 - self.origin.0)) as usize;
         let mut src = (y0 - y as i64) as usize * width + (x0 - x as i64) as usize;

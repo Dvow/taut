@@ -166,6 +166,13 @@ pub(crate) mod sys {
     }
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
+    pub struct ABC {
+        pub a: i32,
+        pub b: u32,
+        pub c: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
     pub struct APPBARDATA {
         pub size: u32,
         pub hwnd: HANDLE,
@@ -442,6 +449,7 @@ pub(crate) mod sys {
         ) -> HANDLE;
         pub fn SetTextColor(dc: HANDLE, color: u32) -> u32;
         pub fn SetBkMode(dc: HANDLE, mode: i32) -> i32;
+        #[cfg(test)]
         pub fn TextOutW(dc: HANDLE, x: i32, y: i32, text: *const u16, len: i32) -> i32;
         pub fn GetTextExtentExPointW(dc: HANDLE, text: *const u16, len: i32, max: i32, fit: *mut i32, each: *mut i32, size: *mut POINT) -> i32;
         pub fn ExtTextOutW(dc: HANDLE, x: i32, y: i32, options: u32, rect: *const core::ffi::c_void, text: *const u16, len: u32, dx: *const i32) -> i32;
@@ -451,13 +459,18 @@ pub(crate) mod sys {
         pub fn GetGlyphIndicesW(dc: HANDLE, text: *const u16, len: i32, glyphs: *mut u16, flags: u32) -> u32;
         pub fn GetTextMetricsW(dc: HANDLE, metrics: *mut TEXTMETRICW) -> i32;
         pub fn GetTextFaceW(dc: HANDLE, room: i32, name: *mut u16) -> i32;
+        #[cfg(any(test, feature = "gpu-draw"))]
         pub fn SaveDC(dc: HANDLE) -> i32;
+        #[cfg(any(test, feature = "gpu-draw"))]
         pub fn RestoreDC(dc: HANDLE, saved: i32) -> i32;
+        #[cfg(any(test, feature = "gpu-draw"))]
         pub fn IntersectClipRect(dc: HANDLE, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+        #[cfg(any(test, feature = "gpu-draw"))]
         pub fn SetViewportOrgEx(dc: HANDLE, x: i32, y: i32, old: *mut POINT) -> i32;
         pub fn GdiFlush() -> i32;
         pub fn GetGlyphOutlineW(dc: HANDLE, letter: u32, format: u32, metrics: *mut GLYPHMETRICS, size: u32, buffer: *mut u8, turn: *const [u16; 8]) -> u32;
         pub fn GetKerningPairsW(dc: HANDLE, pairs: u32, out: *mut KERNINGPAIR) -> u32;
+        pub fn GetCharABCWidthsW(dc: HANDLE, first: u32, last: u32, out: *mut ABC) -> i32;
     }
     // A library every windowed program loads already, through shell32.
     #[link(name = "shcore")]
@@ -599,6 +612,19 @@ pub(crate) fn function_in(library: HANDLE, name: &CStr) -> usize {
     unsafe { GetProcAddress(library, name.as_ptr().cast()) }
 }
 
+/// Flushes queued GDI commands on this thread before CPU pixel reads/writes touch the strip.
+#[inline]
+pub(crate) fn flush_gdi() {
+    // SAFETY: plain Win32 GDI batch flush on the current thread.
+    unsafe { GdiFlush() };
+}
+
+/// Default CPU strip pixel budget: 262,144 pixels (1 MB at 32 bpp) — 204 rows/strip at 1280px wide
+/// (3–4 strips per 1280×800 frame instead of 14–16).
+const DEFAULT_STRIP_PIXELS: i32 = 262_144;
+const MIN_STRIP_BYTES: usize = 64 * 1024;
+const MAX_STRIP_BYTES: usize = 16 * 1024 * 1024;
+
 /// The strip the windows are drawn through, and the DC Windows draws letters into it with.
 /// Shared by the windows (each fills and shows it in turn) and the text.
 struct Strip {
@@ -607,16 +633,53 @@ struct Strip {
     pixels: Cell<*mut u32>,
     width: Cell<i32>,
     rows: Cell<i32>,
+    budget: i32,
+    selected_font: Cell<HANDLE>,
+    text_color: Cell<u32>,
 }
 
 impl Strip {
-    /// Makes the strip `width` pixels wide and as tall as keeps it near a quarter of a
-    /// megabyte.
+    fn new(dc: HANDLE, budget: i32) -> Rc<Self> {
+        if dc != 0 {
+            // SAFETY: sets transparent background mode once on this private memory DC.
+            unsafe { SetBkMode(dc, 1) };
+        }
+        Rc::new(Strip {
+            dc,
+            bitmap: Cell::new(0),
+            pixels: Cell::new(std::ptr::null_mut()),
+            width: Cell::new(0),
+            rows: Cell::new(0),
+            budget: budget.max(16_384),
+            selected_font: Cell::new(0),
+            text_color: Cell::new(u32::MAX),
+        })
+    }
+
+    #[inline]
+    fn select_font(&self, handle: HANDLE) {
+        if self.selected_font.get() != handle {
+            // SAFETY: `self.dc` is live and `handle` is a live GDI font.
+            unsafe { SelectObject(self.dc, handle) };
+            self.selected_font.set(handle);
+        }
+    }
+
+    #[inline]
+    fn set_text_color(&self, bgr: u32) {
+        if self.text_color.get() != bgr {
+            // SAFETY: `self.dc` is live.
+            unsafe { SetTextColor(self.dc, bgr) };
+            self.text_color.set(bgr);
+        }
+    }
+
+    /// Makes the strip `width` pixels wide and as tall as fits within `self.budget` pixels.
     fn fit(&self, width: i32) {
         if width == self.width.get() || width <= 0 {
             return;
         }
-        let rows = (65_536 / width).clamp(16, 256);
+        let rows = (self.budget / width).clamp(32, 512);
         let info = BITMAPINFO { size: 40, width, height: -rows, planes: 1, bits: 32, compression: 0, image_size: 0, x_per_meter: 0, y_per_meter: 0, colors_used: 0, colors_important: 0, colors: [0] };
         let mut pixels = std::ptr::null_mut();
         // SAFETY: `info` describes a top-down 32-bit DIB; Windows returns its memory.
@@ -676,10 +739,54 @@ fn font_named(dc: HANDLE, name: &str, px: i32, weight: i32, italic: bool) -> Opt
 /// How many GDI fonts are kept at once (see `Fonts::font`).
 const MADE: usize = 256;
 
+/// One cached GDI font handle, its metrics, pixel cell height, and TrueType ASCII advances
+/// (`0x20..=0x7e`) for zero-syscall ASCII measurement and horizontal culling.
+struct MadeFont {
+    handle: HANDLE,
+    metrics: Metrics,
+    height: i32,
+    ascii_adv: Option<Box<[i16; 95]>>,
+}
+
+/// Reads TrueType ASCII advance widths (`0x20..=0x7e`) for the font currently selected in `dc`.
+#[cold]
+fn read_ascii_advances(dc: HANDLE) -> Option<Box<[i16; 95]>> {
+    let mut raw = [ABC::default(); 95];
+    // SAFETY: `dc` holds a live font; `raw` has 95 entries for `0x20..=0x7e`.
+    if unsafe { GetCharABCWidthsW(dc, 0x20, 0x7e, raw.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let mut out = Box::new([0i16; 95]);
+    for (slot, abc) in out.iter_mut().zip(raw) {
+        *slot = i16::try_from(abc.a + abc.b as i32 + abc.c).ok()?;
+    }
+    Some(out)
+}
+
+/// Pure-Rust printable ASCII width measurement matching `GetTextExtentExPointW` exactly.
+#[inline]
+fn measure_ascii(bytes: &[u8], adv: &[i16; 95], scale: f32, stops: Option<&mut Vec<f32>>) -> f32 {
+    let mut sum = 0i32;
+    if let Some(stops) = stops {
+        stops.reserve(bytes.len());
+        for &b in bytes {
+            sum += adv[(b - 0x20) as usize] as i32;
+            stops.push(sum as f32 / scale);
+        }
+        return sum as f32 / scale;
+    }
+    for &b in bytes {
+        sum += adv[(b - 0x20) as usize] as i32;
+    }
+    sum as f32 / scale
+}
+
 /// GDI fonts by face and pixel size, and text widths in them.
 struct Fonts {
     dc: HANDLE,
-    made: Vec<((Face, i32), (HANDLE, Metrics))>,
+    /// Shared strip when owned by `GdiText`, so DC font selection stays in sync with `GdiText::write`.
+    strip: Option<Rc<Strip>>,
+    made: Vec<((Face, i32), MadeFont)>,
     utf16: Vec<u16>,
     each: Vec<i32>,
     /// A line's pieces by the font each uses (see `system_fonts::pieces`).
@@ -691,16 +798,31 @@ struct Fonts {
 
 impl Fonts {
     fn new(dc: HANDLE) -> Self {
+        Self::with_strip(dc, None)
+    }
+
+    fn with_strip(dc: HANDLE, strip: Option<Rc<Strip>>) -> Self {
         #[cfg(feature = "shaping")]
         let forms = crate::system_forms::Forms::new();
         Fonts {
             dc,
+            strip,
             made: Vec::new(),
             utf16: Vec::new(),
             each: Vec::new(),
             pieces: Vec::new(),
             #[cfg(feature = "shaping")]
             forms,
+        }
+    }
+
+    #[inline]
+    fn select_font(&self, handle: HANDLE) {
+        if let Some(strip) = &self.strip {
+            strip.select_font(handle);
+        } else {
+            // SAFETY: `self.dc` and `handle` are live GDI objects.
+            unsafe { SelectObject(self.dc, handle) };
         }
     }
 
@@ -712,9 +834,9 @@ impl Fonts {
     fn in_forms(&mut self, handle: HANDLE, face: Face, text: &str) -> bool {
         if let Some(glyphs) = self.forms.glyphs(face, text).filter(|glyphs| glyphs.len() == self.utf16.len()) {
             let mut chosen = vec![0u16; glyphs.len()];
+            self.select_font(handle);
             // SAFETY: both are as long as the length passed.
             unsafe {
-                SelectObject(self.dc, handle);
                 GetGlyphIndicesW(self.dc, self.utf16.as_ptr(), self.utf16.len() as i32, chosen.as_mut_ptr(), 1);
             }
             if glyphs.iter().zip(&chosen).all(|([own, _], chosen)| own == chosen) {
@@ -735,8 +857,9 @@ impl Fonts {
         let (handle, _) = self.font(face, scale);
         let (mut unit, mut glyph) = ([0u16; 2], 0u16);
         let units = letter.encode_utf16(&mut unit);
+        self.select_font(handle);
         // SAFETY: one UTF-16 unit in, one glyph out.
-        let found = units.len() == 1 && unsafe { SelectObject(self.dc, handle) != 0 && GetGlyphIndicesW(self.dc, units.as_ptr(), 1, &mut glyph, 1) == 1 };
+        let found = units.len() == 1 && unsafe { GetGlyphIndicesW(self.dc, units.as_ptr(), 1, &mut glyph, 1) == 1 };
         (found && glyph == own).then_some(face)
     }
 
@@ -745,15 +868,21 @@ impl Fonts {
     /// Windows allows some ten thousand GDI objects per process, and a pan-and-zoom view zoomed
     /// through every size would else keep one per size.)
     fn font(&mut self, font: Font, scale: f32) -> (HANDLE, Metrics) {
+        let idx = self.font_index(font, scale);
+        let entry = &self.made[idx].1;
+        (entry.handle, entry.metrics)
+    }
+
+    fn font_index(&mut self, font: Font, scale: f32) -> usize {
         let key = (font.face, (font.size * scale).round() as i32);
-        if let Some(&(_, value)) = self.made.iter().rev().find(|(k, _)| *k == key) {
-            return value;
+        if let Some(at) = self.made.iter().rposition(|(k, _)| *k == key) {
+            return at;
         }
         self.make_font(font, key.1, scale)
     }
 
     #[cold]
-    fn make_font(&mut self, font: Font, px: i32, scale: f32) -> (HANDLE, Metrics) {
+    fn make_font(&mut self, font: Font, px: i32, scale: f32) -> usize {
         if self.made.len() >= MADE {
             self.free();
         }
@@ -777,10 +906,14 @@ impl Fonts {
             SelectObject(dc, handle);
             GetTextMetricsW(dc, &mut m);
             let mut reach = |of: char| if GetGlyphOutlineW(dc, of as u32, 0, &mut letter, 0, std::ptr::null_mut(), &upright) == u32::MAX { 0.0 } else { letter.origin.y as f32 / scale };
-            (handle, Metrics { ascent: m.ascent as f32 / scale, descent: m.descent as f32 / scale, cap_height: reach('H'), x_height: reach('x') })
+            let metrics = Metrics { ascent: m.ascent as f32 / scale, descent: m.descent as f32 / scale, cap_height: reach('H'), x_height: reach('x') };
+            MadeFont { handle, metrics, height: m.height, ascii_adv: read_ascii_advances(dc) }
         };
+        if let Some(strip) = &self.strip {
+            strip.selected_font.set(value.handle);
+        }
         self.made.push(((font.face, px), value));
-        value
+        self.made.len() - 1
     }
 
     /// How wide `text` is on one line, and with `stops`, where each character ends: letters the
@@ -805,7 +938,18 @@ impl Fonts {
         if text.is_empty() {
             return 0.0;
         }
-        let (handle, _) = self.font(font, scale);
+        let idx = self.font_index(font, scale);
+        #[cfg(feature = "shaping")]
+        let plain = self.forms.glyphs(font.face, text).is_none();
+        #[cfg(not(feature = "shaping"))]
+        let plain = true;
+        if plain
+            && text.bytes().all(|b| b.wrapping_sub(0x20) < 95)
+            && let Some(adv) = self.made[idx].1.ascii_adv.as_deref()
+        {
+            return measure_ascii(text.as_bytes(), adv, scale, stops);
+        }
+        let handle = self.made[idx].1.handle;
         self.utf16.clear();
         self.utf16.extend(text.encode_utf16());
         // (Glyphs in place of the characters, where the language's forms change the line.)
@@ -820,9 +964,9 @@ impl Fonts {
         } else {
             std::ptr::null_mut()
         };
+        self.select_font(handle);
         // SAFETY: `each` is either null or as long as the length passed.
         unsafe {
-            SelectObject(self.dc, handle);
             measure(self.dc, self.utf16.as_ptr(), self.utf16.len() as i32, 0, std::ptr::null_mut(), each, &mut size);
         }
         if let Some(stops) = stops {
@@ -839,18 +983,30 @@ impl Fonts {
         // SAFETY: the DC is alive, which the owner of these fonts ensures; the fonts were made
         // here and nothing else uses them.
         unsafe {
-            SelectObject(self.dc, GetStockObject(13));
-            self.made.drain(..).for_each(|(_, (font, _))| _ = DeleteObject(font));
+            let stock = GetStockObject(13);
+            SelectObject(self.dc, stock);
+            if let Some(strip) = &self.strip {
+                strip.selected_font.set(stock);
+            }
+            self.made.drain(..).for_each(|(_, font)| _ = DeleteObject(font.handle));
         }
     }
 }
 
-/// Text in a window: drawn by GDI straight into the windows' strip, with the person's
-/// smoothing. One writes in every window of the program, whichever is being drawn through the
-/// strip.
+/// Text in a window: drawn by GDI straight into the windows' strip with native ClearType
+/// (`ExtTextOutW` with `ETO_CLIPPED`, cached DC font/color state, and overlap-checked lazy
+/// `GdiFlush`), or handed to `gpu-draw`'s per-glyph ClearType GPU atlas.
 struct GdiText {
     strip: Rc<Strip>,
     fonts: Fonts,
+}
+
+impl GdiText {
+    fn new(strip: Rc<Strip>) -> Self {
+        let dc = strip.dc;
+        let fonts = Fonts::with_strip(dc, Some(Rc::clone(&strip)));
+        GdiText { strip, fonts }
+    }
 }
 
 impl Drop for GdiText {
@@ -900,7 +1056,8 @@ impl TextSystem for GdiText {
     fn draw_glyphs(&mut self, canvas: &mut Canvas, font: Font, letter: (char, u16), glyphs: &[(u16, [f32; 2])], [x, line]: [i32; 2], color: Color) -> bool {
         let scale = canvas.scale();
         let Some(face) = self.fonts.shaped_in(font, scale, letter) else { return false };
-        let (handle, metrics) = self.fonts.font(face, scale);
+        let idx = self.fonts.font_index(face, scale);
+        let (handle, metrics, height) = (self.fonts.made[idx].1.handle, self.fonts.made[idx].1.metrics, self.fonts.made[idx].1.height);
         let ascent = (metrics.ascent * scale).round() as i32;
         for (id, [right, down]) in glyphs {
             let at = [x + right.round() as i32, line + down.round() as i32 - ascent];
@@ -911,6 +1068,7 @@ impl TextSystem for GdiText {
                 face,
                 (&[*id], true),
                 at,
+                (None, height),
                 color,
                 [i32::MIN, i32::MAX],
             );
@@ -926,15 +1084,35 @@ impl GdiText {
         if text.is_empty() || color.is_none() {
             return;
         }
+        let [left, top, right, bottom] = canvas.clip_pixels();
+        let clip = [left, top.max(rows[0]), right, bottom.min(rows[1])];
+        if clip[0] >= clip[2] || clip[1] >= clip[3] {
+            return;
+        }
         let scale = canvas.scale();
-        let (handle, _) = self.fonts.font(font, scale);
+        let idx = self.fonts.font_index(font, scale);
+        let at = [(x * scale).round() as i32, (y * scale).round() as i32];
+        let (handle, height) = (self.fonts.made[idx].1.handle, self.fonts.made[idx].1.height);
+        if height > 0 && (at[1] - 2 >= clip[3] || at[1] + height + 2 <= clip[1]) {
+            return;
+        }
+        let ascii = text.bytes().all(|b| b.wrapping_sub(0x20) < 95);
+        let text_w = ascii.then(|| self.fonts.made[idx].1.ascii_adv.as_deref().map(|adv| text.bytes().map(|b| adv[(b - 0x20) as usize] as i32).sum::<i32>())).flatten();
+        if let Some(w) = text_w
+            && (at[0] - 4 >= clip[2] || at[0] + w + 4 <= clip[0])
+        {
+            return;
+        }
         self.fonts.utf16.clear();
-        self.fonts.utf16.extend(text.encode_utf16());
+        if ascii {
+            self.fonts.utf16.extend(text.bytes().map(|b| b as u16));
+        } else {
+            self.fonts.utf16.extend(text.encode_utf16());
+        }
         #[cfg(feature = "shaping")]
         let glyphs = self.fonts.in_forms(handle, font.face, text);
         #[cfg(not(feature = "shaping"))]
         let glyphs = false;
-        let at = [(x * scale).round() as i32, (y * scale).round() as i32];
         self.write(
             canvas,
             handle,
@@ -942,6 +1120,7 @@ impl GdiText {
             font,
             (&self.fonts.utf16, glyphs),
             at,
+            (text_w, height),
             color,
             rows,
         );
@@ -950,7 +1129,17 @@ impl GdiText {
     /// Has GDI draw UTF-16 units, or glyphs (`true`), in GDI font `handle` (`font`) with their
     /// top left at `at` in pixels, within pixel rows `rows`.
     #[allow(clippy::too_many_arguments)]
-    fn write(&self, canvas: &mut Canvas, handle: HANDLE, #[cfg(feature = "gpu-draw")] font: Font, (units, glyphs): (&[u16], bool), [x, y]: [i32; 2], color: Color, rows: [i32; 2]) {
+    fn write(
+        &self,
+        canvas: &mut Canvas,
+        handle: HANDLE,
+        #[cfg(feature = "gpu-draw")] font: Font,
+        (units, glyphs): (&[u16], bool),
+        [x, y]: [i32; 2],
+        (text_w, height): (Option<i32>, i32),
+        color: Color,
+        rows: [i32; 2],
+    ) {
         let dc = self.strip.dc;
         let (origin, [left, top, right, bottom]) = (canvas.origin(), canvas.clip_pixels());
         let clip = [left, top.max(rows[0]), right, bottom.min(rows[1])];
@@ -962,25 +1151,26 @@ impl GdiText {
         let px = (font.size * canvas.scale()).round() as i32;
         #[cfg(feature = "gpu-draw")]
         if let Some(list) = canvas.list() {
+            self.strip.selected_font.set(0);
+            self.strip.text_color.set(u32::MAX);
             let strip = crate::gpu_draw_windows::Strip { dc, pixels: self.strip.pixels.get(), width: self.strip.width.get(), rows: self.strip.rows.get() };
             return crate::gpu_draw_windows::run(list, &strip, handle, font, px, (units, glyphs), [x, y], color, clip);
         }
-        // SAFETY: the canvas is this strip, so Windows writes into the same pixels; the DC is
-        // restored after.
+        let clip_rect = RECT { left: clip[0] - origin.0, top: clip[1] - origin.1, right: clip[2] - origin.0, bottom: clip[3] - origin.1 };
+        let flags = if glyphs { 0x14 } else { 0x04 }; // ETO_CLIPPED (0x04) | optional ETO_GLYPH_INDEX (0x10)
+        self.strip.select_font(handle);
+        self.strip.set_text_color((ink >> 16 & 0xff) | (ink & 0xff00) | (ink & 0xff) << 16);
+        // SAFETY: the canvas is this strip (BkMode is permanently transparent); `ExtTextOutW`
+        // clips directly to `clip_rect` and batches in user space until an overlapping CPU draw
+        // or strip `BitBlt` needs the pixels flushed.
         unsafe {
-            let saved = SaveDC(dc);
-            SetViewportOrgEx(dc, -origin.0, -origin.1, std::ptr::null_mut());
-            IntersectClipRect(dc, clip[0], clip[1], clip[2], clip[3]);
-            SelectObject(dc, handle);
-            SetBkMode(dc, 1);
-            SetTextColor(dc, (ink >> 16 & 0xff) | (ink & 0xff00) | (ink & 0xff) << 16);
-            match glyphs {
-                true => ExtTextOutW(dc, x, y, 0x10, std::ptr::null(), units.as_ptr(), units.len() as u32, std::ptr::null()),
-                false => TextOutW(dc, x, y, units.as_ptr(), units.len() as i32),
-            };
-            RestoreDC(dc, saved);
-            GdiFlush();
+            ExtTextOutW(dc, x - origin.0, y - origin.1, flags, (&clip_rect as *const RECT).cast(), units.as_ptr(), units.len() as u32, std::ptr::null());
         }
+        let bx0 = (x - 4).max(clip[0]);
+        let by0 = y.max(clip[1]);
+        let bx1 = text_w.map_or(clip[2], |w| (x + w + 4).min(clip[2]));
+        let by1 = if height > 0 { (y + height).min(clip[3]) } else { clip[3] };
+        canvas.note_gdi_text([bx0, by0, bx1, by1]);
     }
 }
 
@@ -995,34 +1185,85 @@ struct Glyph {
     advance: i32,
 }
 
+/// Zero-hash ASCII kerning table (`0x20..0x7f`): two 128-bit bitmasks reject non-kerning pairs
+/// in two register ops, backed by a compact power-of-two linear table for hits.
+struct AsciiKern {
+    first: u128,
+    second: u128,
+    entries: Box<[(u16, i16)]>,
+}
+
+impl AsciiKern {
+    #[inline(always)]
+    fn get(&self, a: u8, b: u8) -> i32 {
+        if ((self.first >> a) & (self.second >> b) & 1) == 0 {
+            return 0;
+        }
+        self.lookup((a as u16) << 8 | b as u16)
+    }
+
+    #[inline]
+    fn lookup(&self, key: u16) -> i32 {
+        let mask = self.entries.len() - 1;
+        let mut slot = ((key as usize).wrapping_mul(0x9E37_79B1) >> 20) & mask;
+        loop {
+            let (k, v) = self.entries[slot];
+            if k == key {
+                return v as i32;
+            }
+            if k == 0 {
+                return 0;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
 /// Direct-indexed ASCII glyph slots (`0x20..0x7f`) and kerning pairs for one `(Face, px)` pair:
 /// `u32::MAX` means not yet rasterized, else an index into `SystemText::glyphs`.
 struct AsciiGlyphs {
     key: (Face, i32),
     slots: [u32; 96],
-    kern: HashMap<(u8, u8), i32>,
+    kern: AsciiKern,
+    stamp: u32,
 }
 
 /// Reads ASCII kerning pairs (`0x20..0x7f`) for the currently selected font in `dc`.
 #[cold]
-fn read_ascii_kerning(dc: HANDLE, handle: HANDLE) -> HashMap<(u8, u8), i32> {
-    let mut map = HashMap::new();
+fn read_ascii_kerning(dc: HANDLE, handle: HANDLE) -> AsciiKern {
+    let mut pairs = Vec::new();
     // SAFETY: queries kerning pairs for a live font on a live DC.
     unsafe {
         SelectObject(dc, handle);
         let count = GetKerningPairsW(dc, 0, std::ptr::null_mut());
-        if count == 0 || count > 65_536 {
-            return map;
-        }
-        let mut raw = vec![KERNINGPAIR::default(); count as usize];
-        let got = GetKerningPairsW(dc, count, raw.as_mut_ptr()) as usize;
-        for pair in &raw[..got.min(raw.len())] {
-            if pair.amount != 0 && (0x20..0x7f).contains(&pair.first) && (0x20..0x7f).contains(&pair.second) {
-                map.insert((pair.first as u8, pair.second as u8), pair.amount);
-            }
+        if count > 0 && count <= 65_536 {
+            let mut raw = vec![KERNINGPAIR::default(); count as usize];
+            let got = (GetKerningPairsW(dc, count, raw.as_mut_ptr()) as usize).min(raw.len());
+            pairs.extend(raw[..got].iter().filter_map(ascii_kern_pair));
         }
     }
-    map
+    if pairs.is_empty() {
+        return AsciiKern { first: 0, second: 0, entries: Box::new([]) };
+    }
+    let cap = (pairs.len() * 2).next_power_of_two().max(8);
+    let (mut first, mut second, mut entries, mask) = (0u128, 0u128, vec![(0u16, 0i16); cap], cap - 1);
+    for (a, b, amt) in pairs {
+        first |= 1u128 << a;
+        second |= 1u128 << b;
+        let key = (a as u16) << 8 | b as u16;
+        let mut slot = ((key as usize).wrapping_mul(0x9E37_79B1) >> 20) & mask;
+        while entries[slot].0 != 0 && entries[slot].0 != key {
+            slot = (slot + 1) & mask;
+        }
+        entries[slot] = (key, amt);
+    }
+    AsciiKern { first, second, entries: entries.into_boxed_slice() }
+}
+
+/// Extracts one printable-ASCII kerning pair `(first, second, amount)` if non-zero.
+#[inline]
+fn ascii_kern_pair(p: &KERNINGPAIR) -> Option<(u8, u8, i16)> {
+    (p.amount != 0 && (0x20..0x7f).contains(&p.first) && (0x20..0x7f).contains(&p.second)).then_some((p.first as u8, p.second as u8, p.amount.clamp(i16::MIN as i32, i16::MAX as i32) as i16))
 }
 
 /// Slot `0..96` for printable ASCII `0x20..0x7f`.
@@ -1042,6 +1283,7 @@ pub struct SystemText {
     cover: Vec<u8>,
     other: HashMap<Pictured, u32>,
     ascii: Vec<AsciiGlyphs>,
+    stamp: u32,
 }
 
 /// A glyph picture's key: face, size, character; and with `shaping`, the glyph of its language
@@ -1059,13 +1301,14 @@ impl SystemText {
     pub fn new() -> Option<Self> {
         // SAFETY: a memory DC of the program's own, for measuring and drawing letters.
         let dc = unsafe { CreateCompatibleDC(0) };
-        (dc != 0).then(|| SystemText { fonts: Fonts::new(dc), glyphs: Vec::new(), cover: Vec::new(), other: HashMap::new(), ascii: Vec::new() })
+        (dc != 0).then(|| SystemText { fonts: Fonts::new(dc), glyphs: Vec::new(), cover: Vec::new(), other: HashMap::new(), ascii: Vec::new(), stamp: 0 })
     }
 
     /// Compacts the glyph cache when it reaches `GLYPHS`, retaining the newest half of active
     /// ASCII font tables so hot UI fonts stay cached without a full re-rasterization cliff.
     #[cold]
     fn evict_glyphs(&mut self) {
+        self.ascii.sort_by_key(|table| table.stamp);
         let keep_from = self.ascii.len() / 2;
         let mut kept_ascii = self.ascii.split_off(keep_from);
         let (mut new_glyphs, mut new_cover) = (Vec::new(), Vec::new());
@@ -1120,15 +1363,12 @@ impl SystemText {
         idx
     }
 
-    /// Finds or inserts the ASCII slot table for `(face, px)`, promoting hits to most-recent.
+    /// Finds or inserts the ASCII slot table for `(face, px)`, updating its recency stamp in place.
     fn ascii_table(&mut self, font: Font, scale: f32, key: (Face, i32)) -> usize {
+        self.stamp = self.stamp.wrapping_add(1);
         if let Some(at) = self.ascii.iter().rposition(|table| table.key == key) {
-            let last = self.ascii.len() - 1;
-            if at != last {
-                let entry = self.ascii.remove(at);
-                self.ascii.push(entry);
-            }
-            return last;
+            self.ascii[at].stamp = self.stamp;
+            return at;
         }
         self.add_ascii_table(font, scale, key)
     }
@@ -1136,11 +1376,12 @@ impl SystemText {
     #[cold]
     fn add_ascii_table(&mut self, font: Font, scale: f32, key: (Face, i32)) -> usize {
         if self.ascii.len() >= 16 {
-            self.ascii.remove(0);
+            let oldest = self.ascii.iter().enumerate().min_by_key(|(_, t)| t.stamp).map_or(0, |(i, _)| i);
+            self.ascii.remove(oldest);
         }
         let (handle, _) = self.fonts.font(font, scale);
         let kern = read_ascii_kerning(self.fonts.dc, handle);
-        self.ascii.push(AsciiGlyphs { key, slots: [u32::MAX; 96], kern });
+        self.ascii.push(AsciiGlyphs { key, slots: [u32::MAX; 96], kern, stamp: self.stamp });
         self.ascii.len() - 1
     }
 
@@ -1189,11 +1430,11 @@ impl SystemText {
     /// Draws printable ASCII `bytes` whose glyphs are already in `self.ascii[table]`.
     fn draw_ascii(&self, canvas: &mut Canvas, bytes: &[u8], [mut pen, line]: [i32; 2], table: usize, color: Color) {
         let ([cx0, cy0, cx1, cy1], ascii) = (canvas.clip_pixels(), &self.ascii[table]);
-        let (glyphs, cover, has_kern) = (&self.glyphs, &self.cover, !ascii.kern.is_empty());
+        let (glyphs, cover, has_kern) = (&self.glyphs, &self.cover, ascii.kern.first != 0);
         let mut prev = 0u8;
         for &b in bytes {
             if has_kern && prev != 0 {
-                pen += ascii.kern.get(&(prev, b)).copied().unwrap_or(0);
+                pen += ascii.kern.get(prev, b);
             }
             prev = b;
             let g = glyphs[ascii.slots[(b - 0x20) as usize] as usize];
@@ -2781,12 +3022,17 @@ impl State {
             self.in_window(at, |ui, _| ui.paint(&mut canvas));
             #[cfg(feature = "gpu")]
             if dc == 0 {
+                canvas.flush_gdi();
                 self.upload(at, area, top, high);
                 top += high;
                 continue;
             }
-            // SAFETY: copies the strip to the window (`SRCCOPY`); both are alive.
-            unsafe { BitBlt(dc, area.left, top, area.right - area.left, high, from, area.left, 0, 0x00CC_0020) };
+            // SAFETY: copies the strip to the window (`SRCCOPY`); GDI orders queued `ExtTextOutW`
+            // calls before `BitBlt`, then one `GdiFlush` frees the strip for the next band.
+            unsafe {
+                BitBlt(dc, area.left, top, area.right - area.left, high, from, area.left, 0, 0x00CC_0020);
+                GdiFlush();
+            }
             top += high;
         }
     }
@@ -3846,8 +4092,8 @@ pub fn set_win32_custom_drop_target(custom: bool) {
 
 /// Presents a [`Ui`] directly onto a caller-owned Win32 `HWND` using `taut`'s full Windows
 /// rendering engine: Direct3D 11, Direct3D 12, Vulkan or OpenGL (`gpu` / `gpu-draw` shaders and
-/// GPU ClearType glyph atlas when enabled), with automatic fallback to `taut`'s 256 KB GDI
-/// ClearType strip buffer (`BitBlt`).
+/// GPU ClearType glyph atlas when enabled), with automatic fallback to `taut`'s GDI
+/// ClearType strip buffer (`BitBlt`, 1 MiB default, tunable via [`Win32Presenter::with_strip_bytes`]).
 ///
 /// Use [`Win32Presenter::text_system`] when creating [`Ui::new`] so text renders with real
 /// Windows ClearType both on GPU (`gpu-draw`) and on the GDI strip fallback.
@@ -3883,8 +4129,16 @@ impl Drop for Win32Presenter {
 impl Win32Presenter {
     /// Attaches a presenter to a live Win32 `hwnd`, attempting `renderer` (`Renderer::Auto`,
     /// `Renderer::Direct3D11`, `Renderer::Direct3D12`, `Renderer::Vulkan`, `Renderer::OpenGL`, or
-    /// `Renderer::Cpu`). Returns `None` if `hwnd` is 0 or GDI cannot allocate a memory DC.
+    /// `Renderer::Cpu`) with the default 1 MB CPU ClearType strip buffer. Returns `None` if `hwnd`
+    /// is 0 or GDI cannot allocate a memory DC.
     pub fn new(hwnd: isize, renderer: Renderer) -> Option<Self> {
+        Self::with_strip_bytes(hwnd, renderer, DEFAULT_STRIP_PIXELS as usize * 4)
+    }
+
+    /// Attaches a presenter like [`Win32Presenter::new`], tuning the CPU ClearType strip memory
+    /// budget in bytes (clamped to `64 KiB..=16 MiB`; default is `1 MiB`). Larger strips mean
+    /// fewer paint/blit passes per frame; smaller strips minimize idle memory.
+    pub fn with_strip_bytes(hwnd: isize, renderer: Renderer, max_bytes: usize) -> Option<Self> {
         if hwnd == 0 {
             return None;
         }
@@ -3895,7 +4149,8 @@ impl Win32Presenter {
         }
         unsafe { GetClientRect(hwnd, &mut area) };
         let (wide, high) = (area.right.max(0), area.bottom.max(0));
-        let strip = Rc::new(Strip { dc, bitmap: Cell::new(0), pixels: Cell::new(std::ptr::null_mut()), width: Cell::new(0), rows: Cell::new(0) });
+        let budget = (max_bytes.clamp(MIN_STRIP_BYTES, MAX_STRIP_BYTES) / 4) as i32;
+        let strip = Strip::new(dc, budget);
         strip.fit(wide);
         #[cfg(feature = "gpu")]
         let (device, shown) = Self::init_gpu(hwnd, renderer, [wide, high]);
@@ -3929,7 +4184,7 @@ impl Win32Presenter {
     /// Creates a ClearType [`TextSystem`] bound to this presenter's strip (and `gpu-draw`'s
     /// per-glyph ClearType atlas when enabled). Pass this to [`Ui::new`].
     pub fn text_system(&self) -> Box<dyn TextSystem> {
-        Box::new(GdiText { strip: Rc::clone(&self.strip), fonts: Fonts::new(self.strip.dc) })
+        Box::new(GdiText::new(Rc::clone(&self.strip)))
     }
 
     /// The active presentation backend (`Direct3D11`, `Direct3D12`, `Vulkan`, `OpenGL`, or `Cpu`).
@@ -3977,32 +4232,34 @@ impl Win32Presenter {
     /// Presents everything that changed since the last frame (`ui.changes()`), or the full client
     /// area after creation/resize.
     pub fn present(&mut self, ui: &mut Ui) {
-        let places = ui.changes().as_slice().to_vec();
-        if self.wide <= 0 || self.high <= 0 {
-            return;
+        let (scale, all) = (ui.scale(), RECT { left: 0, top: 0, right: self.wide, bottom: self.high });
+        let (mut stack, mut count, mut overflow) = ([RECT::default(); 8], 0usize, Vec::new());
+        if std::mem::take(&mut self.full) {
+            let _ = ui.changes();
+            (stack[0], count) = (all, 1);
+        } else {
+            collect_dirty_rects(ui.changes(), scale, all, &mut stack, &mut count, &mut overflow);
         }
-        let scale = ui.scale();
-        let all = RECT { left: 0, top: 0, right: self.wide, bottom: self.high };
-        let rects: Vec<RECT> = if std::mem::take(&mut self.full) { vec![all] } else { places.iter().filter_map(|r| clip_rect(pixels_of(*r, scale), all)).collect() };
-        if rects.is_empty() {
+        let rects: &[RECT] = if overflow.is_empty() { &stack[..count] } else { &overflow };
+        if self.wide <= 0 || self.high <= 0 || rects.is_empty() {
             return;
         }
         #[cfg(feature = "gpu")]
         if self.shown.is_some() {
-            self.draw_parts(ui, 0, &rects);
-            self.present_gpu(&rects);
+            self.draw_parts(ui, 0, rects);
+            self.present_gpu(rects);
             return;
         }
         // SAFETY: acquires and releases the window DC for GDI strip `BitBlt`.
         let dc = unsafe { GetDC(self.hwnd) };
         if dc != 0 {
-            self.draw_parts(ui, dc, &rects);
+            self.draw_parts(ui, dc, rects);
             unsafe { ReleaseDC(self.hwnd, dc) };
         }
     }
 
     /// Drop-in `WM_PAINT` handler: runs `BeginPaint`, draws the damaged `rcPaint` area via GPU or
-    /// the 256 KB GDI ClearType strip, presents, and calls `EndPaint`.
+    /// the GDI ClearType strip, presents, and calls `EndPaint`.
     pub fn paint_wm_paint(&mut self, ui: &mut Ui) {
         let mut ps = PAINTSTRUCT { hdc: 0, erase: 0, paint: RECT::default(), restore: 0, update: 0, reserved: [0; 32] };
         // SAFETY: matched `BeginPaint` / `EndPaint` pair on a live window inside `WM_PAINT`.
@@ -4052,12 +4309,17 @@ impl Win32Presenter {
             ui.paint(&mut canvas);
             #[cfg(feature = "gpu")]
             if dc == 0 {
+                canvas.flush_gdi();
                 self.upload_strip_row(pixels, width, area, top, high);
                 top += high;
                 continue;
             }
-            // SAFETY: copies strip pixels to window DC (`SRCCOPY`).
-            unsafe { BitBlt(dc, area.left, top, area.right - area.left, high, from, area.left, 0, 0x00CC_0020) };
+            // SAFETY: copies strip pixels to window DC (`SRCCOPY`); GDI orders queued `ExtTextOutW`
+            // calls before `BitBlt`, then one `GdiFlush` frees the strip for the next band.
+            unsafe {
+                BitBlt(dc, area.left, top, area.right - area.left, high, from, area.left, 0, 0x00CC_0020);
+                GdiFlush();
+            }
             top += high;
         }
     }
@@ -4118,6 +4380,21 @@ impl Win32Presenter {
 fn clip_rect(a: RECT, b: RECT) -> Option<RECT> {
     let r = RECT { left: a.left.max(b.left), top: a.top.max(b.top), right: a.right.min(b.right), bottom: a.bottom.min(b.bottom) };
     (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+fn collect_dirty_rects(places: std::vec::Drain<'_, Rect>, scale: f32, all: RECT, stack: &mut [RECT; 8], count: &mut usize, overflow: &mut Vec<RECT>) {
+    for r in places {
+        let Some(clipped) = clip_rect(pixels_of(r, scale), all) else { continue };
+        if *count < stack.len() {
+            stack[*count] = clipped;
+            *count += 1;
+        } else {
+            if overflow.is_empty() {
+                overflow.extend_from_slice(stack);
+            }
+            overflow.push(clipped);
+        }
+    }
 }
 
 /// Opens the window and runs the app in it, and in the second windows it describes, until the
@@ -4212,14 +4489,14 @@ pub(crate) fn open(window: Window, app: Box<dyn FnMut(&mut Ui)>) -> HANDLE {
             SetClassLongPtrW(hwnd, -14, icon_of(window.icons, GetSystemMetrics(11)));
             SetClassLongPtrW(hwnd, -34, icon_of(window.icons, GetSystemMetrics(49)));
         }
-        let strip = Rc::new(Strip { dc: CreateCompatibleDC(0), bitmap: Cell::new(0), pixels: Cell::new(std::ptr::null_mut()), width: Cell::new(0), rows: Cell::new(0) });
+        let strip = Strip::new(CreateCompatibleDC(0), DEFAULT_STRIP_PIXELS);
         // GDI writes letters straight into the strip with no alpha: a see-through or DWM-backdrop
         // window draws all its text as a surface does, which keeps alpha (where Windows has a DC
         // to give it).
         let clear = if window.transparent || backdrop { SystemText::new() } else { None };
         let text: Box<dyn TextSystem> = match clear {
             Some(text) => Box::new(text),
-            None => Box::new(GdiText { strip: strip.clone(), fonts: Fonts::new(strip.dc) }),
+            None => Box::new(GdiText::new(strip.clone())),
         };
         let mut ui = Ui::new(text, Box::new(SystemClipboard));
         // A see-through or DWM-backdrop window opens on a page of no colour so what is behind
@@ -5047,15 +5324,17 @@ pub(crate) mod tests {
         let drawn = |language: Language| {
             // SAFETY: a memory DC of the test's own.
             let dc = unsafe { CreateCompatibleDC(0) };
-            let strip = Rc::new(Strip { dc, bitmap: Cell::new(0), pixels: Cell::new(std::ptr::null_mut()), width: Cell::new(0), rows: Cell::new(0) });
+            let strip = Strip::new(dc, DEFAULT_STRIP_PIXELS);
             strip.fit(200);
-            let mut text = GdiText { strip: strip.clone(), fonts: Fonts::new(strip.dc) };
+            let mut text = GdiText::new(strip.clone());
             text.set_language(language);
             let (width, rows) = (strip.width.get() as usize, strip.rows.get() as usize);
             // SAFETY: the strip holds `rows` rows of `width` pixels, and nothing else uses them.
             let pixels = unsafe { std::slice::from_raw_parts_mut(strip.pixels.get(), width * rows) };
             pixels.fill(0xff00_0000);
-            text.draw(&mut Canvas::new(pixels, width, rows, (0, 0), 1.0), word, 2.0, 2.0, font, Color::WHITE);
+            let mut canvas = Canvas::new(pixels, width, rows, (0, 0), 1.0);
+            text.draw(&mut canvas, word, 2.0, 2.0, font, Color::WHITE);
+            canvas.flush_gdi();
             (pixels.to_vec(), text.measure(word, font, 1.0, None))
         };
         let [own, plain, russian] = [Language::named("sr"), Language::NONE, Language::named("ru")].map(drawn);
@@ -5076,7 +5355,7 @@ pub(crate) mod tests {
         let font = Font { face, ..Font::new(24.0) };
         let forms: Vec<u16> = word.chars().map(|letter| crate::shaping::local(&file, letter, language)).collect();
         // SAFETY: a memory DC of the test's own.
-        let strip = Rc::new(Strip { dc: unsafe { CreateCompatibleDC(0) }, bitmap: Cell::new(0), pixels: Cell::new(std::ptr::null_mut()), width: Cell::new(0), rows: Cell::new(0) });
+        let strip = Strip::new(unsafe { CreateCompatibleDC(0) }, DEFAULT_STRIP_PIXELS);
         strip.fit(200);
         let (width, rows) = (strip.width.get() as usize, strip.rows.get() as usize);
         let blank = || {
@@ -5085,17 +5364,21 @@ pub(crate) mod tests {
             pixels.fill(0xff00_0000);
             pixels
         };
-        let texts: [Box<dyn TextSystem>; 2] = [Box::new(GdiText { strip: strip.clone(), fonts: Fonts::new(strip.dc) }), Box::new(SystemText::new().unwrap())];
+        let texts: [Box<dyn TextSystem>; 2] = [Box::new(GdiText::new(strip.clone())), Box::new(SystemText::new().unwrap())];
         for mut text in texts {
             text.set_language(language);
             let (mut stops, ascent) = (Vec::new(), text.metrics(font, 1.0).ascent.round() as i32);
             text.measure(word, font, 1.0, Some(&mut stops));
             let placed: Vec<(u16, [f32; 2])> = forms.iter().enumerate().map(|(n, form)| (*form, [if n == 0 { 0.0 } else { stops[n - 1] }, 0.0])).collect();
             let pixels = blank();
-            text.draw(&mut Canvas::new(pixels, width, rows, (0, 0), 1.0), word, 2.0, 2.0, font, Color::WHITE);
+            let mut canvas = Canvas::new(pixels, width, rows, (0, 0), 1.0);
+            text.draw(&mut canvas, word, 2.0, 2.0, font, Color::WHITE);
+            canvas.flush_gdi();
             let whole = pixels.to_vec();
             let pixels = blank();
-            let drew = text.draw_glyphs(&mut Canvas::new(pixels, width, rows, (0, 0), 1.0), font, ('\u{431}', file.glyph('\u{431}')), &placed, [2, 2 + ascent], Color::WHITE);
+            let mut canvas = Canvas::new(pixels, width, rows, (0, 0), 1.0);
+            let drew = text.draw_glyphs(&mut canvas, font, ('\u{431}', file.glyph('\u{431}')), &placed, [2, 2 + ascent], Color::WHITE);
+            canvas.flush_gdi();
             assert!(drew && *pixels == whole[..] && whole.iter().any(|pixel| *pixel != 0xff00_0000));
         }
     }
@@ -8207,15 +8490,20 @@ RadioButton [Two] picked: True";
         assert_eq!(unsafe { window_proc(hwnd, WM_NCLBUTTONUP, HTMAXBUTTON, l) }, 0);
         assert_eq!(max_clicks.get(), 1, "HTMAXBUTTON click must invoke custom maximize button");
 
-        // 3. Win32Presenter works cleanly on an external HWND (CPU ClearType strip + GPU when available).
+        // 3. Win32Presenter works cleanly on an external HWND (default 1 MB strip & custom with_strip_bytes).
         let mut presenter = Win32Presenter::new(hwnd, Renderer::Cpu).expect("Win32Presenter::new");
         let mut ext_ui = Ui::new(presenter.text_system(), Box::new(SystemClipboard));
-        ext_ui.resize(Size { w: 320.0, h: 180.0 }, 1.0);
+        ext_ui.resize(Size { w: 1280.0, h: 800.0 }, 1.0);
         ext_ui.run(&mut |ui| _ = ui.label("ClearType AVATAR To Way"));
-        presenter.resize(320, 180);
+        presenter.resize(1280, 800);
+        assert_eq!(presenter.strip.rows.get(), 204, "1 MB default strip at 1280px wide should be 204 rows");
         presenter.present(&mut ext_ui);
         assert_eq!(presenter.renderer(), Renderer::Cpu);
         drop(presenter);
+        let mut small = Win32Presenter::with_strip_bytes(hwnd, Renderer::Cpu, 256 * 1024).expect("with_strip_bytes");
+        small.resize(1280, 800);
+        assert_eq!(small.strip.rows.get(), 51, "256 KB tuned strip at 1280px wide should be 51 rows");
+        drop(small);
 
         // 4. SystemText loads ASCII kerning pairs and preserves hot ASCII tables on eviction.
         let mut sys_text = SystemText::new().expect("SystemText::new");
@@ -8230,5 +8518,122 @@ RadioButton [Two] picked: True";
 
         set_win32_message_hook(None);
         unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn batched_gdi_text_is_pixel_identical_and_flushes_lazily_on_overlap() {
+        let strip = Strip::new(unsafe { CreateCompatibleDC(0) }, DEFAULT_STRIP_PIXELS);
+        strip.fit(320);
+        let (w, h) = (strip.width.get() as usize, strip.rows.get() as usize);
+        let mut text = GdiText::new(strip.clone());
+        let bg = 0xff18_1c26u32;
+
+        // 1. Batched ExtTextOutW(ETO_CLIPPED) + cached font/color matches legacy SaveDC/TextOutW
+        //    bit-for-bit across multiple fonts, colors, clips, and non-zero strip origins.
+        let origin = (0, 40);
+        let draws = [
+            ("file_00123.txt", 12.0, 48.0, Font::new(14.0), Color::rgb(0xe6edf3), Some(rect(12.0, 46.0, 120.0, 22.0))),
+            ("1,024 KB", 150.0, 48.0, Font::new(14.0), Color::rgb(0x8b949e), None),
+            ("Header Bold", 12.0, 76.0, Font::new(15.0).bold(), Color::rgb(0xffffff), Some(rect(12.0, 74.0, 70.0, 20.0))),
+            ("fn main() {}", 12.0, 104.0, Font::new(13.0).mono(), Color::rgb(0x7ee787), None),
+            ("Clipped edge text", 240.0, 104.0, Font::new(14.0).italic(), Color::rgb(0xf0b429), Some(rect(240.0, 100.0, 50.0, 18.0))),
+        ];
+
+        // Batched path (explicitly flushed before CPU readback).
+        let batched = {
+            let pixels = unsafe { std::slice::from_raw_parts_mut(strip.pixels.get(), w * h) };
+            pixels.fill(bg);
+            let mut canvas = Canvas::new(pixels, w, h, origin, 1.0);
+            for &(s, x, y, font, color, clip) in &draws {
+                let held = clip.map(|r| canvas.clip(r));
+                // Interleave measurement on the same strip DC to prove `selected_font` stays in sync.
+                let _ = text.measure(s, font, 1.0, None);
+                text.draw(&mut canvas, s, x, y, font, color);
+                if let Some(prev) = held {
+                    canvas.restore_clip(prev);
+                }
+            }
+            assert!(canvas.has_pending_gdi(), "disjoint text draws should stay batched without premature GdiFlush");
+            canvas.flush_gdi();
+            pixels.to_vec()
+        };
+
+        // Reference legacy SaveDC + SetViewportOrgEx + IntersectClipRect + TextOutW + RestoreDC + GdiFlush path.
+        let reference = {
+            let pixels = unsafe { std::slice::from_raw_parts_mut(strip.pixels.get(), w * h) };
+            pixels.fill(bg);
+            for &(s, x, y, font, color, clip) in &draws {
+                let (handle, _) = text.fonts.font(font, 1.0);
+                let units: Vec<u16> = s.encode_utf16().collect();
+                let [c0, c1, c2, c3] = match clip {
+                    Some(r) => [
+                        (r.x.round() as i32).max(origin.0),
+                        (r.y.round() as i32).max(origin.1),
+                        ((r.x + r.w).round() as i32).min(origin.0 + w as i32),
+                        ((r.y + r.h).round() as i32).min(origin.1 + h as i32),
+                    ],
+                    None => [origin.0, origin.1, origin.0 + w as i32, origin.1 + h as i32],
+                };
+                let ink = color.0;
+                unsafe {
+                    let saved = SaveDC(strip.dc);
+                    SetViewportOrgEx(strip.dc, -origin.0, -origin.1, std::ptr::null_mut());
+                    IntersectClipRect(strip.dc, c0, c1, c2, c3);
+                    SelectObject(strip.dc, handle);
+                    SetBkMode(strip.dc, 1);
+                    SetTextColor(strip.dc, (ink >> 16 & 0xff) | (ink & 0xff00) | (ink & 0xff) << 16);
+                    TextOutW(strip.dc, x.round() as i32, y.round() as i32, units.as_ptr(), units.len() as i32);
+                    RestoreDC(strip.dc, saved);
+                    GdiFlush();
+                }
+                strip.selected_font.set(0);
+                strip.text_color.set(u32::MAX);
+            }
+            pixels.to_vec()
+        };
+        assert_eq!(batched, reference, "batched ExtTextOutW(ETO_CLIPPED) must be bit-for-bit identical to legacy SaveDC/TextOutW");
+
+        // 2. Overlap-checked lazy GdiFlush: stacked 22px table rows do NOT flush; overlapping
+        //    overlay rect DOES flush GDI first so the overlay paints strictly on top (z-order).
+        let pixels = unsafe { std::slice::from_raw_parts_mut(strip.pixels.get(), w * h) };
+        pixels.fill(bg);
+        let mut canvas = Canvas::new(pixels, w, h, (0, 0), 1.0);
+        for row in 0..8 {
+            let ry = (row * 22) as f32;
+            canvas.rect(rect(0.0, ry, 320.0, 22.0), if row % 2 == 0 { Color::rgb(0x181c26) } else { Color::rgb(0x1e2430) });
+            assert!(row == 0 || canvas.has_pending_gdi(), "row {row} background falsely flushed prior row text");
+            text.draw(&mut canvas, "Underlying text row", 16.0, ry + 1.0, Font::new(14.0), Color::WHITE);
+            assert!(canvas.has_pending_gdi(), "text draw should queue pending GDI bounds");
+        }
+        // Overlapping modal/overlay box over row 0 (y = 0..24, x = 20..120): MUST flush GDI before CPU write.
+        let overlay = Color::rgb(0xdc2626);
+        canvas.rect(rect(20.0, 0.0, 100.0, 24.0), overlay);
+        assert!(!canvas.has_pending_gdi(), "overlapping overlay rect must flush queued GDI text first");
+        canvas.flush_gdi();
+        // Every pixel inside the opaque overlay rect must be exact overlay color (no late GDI text bleed-through).
+        for y in 0..24 {
+            for x in 20..120 {
+                assert_eq!(pixels[y * w + x], overlay.0, "z-order violation at ({x}, {y})");
+            }
+        }
+
+        // 3. Fast ASCII `Fonts::measure_one` matches Win32 `GetTextExtentExPointW` exactly (width & stops).
+        for &font in &[Font::new(14.0), Font::new(14.0).bold(), Font::new(14.0).italic(), Font::new(13.0).mono()] {
+            for sample in ["AVATAR To Way", "file_00123.txt", "1,024 KB", "fn main() { let x = 42; }"] {
+                let mut fast_stops = Vec::new();
+                let fast_w = text.measure(sample, font, 1.25, Some(&mut fast_stops));
+                let (handle, _) = text.fonts.font(font, 1.25);
+                let units: Vec<u16> = sample.encode_utf16().collect();
+                let (mut each, mut sz) = (vec![0i32; units.len()], POINT::default());
+                unsafe {
+                    SelectObject(strip.dc, handle);
+                    GetTextExtentExPointW(strip.dc, units.as_ptr(), units.len() as i32, 0, std::ptr::null_mut(), each.as_mut_ptr(), &mut sz);
+                }
+                strip.selected_font.set(handle);
+                assert_eq!(fast_w, sz.x as f32 / 1.25, "width mismatch for {font:?} {sample:?}");
+                let want_stops: Vec<f32> = each.iter().map(|&d| d as f32 / 1.25).collect();
+                assert_eq!(fast_stops, want_stops, "stops mismatch for {font:?} {sample:?}");
+            }
+        }
     }
 }
