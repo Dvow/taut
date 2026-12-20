@@ -3,6 +3,12 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.9.2 (2026-12-20)
+
+- **Linux / X11 build fix:** handled `HitTest::MaximizeButton` in `x11::Host::take_hold` and fixed
+  a borrow conflict when setting secondary window native handles in `x11::Host::keep_up` (regression
+  introduced in `0.9.0`).
+
 ## 0.9.1 (2026-12-20)
 
 - **Updated crate, docs.rs, README, and GitHub Pages metadata:** aligned top-level summaries and

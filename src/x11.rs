@@ -2626,7 +2626,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
         let grip = self.grip(at, pt(e.x as f32 / self.scale, e.y as f32 / self.scale));
         let (conn, shown) = (self.conn.clone(), &mut self.windows[at]);
         let [across, down] = match grip {
-            HitTest::Client => return false,
+            HitTest::Client | HitTest::MaximizeButton => return false,
             HitTest::TitleBar => [0, 0],
             HitTest::Edge(across, down) => [across, down],
         };
@@ -3003,9 +3003,11 @@ impl<App: FnMut(&mut Ui)> Host<App> {
                 // SAFETY: the first window and the input method are the display's, and live as
                 // long as the host.
                 let opened = unsafe { Shown::second(&self.conn, self.method, first, known, title, scale, (size, at, opening)) };
-                self.ui.in_window(known, |ui| ui.set_native_window_handle(Some(opened.id as isize)));
                 self.windows.push(opened);
             }
+        }
+        for (known, id) in self.windows[before..].iter().filter_map(|shown| Some((shown.known?, shown.id as isize))) {
+            self.ui.in_window(known, |ui| ui.set_native_window_handle(Some(id)));
         }
         if self.windows.len() > before {
             self.sync_refresh();
