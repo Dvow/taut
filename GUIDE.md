@@ -1365,10 +1365,11 @@ if rerun {
   rate (`ui.set_refresh_hz(hz)`), and run again when `ui.wake_in()` is due: double clicks,
   tooltips, blinking, notices and glides need it.
 - `Ui::new(platform::system_text(), ..)` uses system fonts on any surface. On Windows,
-  `platform::Messages` turns a window's messages into `Event`s, `platform::Win32Presenter` renders
-  directly onto a caller-owned `HWND` using `taut`'s GPU (`gpu`/`gpu-draw`) and 256 KB GDI
-  ClearType strip engines, and `platform::set_win32_message_hook` / `set_win32_custom_drop_target`
-  extend `taut::run()` with custom Win32 messages and OLE drop targets.
+  `platform::Messages` turns a window's messages into `Event`s, `platform::Win32Presenter` (or
+  `Win32Presenter::with_strip_bytes`) renders directly onto a caller-owned `HWND` using `taut`'s
+  GPU (`gpu`/`gpu-draw`) and batched 1 MB GDI ClearType strip engines, and
+  `platform::set_win32_message_hook` / `set_win32_custom_drop_target` extend `taut::run()` with
+  custom Win32 messages and OLE drop targets.
 - As a whole screen, call `ui.show_pointer()` last to draw the pointer (`examples/desktop.rs`;
   headless with `-- --frames <folder>`).
 - Sharing input with a host: forward everything, run, then ask `ui.wants_pointer()` and

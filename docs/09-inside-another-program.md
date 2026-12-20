@@ -377,7 +377,9 @@ a mouse move redraws about 0.1% of the screen in about 50 µs, describing and dr
 - A host feeds input, runs the `Ui`, and shows its pixels: a window, a game, a DLL or a bare
   screen.
 - `Color::NONE` as background lets the interface overlay anything.
-- Copy only what changed, only when it did; most frames cost nothing.
+- Copy only what changed (`surface.update` / `surface.upload`), paint directly into a caller-owned
+  slice (`surface.update_into` / `redraw_into`), or on Windows attach `platform::Win32Presenter`
+  (with `with_strip_bytes`) directly to any `HWND`; most frames cost nothing.
 - `wants_pointer` and `wants_keyboard` say who owns the input.
 
 Next: [coming from egui or Dear ImGui](10-coming-from-egui-or-dear-imgui.md).

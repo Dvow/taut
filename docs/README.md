@@ -5,14 +5,15 @@ Android, and the web (`wasm32`)**. It runs fast on the CPU with no third-party c
 view, with optional native GPU rendering (**Direct3D 11/12, Vulkan, OpenGL, Metal, WebGL2**) and
 **HDR**.
 
-- **Zero dependencies & link-stripped:** 0 crates; a hello-world window is ~339 KB on Windows.
-- **Fast partial updates:** ~8–9 µs virtualized list update, ~2 ns quiet pointer move, 0% idle CPU,
-  plus native GPU offscreen `opacity` layers and Dual-Kawase `backdrop_blur` (`gpu-draw`).
+- **Zero dependencies & link-stripped:** 0 crates; a hello-world window is 381.5 KB on Windows (`v0.9.3`).
+- **Fast partial updates:** 8.8 µs virtualized 10,000-row hover, 2.1 ns quiet pointer move, 0% idle
+  CPU, 0.89 ms full 1280×800 Windows CPU ClearType strip paint + `BitBlt`, plus native GPU offscreen
+  `opacity` layers and Dual-Kawase `backdrop_blur` (`gpu-draw`).
 - **Native accessibility:** UI Automation, AT-SPI, NSAccessibility, UIAccessibility, Android
   accessibility nodes, and Web ARIA.
 - **Batteries included:** tables, `TreeTable`, virtualized lists & `tile_grid`, docking, Rope
-  `CodeEditor`, rich text, Markdown, charts, node graphs, SVG, PDF/printing, and headless `Trial`
-  testing.
+  `CodeEditor`, rich text, Markdown, charts, node graphs, SVG, PDF/printing, `Win32Presenter`,
+  direct-to-slice `Surface::update_into`, and headless `Trial` testing.
 
 Repository: [github.com/Dvow/taut](https://github.com/Dvow/taut) · Crate: [crates.io/crates/taut](https://crates.io/crates/taut) · API docs: [docs.rs/taut](https://docs.rs/taut)
 

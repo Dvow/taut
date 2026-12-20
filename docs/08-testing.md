@@ -76,6 +76,7 @@ assert!(trial.has(Role::Text, "Ada") && trial.has(Role::Text, "Alan"));
 | List everything, one line each | `trial.dump()` (printed when `find` fails) |
 | Save a picture | `trial.save_png("shot.png")` |
 | Compare with a saved picture | `trial.looks_like("tests/looks/main.png")` |
+| Drive a secondary window by title | `trial.window("Settings").press(Role::Button, "OK")` |
 | Read or change app state | `trial.app` |
 
 Parts are found by `Role`, which may not match other libraries' words:

@@ -17,7 +17,9 @@ Every feature, by area. Gaps: [what is missing](what-is-missing.md). Calls: the
   it. Frosted glass (`.backdrop_blur`), per-corner radii (`.radii`), per-side borders
   (`.border_sides`), custom outer and inset shadows (`.shadow_with`), and 2D box transforms
   (`.scale`, `.rotate`).
-- Closure-scoped containers (`.with(|ui| …)`), scoped ids (`ui.scope`, `ui.push_id`), spring
+- Closure-scoped containers everywhere (`.with(|ui| …)` plus `window_with`, `dialog_with`,
+  `table_with`, `rows_with`, `menu_bar_with`, `menu_button_with`, `context_menu_with`, and
+  `tree_view_with`), scoped ids (`ui.scope`, `ui.push_id`), memoized subtrees (`ui.memo`), spring
   physics (`ui.spring`), and an optional F12 live box inspector overlay (`ui.devtools_toggle`).
 - Programmatic scrolling, stay-at-end for chats and logs, scroll into view; `ui.available_size` to fit
   content in the same run.
@@ -26,12 +28,14 @@ Every feature, by area. Gaps: [what is missing](what-is-missing.md). Calls: the
 
 - **Text and buttons:** labels, paragraphs, mixed-style text with links, icons, buttons, toggle
   buttons, buttons with icons or pictures.
-- **Values:** tick boxes, switches, radio buttons, segmented choices; sliders (two knobs,
-  stepped, curved, with value); numbers dragged or typed, with range, unit and validation.
-- **Input:** text boxes, password box, select box, filterable combo box, suggestions, colour
-  picker, date, date range, time, date and time.
-- **Navigation:** tabs (closable, reorderable), folds, trees (lazy for huge trees), selectable
-  rows with multi-select.
+- **Values:** tick boxes, tri-state mixed check boxes (`ui.tri_checkbox`), switches, radio buttons,
+  segmented choices; sliders (two knobs, stepped, curved, with value); numbers dragged or typed
+  (decimal or hexadecimal via `ui.hex`), with range, unit and validation.
+- **Input:** text boxes, password box, keybinding capture (`ui.keystroke_box`), select box,
+  filterable combo box, suggestions, colour picker, date, date range, time, date and time.
+- **Navigation:** tabs (closable, reorderable), folds, trees (lazy for huge trees), multi-column
+  `TreeTable` (`ui.tree_table`), selectable rows with multi-select, rubber-band `ui.marquee` and
+  `ui.edge_auto_scroll`.
 - **Overlays:** file dialog, tooltips, dialogs, command palette, toasts, popovers, splitters.
 - **Web and mobile:** breadcrumbs, steps, pagination, tags and tag input, ratings, search box,
   split button, avatar, card, banner, shortcut labels, loading placeholders.
@@ -97,10 +101,13 @@ Popovers anchored to their button.
 
 ## Code, inspector, rich text
 
-- **Code box:** syntax colouring from data (`Syntax`: Rust, C, Python, JavaScript, custom),
-  multiple cursors, undo, folding; the system's keyboard on Android (no suggestions or capitals;
-  its deletes keep each selection); comments and strings spell-checked when asked
-  (`ui.check_spelling`), all told to readers; cost is the visible lines.
+- **Code box:** Rope-backed `CodeEditor` (O(log n) edits on 100k+ line files, LSP UTF-16 byte/line
+  conversion, incremental edit tracking with `edits_overflowed`, diagnostics, gutter marks, inline
+  ghost text, inlay hints, built-in find/replace bar), syntax colouring from data (`Syntax`: Rust,
+  C, Python, JavaScript, custom, optional case-insensitive keywords), multiple cursors, undo,
+  folding; the system's keyboard on Android (no suggestions or capitals; its deletes keep each
+  selection); comments and strings spell-checked when asked (`ui.check_spelling`), all told to
+  readers; cost is the visible lines.
 - **Inspector:** an app value as name/editor rows; folding sections, editable lists, filter,
   changed marks, reset, undo, several values at once.
 - **Rich text:** styled pieces with links, icons and pictures in one wrapping paragraph; editable
@@ -249,9 +256,11 @@ Popovers anchored to their button.
   example as an APK.
 - Any number of windows sharing app state; several screens; four kinds of second window (normal,
   tool, dialog, always on top); close requests that can be refused, also at logoff.
-- Frameless windows with app-drawn title strips (real title bar on Windows: snapping works);
-  full screen; transparent windows; native OS backdrop vibrancy (`Window::backdrop`: Windows 11
-  Mica/Acrylic, macOS vibrancy).
+- Frameless windows with app-drawn title strips (real title bar on Windows: snapping works, plus
+  Windows 11 Snap Layouts flyout via `ui.set_maximize_button` / `HitTest::MaximizeButton` and
+  auto-hide taskbar edge inset); full screen; transparent windows; native OS backdrop vibrancy
+  (`Window::backdrop`: Windows 11 Mica/Acrylic, macOS vibrancy); native window handles
+  (`Ui::native_window_handle`) and live monitor refresh rate (`Ui::refresh_hz` / `set_refresh_hz`).
 - Saved state: docks, tables, panels, windows, pan-zoom views, window position, recent colours,
   one line of text each;
   `taut::storage` writes atomically to the settings folder.
@@ -302,9 +311,11 @@ Popovers anchored to their button.
 
 ## Input and accessibility
 
-- **Keyboard & gamepad:** Tab order, Enter and Space, arrows for menus, sliders and spatial focus;
-  radio groups and tab rows are one stop each; `ui.gamepad_button` and dynamic XInput
-  `ui.poll_gamepad()` for controller navigation.
+- **Keyboard, mouse & gamepad:** Tab order, Enter and Space, arrows for menus, sliders and spatial
+  focus; OEM punctuation keys across Windows, Linux, macOS and the web; middle-click
+  (`Response::middle_clicked`) and mouse Back/Forward (`Button::Back`/`Forward`); radio groups and
+  tab rows are one stop each; `ui.gamepad_button` and dynamic XInput `ui.poll_gamepad()` for
+  controller navigation.
 - **Touch** (`touch`; Windows, X11, Wayland, iOS, Android): tap, long press, inertial scrolling, pinch zoom;
   pens with pressure, tilt and eraser; touchpad pinch.
 - **Screen readers** (UI Automation, AT-SPI, NSAccessibility, UIAccessibility, Android's `AccessibilityNodeProvider`): role, name, state, position and shortcut for every
@@ -317,12 +328,18 @@ Popovers anchored to their button.
 
 ## Without a window
 
-- `Surface`: draw into memory for any renderer, as a transparent overlay, or in tests;
-  `ui.wants_pointer()` and `ui.wants_keyboard()` split input with the host.
+- `Surface`: draw into memory for any renderer (or directly into a caller-owned `&mut [u32]` via
+  `Surface::update_into` / `redraw_into`, zero-copy shared pictures via `Ui::add_shared_picture`),
+  as a transparent overlay, or in tests; `ui.wants_pointer()` and `ui.wants_keyboard()` split input
+  with the host.
+- On Windows, `platform::Win32Presenter` (with `with_strip_bytes`) attaches `taut`'s GPU (`gpu` /
+  `gpu-draw`) and batched 1 MB GDI ClearType strip engines directly to any caller-owned `HWND`, and
+  `platform::set_win32_message_hook` / `set_win32_custom_drop_target` extend `taut::run()`.
 - Layers for Direct3D 9, 11 and 12, OpenGL, OpenGL ES, Vulkan and Metal; `Surface::upload` for
   any other renderer's texture upload; a DLL with a C interface (`examples/overlay.rs` and
   `include/taut.h`).
 - A whole desktop on a pixel buffer, pointer drawn by the library: a mouse move at 1280×720
   redraws about 0.1% of the screen in about 50 µs.
-- `testing::Trial`: a window with no screen, driven as a user would; parts found as a screen
-  reader finds them; every step checks partial against full redraw. Unused, it adds nothing.
+- `testing::Trial`: a window with no screen, driven as a user would (including secondary windows
+  via `trial.window("title")`); parts found as a screen reader finds them; every step checks
+  partial against full redraw. Unused, it adds nothing.

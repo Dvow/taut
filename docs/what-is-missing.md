@@ -348,8 +348,7 @@ Known gaps and limits. Features: [what is in it](what-is-in-it.md).
 
 - Only the first window can be transparent. Windows: a full 32-bit copy, greyscale text, clicks
   pass through clear areas. X11: clicks don't pass through; black without a compositor.
-- Window managers may keep a frame on frameless windows. Windows: maximized frameless windows
-  cover an auto-hide task bar; no snap layout menu on app-drawn buttons.
+- Window managers may keep a frame on frameless windows.
 - Dragging out of a window on Windows never observed end to end; no drag image; no copy-only
   option; X11 waits up to 10 s for a silent target.
 - Linux opens files only via `xdg-open`. Opening was tested only against stand-ins.

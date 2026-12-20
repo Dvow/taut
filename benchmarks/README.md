@@ -2,7 +2,7 @@
 
 Reproducible, apples-to-apples benchmark suite comparing **taut** against all GUI libraries listed in `docs/beside-other-libraries.md`:
 
-- **taut** (`0.3.0`, path dependency `..`, zero external crates)
+- **taut** (`0.9.3`, path dependency `..`, zero external crates)
 - **GPUI** (`0.3.0` + `gpui_platform 0.3.0`, Zed's GPU-accelerated framework)
 - **egui** (`0.38.1` + `eframe 0.38.1`)
 - **iced** (`0.14.0`, `iced_tiny_skia 0.14.1`)

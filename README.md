@@ -38,17 +38,19 @@ takes `&mut` to what it changes and returns what the user did.
 
 ## Why taut
 
-- **Small:** the program above is 339 KB on Windows (319 KB with `opt-level = "z"`), 758 KB on
+- **Small:** the program above is 381.5 KB on Windows (`opt-level = "s"`, LTO, stripped), 758 KB on
   Linux (Dioxus 2.8 MB, Tauri 2.9 MB, iced 5.4 MB, GPUI 6.2 MB, egui 7.6 MB, Slint 7.8 MB). Only
   the parts called are compiled in.
 - **No dependencies:** 0 crates (iced 202, egui 228, Tauri 277, Slint 325, GPUI 334, Dioxus 356).
   No GPU needed.
-- **Fast:** a 1,000-row window is described and redrawn in 115 µs (one frame: Dear ImGui 183 µs,
-  egui 5,716 µs); a change in a virtualized list costs 8–9 µs to finished pixels (Slint 129 µs,
-  GPUI 236 µs before GPU draw, egui 336 µs), and a quiet pointer move 2 ns. Idle costs nothing.
+- **Fast:** a 1,000-row window is described and redrawn in 77 µs (one frame: Dear ImGui 183 µs,
+  egui 5,716 µs); a change in a 10,000-row virtualized list costs 8.8 µs to finished pixels (Slint
+  128.5 µs, GPUI 236 µs before GPU draw, egui 336.4 µs), and a quiet pointer move 2.1 ns. On
+  Windows, batched GDI ClearType (`ExtTextOutW` + lazy `GdiFlush` + 1 MB strip) paints and blits
+  a full 1280×800 30×4 table in 0.89 ms. Idle costs nothing.
 - **Accessible:** full keyboard use; screen readers through UI Automation, AT-SPI,
   NSAccessibility, UIAccessibility and Android's accessibility nodes.
-- **Tested:** over 1,100 tests on Windows 11, Ubuntu and Arch Linux, and on macOS 26, the iOS 26 simulator and an Android 15 emulator; every
+- **Tested:** over 1,250 tests on Windows 11, Ubuntu and Arch Linux, and on macOS 26, the iOS 26 simulator and an Android 15 emulator; every
   interface test checks partial against full redraw, pixel for pixel; every parser of outside
   data is fuzzed.
 
@@ -114,15 +116,16 @@ changed ([chapter 9](docs/09-inside-another-program.md)):
 | OpenGL 3.3+, OpenGL ES 3.0+ | `layer_opengl` | `layer.draw(&mut ui)` |
 | Vulkan 1.0+ | `layer_vulkan` | `layer.draw(&mut ui, commands, area)` |
 | Metal (macOS, iOS) | `layer_metal` | `layer.draw(&mut ui, encoder, area)` |
-| wgpu, bgfx, Skia, any other | `Surface::upload` | your `write_texture` of each changed place |
+| Existing Win32 `HWND` | `platform::Win32Presenter` | `presenter.present(&mut ui)` (GPU or 1 MB GDI ClearType strip) |
+| wgpu, bgfx, Skia, any other | `Surface::upload` / `update_into` | your `write_texture` or direct write into a caller buffer |
 
 ## Beside other Rust libraries
 
-A label and a button, built for size on Windows, 2026-12-18:
+A label and a button, built for size on Windows (`taut 0.9.3`, 2026-12-20; others 2026-12-18):
 
 | | taut | GPUI | egui | iced | Slint |
 | --- | --- | --- | --- | --- | --- |
-| Program | 339 KB | 6.2 MB | 7.6 MB | 5.4 MB | 7.8 MB |
+| Program | 381.5 KB | 6.2 MB | 7.6 MB | 5.4 MB | 7.8 MB |
 | Other crates | 0 | 334 | 228 | 202 | 325 |
 | Drawn by | CPU; shown by Direct3D 11/12, Vulkan, OpenGL, Metal or the CPU, same pixels; or drawn by any of them (`gpu-draw`) | GPU (Direct3D 11, Metal, Vulkan through Blade) | GPU (wgpu or OpenGL) | GPU (wgpu), or CPU | GPU (OpenGL, Skia), or CPU |
 | Screen readers | own (UI Automation, AT-SPI, NSAccessibility, UIAccessibility, Android) | AccessKit | AccessKit | none in 0.14 | AccessKit |

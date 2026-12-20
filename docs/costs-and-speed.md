@@ -73,13 +73,13 @@ dialog are compiled in only when called. What calls can't reveal is a feature, o
 - Linux is larger by Rust's backtrace support (about 165 KB) and by carrying X11, Wayland and
   AT-SPI, since which is needed is known only at run time.
 
-Same window, same profile (Windows, 2026-12-19, `rustc 1.100.1`, `benchmarks/run.ps1`): taut
-0.7.0 366.5 KB (0 third-party crates); Dioxus 0.7.10 (WebView2) 2.8 MB,
+Same window, same profile (Windows, `rustc 1.100.1`, `benchmarks/run.ps1`): taut
+0.9.3 381.5 KB (0 third-party crates, 2026-12-20); Dioxus 0.7.10 (WebView2) 2.8 MB,
 356 crates; Tauri 2.13.1 (WebView2, embedded HTML) 2.9 MB, 277 crates; iced 0.14.0 (wgpu, tiny-skia)
 5.4 MB, 202 crates; GPUI 0.3.0 (Direct3D 11, AccessKit) 6.2 MB, 334 crates; egui 0.38.1 (eframe,
 wgpu, glow, AccessKit) 7.6 MB, 228 crates; Slint 1.19.1 (femtovg, software, AccessKit) 7.8 MB, 325
-crates; Dear ImGui 0.12.0 (core C++ library alone, no window or renderer) 349 KB, 14 crates. Private
-memory (2026-11-11): egui 126.7 MB, iced 17.2 MB, Slint 7.3 MB.
+crates; Dear ImGui 0.12.0 (core C++ library alone, no window or renderer) 349 KB, 14 crates (others
+2026-12-18). Private memory (2026-11-11): egui 126.7 MB, iced 17.2 MB, Slint 7.3 MB.
 
 ## GPU or CPU
 
@@ -211,17 +211,38 @@ math:
 | 3840×2160 | 99,161 | 149,094 | 4,504 | 7,306 | 4,357 | 5,927 |
 | Frame, 3840×2160 | 110 ms | 159 ms | 16 ms | 20 ms | 16 ms | 18 ms |
 
-4K (`3840×2160`) with `v0.7.0` native GPU offscreen layers, Dual-Kawase `backdrop_blur`, and
-background-independent Windows ClearType glyph caching (Windows 11, RTX 2080 Ti, 2026-12-19,
+4K (`3840×2160`) with native GPU offscreen layers, Dual-Kawase `backdrop_blur`, and
+background-independent Windows ClearType glyph caching (Windows 11, RTX 2080 Ti, `taut 0.9.3`,
+2026-12-20,
 `cargo test --release --lib --features gpu-draw -- gpu_4k_live_frosted_overlay_and_scrolling_benchmark --ignored --nocapture`,
 108 rounded cards × 2 GDI labels, 60 frames after 12 warmup frames, 0 steady uploads, 0 CPU
 patches):
 
 | 4K (`3840×2160`) workload | Direct3D 11 CPU (µs) | Direct3D 11 GPU+sync (µs) | CPU (GDI, µs) | Speedup |
 | --- | ---: | ---: | ---: | ---: |
-| Scrolling cards (steady bg) | 585 | 1,482 | 5,074 | 3.4× |
-| All-changed animated card bg | 505 | 1,312 | 5,258 | 4.0× |
-| Live-moving frosted `backdrop_blur(12)` + `opacity(0.85)` over scroll | 796 | 1,132 | 9,034 | 8.0× |
+| Scrolling cards (steady bg) | 794 | 1,602 | 10,188 | 6.4× |
+| All-changed animated card bg | 650 | 1,526 | 9,558 | 6.3× |
+| Live-moving frosted `backdrop_blur(12)` + `opacity(0.85)` over scroll | 778 | 1,178 | 12,542 | 10.6× |
+
+Windows CPU ClearType strip batching (`v0.9.3`, `Win32Presenter`, 1280×800 full-pane repaint of a
+30-row × 4-column table = 122 live-changing ClearType labels + alternating row backgrounds, median
+of 200 frames, Ryzen 5 5600X, 2026-12-20):
+
+| Path | `ui.run` (layout + measure) | Paint / `BitBlt` | Total | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `Surface` + `SystemText` | 0.045 ms | 0.341 ms (CPU only) | 0.386 ms | Full 4 MB back-buffer, greyscale AA |
+| `Win32Presenter` (1 MB default strip) | 0.039 ms | 0.888 ms (ClearType + `BitBlt`) | 0.927 ms | Batched `ExtTextOutW`, lazy `GdiFlush`, 4 strips |
+| `Win32Presenter::with_strip_bytes` (256 KB) | 0.039 ms | 1.068 ms (ClearType + `BitBlt`) | 1.107 ms | Minimal strip RAM (16 strips) |
+| `Win32Presenter::with_strip_bytes` (4 MB) | 0.039 ms | 0.837 ms (ClearType + `BitBlt`) | 0.876 ms | Fewer passes (2 strips) |
+
+- Since `v0.9.3`, Windows CPU `GdiText` issues a single batched `ExtTextOutW(ETO_CLIPPED)` per
+  label (with transparent `SetBkMode` set once per `Strip`, cached font/color shared with `Fonts`,
+  and overlap-checked lazy `GdiFlush()` on `Canvas` so disjoint table rows incur 0 flushes per
+  strip while overlapping overlays/dialogs stay 100% z-order exact) and caches TrueType ASCII
+  advances via `GetCharABCWidthsW` for zero-syscall ASCII measurement.
+- Raising the default strip budget from 256 KB (`51` rows at 1280 px) to 1 MB (`204` rows at
+  1280 px, tunable from `64 KiB` to `16 MiB` via `Win32Presenter::with_strip_bytes`) cuts
+  full-pane CPU ClearType repaint latency 3.5–4× vs `v0.9.1` while keeping low idle private memory.
 
 - Where the CPU fills or blends many pixels (large windows, scrolling), drawing on the GPU takes
   a fifth to a twelfth of the CPU time; with gradients and shapes, 13 to 22 times less.
@@ -283,7 +304,7 @@ Dear ImGui and egui frames end at GPU triangle lists; taut's include finished pi
 - Long lists belong in `rows`, `list` or a table, so cost doesn't grow with length.
 - Dragging describes at most twice per move; moving a panel doesn't re-lay out.
 
-### Side-by-side suite (2026-12-18)
+### Side-by-side suite (`taut 0.9.3`, 2026-12-20; others 2026-12-18)
 
 The same 1200×800 window (bar 44, rows 38, gap 6; 100 / 1,000 / 10,000 rows) built and run on the
 same machine (`rustc 1.100.1`, Windows 11, Ryzen 5 5600X) via `benchmarks/run.ps1`; best of N runs.
@@ -294,7 +315,7 @@ move in ns:
 
 | Virtualized list (10,000 rows) | Ends at | Hover (µs) | Click (µs) | Whole redraw (µs) | Quiet move (ns) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **taut 0.7.0** (`rows`) | pixels | 8.4 | 8.9 | 174.8 | 2.5 |
+| **taut 0.9.3** (`rows`) | pixels | 8.8 | 9.4 | 178.3 | 2.1 |
 | Dear ImGui 0.12.0 (`ListClipper`) | GPU triangles | 17.0 | 17.2 | 17.0 | 17,000 |
 | Slint 1.19.1 (`ListView`) | pixels | 128.5 | 215.4 | 652.2 | 5,363 |
 | GPUI 0.3.0 (`uniform_list`) | GPU scene | 236.0 | 268.8 | 264.4 | 1,211 |
@@ -302,19 +323,20 @@ move in ns:
 
 | Plain scroll column (10,000 rows) | Ends at | Hover (µs) | Click (µs) | Whole redraw (µs) | Quiet move (ns) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **taut 0.7.0** | pixels | 783 | 1,185 | 1,164 | 3.2 |
+| **taut 0.9.3** | pixels | 745.0 | 1,115.7 | 914.1 | 2.2 |
 | Dear ImGui 0.12.0 | GPU triangles | 1,719 | 1,713 | 2,214 | 1,711,800 |
 | iced 0.14.0 | pixels | 5,045 | 13,542 | 18,741 | 2,289,150 |
 | egui 0.38.1 | GPU triangles | 65,612 | 63,494 | 66,496 | 61,489,100 |
 | Slint 1.19.1 | pixels | 81,218 | 86,216 | 43,579 | 1,985,922 |
 | GPUI 0.3.0 | GPU scene | 257,175 | 315,922 | 321,316 | 830,720 |
 
-- In a virtualized 10,000-row list taut draws finished pixels 13× faster on hover than Slint, 25×
-  faster than GPUI's CPU scene pass alone, and 35× faster than egui's triangle pass; quiet pointer
-  moves cost 1.8 ns (670× faster than GPUI, 2,900× faster than Slint, 170,000× faster than egui).
-- In a 10,000-row plain scroll column taut is 1.5–2.2× faster than Dear ImGui's triangle pass,
-  274–331× faster than GPUI's CPU scene pass, 43–104× faster than Slint, 55–85× faster than egui,
-  and 6–18× faster than iced.
+- In a virtualized 10,000-row list taut draws finished pixels 14.6× faster on hover than Slint,
+  26.8× faster than GPUI's CPU scene pass alone, and 38× faster than egui's triangle pass; quiet
+  pointer moves cost 2.1 ns (577× faster than GPUI, 2,550× faster than Slint, 148,000× faster than
+  egui).
+- In a 10,000-row plain scroll column taut is 1.5–2.4× faster than Dear ImGui's triangle pass,
+  283–351× faster than GPUI's CPU scene pass, 48–109× faster than Slint, 57–88× faster than egui,
+  and 7–20× faster than iced.
 - Dioxus and Tauri render asynchronously in an out-of-process WebView2 instance and are compared on
   binary size and dependency count above.
 
@@ -347,19 +369,20 @@ which waits for the GPU instead of presenting). taut / GPUI, µs (nothing new: n
 - Without text, GPUI's frames take about as long: the cost is boxes, not letters.
 - From run to run the PC varied up to 3×; the table keeps each side's quickest.
 
-### IDE, 4K text grid & memoized workspace (2026-12-19)
+### IDE, 4K text grid & memoized workspace (`taut 0.9.3`, 2026-12-20)
 
 `cargo run -p taut --example bench --release` on Windows 11 (Ryzen 5 5600X, `rustc 1.100.1`, best of N runs, ending at finished pixels):
 
 | Workload | Metric | Result |
 | --- | --- | ---: |
-| 100,000-line `CodeEditor` (3.95 MB Rust, Rope-backed, 1200×800) | Type 1 char to pixels | 286 µs |
-| 100,000-line `CodeEditor` (3.95 MB Rust, 1200×800) | Jump to line 50,000 (warm) | 592 µs |
-| 4K dense text grid (3840×2160, 3 panes × 104 unique rows = 312 rows) | Single-line edit to pixels | 207 µs |
+| 100,000-line `CodeEditor` (3.95 MB Rust, Rope-backed, 1200×800) | Type 1 char to pixels | 322 µs |
+| 100,000-line `CodeEditor` (3.95 MB Rust, 1200×800) | Jump to line 50,000 (warm) | 543 µs |
+| 4K dense text grid (3840×2160, 3 panes × 104 unique rows = 312 rows) | Single-line edit to pixels | 212 µs |
 | 4K dense text grid (3840×2160) | Partial edit upload vs full frame | 10.2 KB vs 31.64 MB (3,190× less) |
-| 4K dense text grid (3840×2160) | Full 4K redraw (CPU alone) | 5.91 ms (169 FPS) |
-| Memoized IDE workspace (2,000 untouched sidebar rows + active pane) | `ui.run` plain → `ui.memo` hit | 464 µs → 91 µs (5.1× faster) |
-| Memoized IDE workspace (2,000 untouched sidebar rows + active pane) | `ui.memo` hit + redraw to pixels | 225 µs |
+| 4K dense text grid (3840×2160) | Full 4K redraw (CPU alone) | 6.31 ms (158 FPS) |
+| Memoized IDE workspace (2,000 untouched sidebar rows + active pane) | `ui.run` plain → `ui.memo` hit | 363 µs → 92 µs (3.9× faster) |
+| Memoized IDE workspace (2,000 untouched sidebar rows + active pane) | `ui.memo` hit + redraw to pixels | 224 µs |
+| 1,002,528-triangle 3D scene (1920×1080, CPU software rasterizer) | Filled, lit (all CPU cores) | 7.28 ms (137 FPS) |
 
 - Under `gpu-draw` on Windows, ASCII text runs cache individual ClearType glyphs once per `(font, px)` in the persistent 2048×2048 GPU atlas (`RUN` dual-source blend, matching GDI within 1/255) so scrolling through unique code lines uploads zero new atlas bytes once glyphs are warm; all GPU backends reset the cache cleanly between frames after an idle fence once occupancy passes 80%.
 - Animations, springs and smooth wheel scrolling (`Ui::set_smooth_scroll`) pace to each monitor's native refresh rate (`Ui::refresh_hz` / `Ui::frame_period` at 60/120/144/240 Hz via Windows `CreateWaitableTimerExW` high-resolution timers, macOS/iOS `maximumFramesPerSecond`, and Wayland `wl_output::mode`), returning to 0% CPU the moment motion settles.
@@ -408,8 +431,10 @@ smooth photo encodes in 31.4 ms at quality 75 and 56.3 ms at quality 95 (byte-id
 - Everything layout reads is hashed while describing; an unchanged hash skips layout. Constant
   arguments hash at compile time.
 - Unchanged text isn't re-measured; drawing visits only visible boxes; no recursion.
-- A strip buffer (about 256 KB up to 4096 px wide), not a back buffer. (Wayland: the client owns
-  the window's pixels and draws into them.)
+- A strip buffer (1 MB default on Windows, tunable from 64 KiB to 16 MiB via
+  `Win32Presenter::with_strip_bytes`; batched `ExtTextOutW` with overlap-checked lazy `GdiFlush`),
+  not a full-window back buffer. (Wayland: the client owns the window's pixels and draws into
+  them.)
 - System text: GDI on Windows, FreeType and Fontconfig on Linux.
 - No frame loop: events and requested wake-ups only.
 - System functions declared in the library; Wayland spoken directly; Linux libraries loaded at

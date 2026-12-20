@@ -16,8 +16,13 @@ for place in surface.update(&mut ui) {
 - Pixels: B, G, R, A bytes, premultiplied (Direct3D `B8G8R8A8_UNORM`, blend "one, one minus
   source alpha").
 - `ui.theme.bg = Color::NONE` makes the background transparent, for overlays.
-- `platform::system_text()` uses system fonts on any surface; on Windows, `platform::Messages`
-  turns another window's messages into events.
+- `platform::system_text()` uses system fonts on any surface; `Surface::update_into` /
+  `Surface::redraw_into` paint dirty rects directly into a caller-owned `&mut [u32]` buffer (such
+  as a `CreateDIBSection` or `wl_shm` slice) with no intermediate copy.
+- On Windows, `platform::Messages` turns another window's messages into events, and
+  `platform::Win32Presenter` (with `Win32Presenter::with_strip_bytes` to tune the default 1 MB
+  ClearType strip) renders directly onto any caller-owned `HWND` using `taut`'s GPU (`gpu` /
+  `gpu-draw`) and batched GDI ClearType strip engines.
 - Layers for Direct3D 9, 11 and 12, OpenGL 3.3+ and OpenGL ES 3.0+, Vulkan and Metal (macOS,
   iOS): made once from the program's device (`layer_d3d9`, `layer_d3d11`, `layer_d3d12`,
   `layer_opengl`, `layer_vulkan`, `layer_metal`), then `layer.draw(..)` each frame after the
