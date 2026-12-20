@@ -42,6 +42,8 @@ pub enum HitTest {
     Client,
     /// The title bar, which moves the window.
     TitleBar,
+    /// The maximize/restore button in a custom title bar (enables Windows 11 Snap Layouts).
+    MaximizeButton,
     /// An edge that resizes the window: left (-1) or right (1), top (-1) or bottom (1), 0 for
     /// neither. A corner is both.
     Edge(i8, i8),
@@ -64,6 +66,8 @@ impl HitTest {
 pub(crate) struct WindowState {
     /// The box that moves the window, as named this run; 0 if none.
     pub title_bar: Id,
+    /// The box acting as the maximize/restore button (Windows 11 Snap Layouts); 0 if none.
+    pub maximize_button: Id,
     /// Full screen.
     full_screen: bool,
     /// Requests: minimize; maximize or restore; full screen or back.
@@ -88,6 +92,12 @@ impl Ui {
     /// restores.
     pub fn set_title_bar(&mut self, of: &Response) {
         self.window_state.title_bar = of.id;
+    }
+    /// Marks this button as the custom title bar's maximize/restore button so Windows 11 shows
+    /// its native Snap Layouts flyout on hover while keeping clicks and hover states working in
+    /// the UI. Call every run on a box that senses the pointer (`.sense()`).
+    pub fn set_maximize_button(&mut self, of: &Response) {
+        self.window_state.maximize_button = of.id;
     }
     /// Minimizes the window, as a custom title bar's button does.
     /// [`window_minimized`](Self::window_minimized) then says so, and
@@ -142,16 +152,22 @@ impl Ui {
         if self.window_state.full_screen {
             return HitTest::Client;
         }
-        let (size, title_bar) = (self.size(), self.window_state.title_bar);
+        let (size, title_bar, max_btn) = (self.size(), self.window_state.title_bar, self.window_state.maximize_button);
         // An edge, near one; a corner, near an edge's end.
         let (across, down) = (end(at.x, size.w, EDGE), end(at.y, size.h, EDGE));
         if sized && (across, down) != (0, 0) {
             let (across, down) = (if across == 0 { end(at.x, size.w, CORNER) } else { across }, if down == 0 { end(at.y, size.h, CORNER) } else { down });
             return HitTest::Edge(across, down);
         }
-        // The title bar, where it is the topmost box there that senses the pointer.
+        // The maximize button or title bar, where it is the topmost box there that senses the pointer.
         let on = self.visible_boxes.hits.iter().rfind(|(_, area)| area.contains(at)).map_or(0, |(id, _)| *id);
-        if title_bar != 0 && on == title_bar { HitTest::TitleBar } else { HitTest::Client }
+        if max_btn != 0 && on == max_btn {
+            HitTest::MaximizeButton
+        } else if title_bar != 0 && on == title_bar {
+            HitTest::TitleBar
+        } else {
+            HitTest::Client
+        }
     }
 }
 
@@ -274,5 +290,24 @@ mod tests {
         assert_eq!([ui.hit_test(pt(0.0, 0.0), true), ui.hit_test(pt(200.0, 15.0), true)], [HitTest::Client; 2]);
         assert_eq!((ui.full_screen_now(false), ui.full_screen(), ui.window_placement()), (true, false, Some(there)));
         assert_eq!(ui.hit_test(pt(200.0, 15.0), false), HitTest::TitleBar);
+
+        // Maximize button reports HitTest::MaximizeButton (for Windows 11 Snap Layouts).
+        let mut max_rect = Rect::EMPTY;
+        let mut max_ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        max_ui.resize(Size { w: 400.0, h: 300.0 }, 1.0);
+        for _ in 0..2 {
+            max_ui.run(&mut |ui| {
+                let bar = ui.row().h(Length::Px(30.0)).sense().open();
+                ui.spacer();
+                let max_btn = ui.button("Max");
+                max_rect = max_btn.rect;
+                ui.close();
+                ui.set_title_bar(&bar);
+                ui.set_maximize_button(&max_btn);
+            });
+        }
+        let on_max = pt(max_rect.x + max_rect.w / 2.0, max_rect.y + max_rect.h / 2.0);
+        assert_eq!(max_ui.hit_test(on_max, false), HitTest::MaximizeButton);
+        assert_eq!(HitTest::MaximizeButton.cursor(), None);
     }
 }

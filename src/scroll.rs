@@ -172,6 +172,19 @@ fn rows_in_view(tall: impl Fn(usize) -> f64, count: usize, above: f64, shown: f6
     ([first, end], [top, bottom])
 }
 
+/// Computes one axis of edge auto-scroll speed (units/frame) near `[lo, lo + span]`.
+fn edge_push(p: f32, lo: f32, span: f32, cur: f32, max: f32, dt: f32) -> f32 {
+    let zone = (span * 0.25).clamp(1.0, 32.0);
+    let dir = if p < lo + zone {
+        -((lo + zone - p) / zone).min(2.0)
+    } else if p > lo + span - zone {
+        ((p - (lo + span - zone)) / zone).min(2.0)
+    } else {
+        0.0
+    };
+    if max <= 0.0 || (dir < 0.0 && cur <= 0.0) || (dir > 0.0 && cur >= max) { 0.0 } else { dir * 480.0 * dt }
+}
+
 /// Tells a box's available size request apart from its own id.
 const AVAILABLE: u64 = 0x726f_6f6d;
 
@@ -265,6 +278,9 @@ pub(crate) struct Asks {
     pub spelling: crate::spell::Spelling,
     /// Display-synced smooth scroll targets for actively gliding scroll boxes.
     pub smooth: SmoothScroll,
+    /// Last `(box_id, timestamp)` stepped by [`Ui::edge_auto_scroll`] so multiple passes within
+    /// the same frame settle cleanly without re-scrolling.
+    pub edge_scroll_at: Option<(Id, Duration)>,
 }
 
 impl Asks {
@@ -317,6 +333,35 @@ impl Ui {
     /// leaves it: `[f32::NAN, 0.0]` goes back to the top. Done before anything is drawn.
     pub fn scroll_to(&mut self, of: &Response, to: [f32; 2]) {
         self.asks.scroll_requests.push((of.id, ScrollRequest { to, yields: false }));
+    }
+    /// Smoothly auto-scrolls `of`'s scroll box while `active` is true (for example during a
+    /// rubber-band marquee or drag-and-drop) whenever the pointer lies near or past an edge of
+    /// `of.rect`. Speed ramps smoothly with proximity to the edge, wakes at
+    /// [`frame_period`](Self::frame_period) while moving, and stays idle at 0% CPU once stopped
+    /// or at the scroll limit. Returns the `[dx, dy]` scrolled this frame.
+    pub fn edge_auto_scroll(&mut self, of: &Response, active: bool) -> [f32; 2] {
+        let Some(ptr) = self.pointer().filter(|_| active && !of.rect.is_empty()) else {
+            self.asks.edge_scroll_at.take_if(|(id, _)| *id == of.id);
+            return [0.0; 2];
+        };
+        if self.asks.edge_scroll_at == Some((of.id, self.now)) {
+            return [0.0; 2];
+        }
+        let (state, period) = (self.scroll_state(of), self.frame_period());
+        let dt = match self.asks.edge_scroll_at {
+            Some((id, was)) if id == of.id && self.now > was && self.now - was <= Duration::from_millis(200) => (self.now - was).as_secs_f32(),
+            _ => period.as_secs_f32(),
+        };
+        let delta = [edge_push(ptr.x, of.rect.x, of.rect.w, state.offset[0], state.max_offset[0], dt), edge_push(ptr.y, of.rect.y, of.rect.h, state.offset[1], state.max_offset[1], dt)];
+        if delta[0] == 0.0 && delta[1] == 0.0 {
+            self.asks.edge_scroll_at = None;
+            return [0.0; 2];
+        }
+        self.asks.edge_scroll_at = Some((of.id, self.now));
+        let next = [0, 1].map(|a| if delta[a] != 0.0 { (state.offset[a] + delta[a]).clamp(0.0, state.max_offset[a]) } else { f32::NAN });
+        self.scroll_to(of, next);
+        self.wake_after(period);
+        delta
     }
     /// Keeps `of`'s box (scrolling vertically) at its end while it is there, as its content
     /// grows: a chat, a log, a program's output. It starts at its end. Scrolled back by the

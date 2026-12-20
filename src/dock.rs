@@ -554,7 +554,7 @@ impl Ui {
         self.el().h(Length::Px(2.0)).radius(1.0).fill(if front { t.accent } else { Color::NONE }).show();
         self.close();
         let crossed = closable && self.tab_cross(front, tab.hovered);
-        let closed = crossed || closable && (tab.hovered && self.input.pressed[2] || tab.focused && self.key(Key::Delete, Mods::NONE));
+        let closed = crossed || closable && (tab.middle_clicked || tab.focused && self.key(Key::Delete, Mods::NONE));
         // From the keyboard: Ctrl+Shift+Left/Right move the tab along its strip;
         // Alt+Shift+arrow sends its panel to the place that way.
         let (along, away) = (Mods { ctrl: true, shift: true, alt: false }, Mods { ctrl: false, shift: true, alt: true });

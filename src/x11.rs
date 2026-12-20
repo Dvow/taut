@@ -1069,9 +1069,18 @@ pub(crate) fn key(sym: c_ulong) -> Option<Key> {
         0xffff => Key::Delete,
         0xffbe..=0xffc9 => Key::F((sym - 0xffbd) as u8),
         0x30..=0x39 | 0x41..=0x5a | 0x61..=0x7a => Key::Char((sym as u8 as char).to_ascii_lowercase()),
-        // The zoom keys: "=" ("+" with Shift) and "-", and the two on the number pad.
+        // The zoom keys and common ASCII punctuation keys (matching macOS, web and Windows).
+        0x3b => Key::Char(';'),
         0x3d => Key::Char('='),
+        0x2c => Key::Char(','),
         0x2d | 0xffad => Key::Char('-'),
+        0x2e => Key::Char('.'),
+        0x2f => Key::Char('/'),
+        0x60 => Key::Char('`'),
+        0x5b => Key::Char('['),
+        0x5c => Key::Char('\\'),
+        0x5d => Key::Char(']'),
+        0x27 => Key::Char('\''),
         0x2b | 0xffab => Key::Char('+'),
         _ => return None,
     })
@@ -2325,6 +2334,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
                 ui.theme.bg = Color::NONE;
             }
             ui.set_screens(found);
+            ui.set_native_window_handle(Some(id as isize));
             if let Some(hz) = refresh_hz(&conn) {
                 ui.set_refresh_hz(hz);
             }
@@ -2554,7 +2564,10 @@ impl<App: FnMut(&mut Ui)> Host<App> {
         if !shown.grips {
             return HitTest::Client;
         }
-        shown.with(&mut self.ui, |ui| ui.hit_test(place, sized)).unwrap_or_default()
+        match shown.with(&mut self.ui, |ui| ui.hit_test(place, sized)).unwrap_or_default() {
+            HitTest::MaximizeButton => HitTest::Client,
+            other => other,
+        }
     }
 
     /// The pointer is somewhere in a window. A window moving or resizing itself follows it.
@@ -2668,9 +2681,13 @@ impl<App: FnMut(&mut Ui)> Host<App> {
             (1, true) => Event::Press(Button::Left, mods),
             (2, true) => Event::Press(Button::Middle, mods),
             (3, true) => Event::Press(Button::Right, mods),
+            (8, true) => Event::Press(Button::Back, mods),
+            (9, true) => Event::Press(Button::Forward, mods),
             (1, false) => Event::Release(Button::Left),
             (2, false) => Event::Release(Button::Middle),
             (3, false) => Event::Release(Button::Right),
+            (8, false) => Event::Release(Button::Back),
+            (9, false) => Event::Release(Button::Forward),
             // With Ctrl it zooms, a quarter per notch.
             (4 | 5, true) if mods.ctrl => Event::Zoom(crate::touch::wheel_zoom(if e.detail == 4 { 1.0 } else { -1.0 })),
             (4 | 5, true) if !mods.shift => Event::Wheel(0.0, if e.detail == 4 { -48.0 } else { 48.0 }),
@@ -2986,6 +3003,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
                 // SAFETY: the first window and the input method are the display's, and live as
                 // long as the host.
                 let opened = unsafe { Shown::second(&self.conn, self.method, first, known, title, scale, (size, at, opening)) };
+                self.ui.in_window(known, |ui| ui.set_native_window_handle(Some(opened.id as isize)));
                 self.windows.push(opened);
             }
         }

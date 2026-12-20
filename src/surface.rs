@@ -64,12 +64,22 @@ impl Surface {
             *self = Surface::draw(ui, 64);
             return;
         }
+        Self::redraw_into(ui, &mut self.pixels, self.width, self.height, area);
+    }
+
+    /// Redraws `area` directly into a caller-supplied pixel buffer `dst` (`width` by `height`
+    /// `0xAARRGGBB` premultiplied pixels, top-down), avoiding an intermediate framebuffer copy
+    /// (for example straight into a Win32 `CreateDIBSection`, Wayland shared-memory buffer, or
+    /// mapped staging texture).
+    pub fn redraw_into(ui: &mut Ui, dst: &mut [u32], width: usize, height: usize, area: Rect) {
+        let Some(pixels) = width.checked_mul(height).filter(|&n| n > 0 && dst.len() >= n) else { return };
+        let (scale, dst) = (ui.scale(), &mut dst[..pixels]);
         // The waiting places are what `area` stands for when it is the rectangle around them;
         // once all of them lie in what is drawn here, nothing waits.
         let places = if area == ui.around { ui.places.len().max(1) } else { 1 };
         for place in 0..places {
             let part = ui.places.get(place).copied().filter(|_| places > 1).unwrap_or(area);
-            let mut canvas = Canvas::new(&mut self.pixels, self.width, self.height, (0, 0), scale);
+            let mut canvas = Canvas::new(dst, width, height, (0, 0), scale);
             canvas.clip(part.snap_to_pixels(scale));
             if ui.theme.bg.a() < 255 {
                 canvas.erase(); // a see-through page must be cleared first
@@ -79,6 +89,33 @@ impl Surface {
         if area.intersect(ui.around) == ui.around || ui.around.is_empty() {
             ui.changes();
         }
+    }
+
+    /// Brings a caller-supplied pixel buffer `dst` (`width` by `height`) up to date after a run,
+    /// redrawing only what changed and returning pixel rectangles `[left, top, right, bottom]` to
+    /// present or upload. Pass `full = true` when `dst` was just created or resized so the whole
+    /// buffer is painted afresh.
+    pub fn update_into(ui: &mut Ui, dst: &mut [u32], width: usize, height: usize, full: bool) -> Vec<[usize; 4]> {
+        let places = ui.changes().as_slice().to_vec();
+        let Some(pixels) = width.checked_mul(height).filter(|&n| n > 0 && dst.len() >= n) else { return Vec::new() };
+        let scale = ui.scale();
+        if full {
+            let mut canvas = Canvas::new(&mut dst[..pixels], width, height, (0, 0), scale);
+            if ui.theme.bg.a() < 255 {
+                canvas.erase();
+            }
+            ui.paint(&mut canvas);
+            return vec![[0, 0, width, height]];
+        }
+        let edge = |at: f32, most: usize| ((at * scale).round().max(0.0) as usize).min(most);
+        let mut changed = Vec::new();
+        for place in places {
+            Self::redraw_into(ui, dst, width, height, place);
+            let place = place.snap_to_pixels(scale);
+            let [left, top, right, bottom] = [edge(place.x, width), edge(place.y, height), edge(place.right(), width), edge(place.bottom(), height)];
+            changed.extend((left < right && top < bottom).then_some([left, top, right, bottom]));
+        }
+        changed
     }
 
     /// Brings the surface up to date after a run: redraws what changed since the last call and
@@ -167,5 +204,40 @@ impl std::fmt::Debug for Upload<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Upload { x, y, width, height, bytes_per_row, .. } = self;
         f.debug_struct("Upload").field("x", x).field("y", y).field("width", width).field("height", height).field("bytes", &self.bytes.len()).field("bytes_per_row", bytes_per_row).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Size;
+    use crate::platform::LocalClipboard;
+    use crate::text::BuiltInFont;
+
+    #[test]
+    fn update_into_matches_surface_draw_pixel_for_pixel() {
+        let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(Size { w: 180.0, h: 90.0 }, 1.0);
+        let mut count = 0u32;
+        ui.run(&mut |ui| {
+            ui.column().pad(8.0).open();
+            ui.label(&format!("Count {count}"));
+            ui.close();
+        });
+        let mut direct = vec![0u32; 180 * 90];
+        let full = Surface::update_into(&mut ui, &mut direct, 180, 90, true);
+        assert_eq!(full, vec![[0, 0, 180, 90]]);
+        assert_eq!(direct, Surface::draw(&mut ui, 32).pixels);
+
+        // Incremental dirty update directly into caller slice matches a fresh draw identically.
+        count = 1;
+        ui.run(&mut |ui| {
+            ui.column().pad(8.0).open();
+            ui.label(&format!("Count {count}"));
+            ui.close();
+        });
+        let dirty = Surface::update_into(&mut ui, &mut direct, 180, 90, false);
+        assert!(!dirty.is_empty());
+        assert_eq!(direct, Surface::draw(&mut ui, 32).pixels);
     }
 }

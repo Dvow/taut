@@ -1170,15 +1170,27 @@ impl El<'_> {
     /// Holds a 3D scene: triangle meshes ([`Ui::add_mesh`]), each placed as `shown` says, seen
     /// from `view`. It fills the box at any size, and redraws only when something changed.
     pub fn scene(self, view: &Camera, shown: &[MeshInstance]) -> Self {
+        let run_gen = self.ui.run_gen;
+        for mesh in shown {
+            if let Some(stored) = mesh.texture.and_then(|pic| self.ui.pictures.get_mut(pic.0)) {
+                stored.last_run = run_gen;
+            }
+        }
         let scene = self.ui.scenes.note(view, shown, &self.ui.pictures);
         self.holds(Content::Scene { scene })
     }
     /// Holds an image, at its pixel size unless a size is set after this.
     pub fn picture(self, picture: Picture) -> Self {
         self.ui.shows.picture = Some(|canvas, key, pixels, width, r, radius| canvas.rounded_picture_cached(key, pixels, width, r, radius));
-        let size = |stored: &crate::ui::Stored| (stored.width as f32, (stored.pixels.len() / stored.width.max(1)) as f32);
+        let run_gen = self.ui.run_gen;
         // A released image takes no room and shows nothing.
-        let (wide, high) = self.ui.pictures.get(picture.0).map_or((0.0, 0.0), size);
+        let (wide, high) = match self.ui.pictures.get_mut(picture.0) {
+            Some(stored) => {
+                stored.last_run = run_gen;
+                (stored.width as f32, (stored.pixels.len() / stored.width.max(1)) as f32)
+            }
+            None => (0.0, 0.0),
+        };
         self.holds(Content::Picture { picture: picture.0, keep: false }).size(wide, high)
     }
     /// Holds an SVG drawing ([`Ui::add_drawing`]), at its own size unless a size is set after

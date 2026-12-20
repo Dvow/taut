@@ -81,6 +81,8 @@ const SOLID: u32 = 1;
 const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 const MIDDLE: u32 = 0x112;
+const BACK: u32 = 0x113;
+const FORWARD: u32 = 0x114;
 
 /// The eraser tool type; and the pen's side buttons, by kernel codes.
 const RUBS_OUT: u32 = 0x141;
@@ -1749,6 +1751,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
         }
         let hit = within(&mut self.ui, shown.known, |ui| ui.hit_test(place, sized)).unwrap_or_default();
         match hit {
+            HitTest::MaximizeButton => HitTest::Client,
             HitTest::Edge(0, -1) if shown.frame.is_some() => HitTest::Client,
             HitTest::Edge(across, -1) if shown.frame.is_some() => HitTest::Edge(across, 0),
             _ => hit,
@@ -1791,7 +1794,13 @@ impl<App: FnMut(&mut Ui)> Host<App> {
             let place = [Arg::Uint(link.has.seat), Arg::Uint(link.serial.get()), Arg::Int(self.pointer.at.x as i32), Arg::Int(y)];
             return link.wire.send(shown.toplevel, 4, &place);
         }
-        let Some(which) = [(LEFT, Button::Left), (RIGHT, Button::Right), (MIDDLE, Button::Middle)].into_iter().find(|(number, _)| *number == button).map(|(_, which)| which) else { return };
+        let Some(which) = [(LEFT, Button::Left), (RIGHT, Button::Right), (MIDDLE, Button::Middle), (BACK, Button::Back), (FORWARD, Button::Forward)]
+            .into_iter()
+            .find(|(number, _)| *number == button)
+            .map(|(_, which)| which)
+        else {
+            return;
+        };
         let mods = self.keys.map.as_ref().map(Keyboard::held).unwrap_or_default();
         self.tell(at, title_bar, if down { Event::Press(which, mods) } else { Event::Release(which) });
     }
@@ -1814,7 +1823,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
             HitTest::TitleBar if again => shown.pressed = None,
             HitTest::TitleBar => link.wire.send(shown.toplevel, 5, &[seat, serial]),
             HitTest::Edge(across, down) => link.wire.send(shown.toplevel, 6, &[seat, serial, Arg::Uint(edges_number(across, down))]),
-            HitTest::Client => {}
+            HitTest::Client | HitTest::MaximizeButton => {}
         }
     }
 

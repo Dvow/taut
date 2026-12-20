@@ -143,6 +143,8 @@ fn button_of(button: i32) -> Option<Button> {
         0 => Some(Button::Left),
         1 => Some(Button::Middle),
         2 => Some(Button::Right),
+        3 => Some(Button::Back),
+        4 => Some(Button::Forward),
         _ => None,
     }
 }

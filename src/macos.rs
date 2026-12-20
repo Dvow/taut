@@ -445,6 +445,8 @@ extern "C" fn pointed(view: Obj, _: Sel, event: Obj) {
         (LEFT_DOWN | LEFT_UP, _) => Button::Left,
         (RIGHT_DOWN | RIGHT_UP, _) => Button::Right,
         (OTHER_DOWN | OTHER_UP, 2) => Button::Middle,
+        (OTHER_DOWN | OTHER_UP, 3) => Button::Back,
+        (OTHER_DOWN | OTHER_UP, 4) => Button::Forward,
         _ => return,
     };
     if matches!(kind, LEFT_DOWN | RIGHT_DOWN | OTHER_DOWN) {
@@ -1050,6 +1052,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
         }
         ui.set_preferences(preferences());
         ui.set_screens(screens());
+        ui.set_native_window_handle(Some(first.window as isize));
         if let Some(hz) = refresh_hz(first.window) {
             ui.set_refresh_hz(hz);
         }
@@ -1263,6 +1266,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
                 kind: opens.kind,
             };
             let shown = Shown::open(opening);
+            self.ui.in_window(known, |ui| ui.set_native_window_handle(Some(shown.window as isize)));
             if let Some(hz) = refresh_hz(shown.window) {
                 self.ui.in_window(known, |ui| ui.set_refresh_hz(hz));
             }

@@ -3,6 +3,48 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.9.0 (2026-12-20)
+
+- **Native window handles & external-HWND Win32 GPU/ClearType presenter:**
+  - Added `Ui::native_window_handle(&self) -> Option<isize>` and `Ui::set_native_window_handle`,
+    populated automatically by built-in Windows (`HWND`), X11 (`Window`), and macOS (`NSWindow*`)
+    hosts for both primary and secondary windows.
+  - Added `#[cfg(windows)] platform::Win32Presenter` so custom Win32 hosts, multi-peer-window
+    apps, plugins, and DLLs can attach `taut`'s full D3D11/D3D12/Vulkan/OpenGL `gpu-draw` engine
+    (with GPU ClearType text atlas, Dual-Kawase blur, and automatic 256 KB GDI ClearType strip
+    fallback via `Win32Presenter::text_system()`) directly to any caller-owned `HWND`.
+  - Added `#[cfg(windows)] platform::set_win32_message_hook` (`Win32MessageHook`) and
+    `platform::set_win32_custom_drop_target` for `taut::run()` apps integrating custom Win32
+    messages (`SHChangeNotify`, `WM_COPYDATA`) or custom OLE `IDropTarget` handlers.
+- **Zero-copy shared pictures, smart eviction & direct-to-slice `Surface`:**
+  - Added `Ui::add_shared_picture(&mut self, width, Arc<[u32]>)` and `Ui::set_shared_picture`
+    so thumbnail/icon caches can share pixel buffers across windows without cloning.
+  - Fixed `Ui::drop_picture` so evicting a picture that was not drawn in the current pass no
+    longer triggers a redundant double-describe (`self.again = true`).
+  - Added `Surface::redraw_into` and `Surface::update_into` to paint dirty rects directly into
+    a caller-supplied `&mut [u32]` buffer (e.g. a Win32 `CreateDIBSection` or shared-memory buffer)
+    without a duplicate framebuffer or extra `memcpy`.
+- **Custom-host refresh rate, OEM punctuation keys & mouse buttons:**
+  - Made `Ui::set_refresh_hz(&mut self, hz: f32)` `pub` so custom hosts can pace springs,
+    animations, and smooth scroll on 120–240 Hz monitors.
+  - Mapped OEM punctuation keys (`,`, `.`, `/`, `[`, `]`, `;`, `` ` ``, `\`, `'`) across Windows,
+    X11, and Wayland to match macOS and the web (`ui.keys("Ctrl+,")` now works everywhere).
+  - Added `Response::middle_clicked` (auto-rerunning like `clicked`), `Button::Back` /
+    `Button::Forward` (`WM_XBUTTONDOWN`, X11 8/9, Wayland `BTN_SIDE`/`BTN_EXTRA`, macOS 3/4,
+    Web 3/4), and `Ui::button_pressed` / `Ui::button_down`.
+- **Windows 11 frameless polish & `SystemText` improvements:**
+  - Added `HitTest::MaximizeButton` and `Ui::set_maximize_button(&btn)` so custom frameless
+    title bars get native Windows 11 Snap Layouts flyouts (`HTMAXBUTTON`) with full hover and
+    click forwarding (`WM_NCMOUSEMOVE`/`WM_NCLBUTTONDOWN`/`WM_NCLBUTTONUP`/`WM_NCMOUSELEAVE`).
+  - Inset maximized frameless windows by 1 px on the auto-hide taskbar edge in `WM_NCCALCSIZE`
+    (`SHAppBarMessage`) so auto-hide taskbars still reveal cleanly.
+  - Upgraded Windows `SystemText` with cached ASCII `GetKerningPairsW` kerning pairs and
+    generational ASCII-table compaction instead of wiping all 8,192 glyphs at once.
+- **Reusable rubber-band selection & edge auto-scroll:**
+  - Added `Ui::edge_auto_scroll(&scroll_box, active)` (proportional speed near viewport edges,
+    display-rate-paced, 0% CPU when idle or at limits) and `Marquee` / `MarqueeDrag` /
+    `Ui::marquee(&scroll_box, &mut state)` for virtualized lists, tables, and tile grids.
+
 ## 0.8.1 (2026-12-19)
 
 - **1-click switching between popup, menu, dropdown, and popover triggers:** clicking a different

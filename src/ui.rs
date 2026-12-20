@@ -95,11 +95,51 @@ impl Icon {
 #[doc(alias("image", "texture", "bitmap"))]
 pub struct Picture(pub(crate) u32);
 
+/// Pixel storage for a kept picture: either an owned buffer or a caller-shared `Arc<[u32]>`.
+pub(crate) enum Pixels {
+    Owned(Vec<u32>),
+    Shared(std::sync::Arc<[u32]>),
+}
+
+impl std::ops::Deref for Pixels {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        match self {
+            Pixels::Owned(v) => v,
+            Pixels::Shared(s) => s,
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<Vec<u32>> for Pixels {
+    fn eq(&self, other: &Vec<u32>) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+impl Pixels {
+    /// Ensures owned writable storage (used only by video GPU readback).
+    #[cfg(all(feature = "video", feature = "gpu-draw", not(target_family = "wasm")))]
+    fn as_owned_mut(&mut self) -> &mut Vec<u32> {
+        if let Pixels::Shared(s) = self {
+            *self = Pixels::Owned(s.to_vec());
+        }
+        match self {
+            Pixels::Owned(v) => v,
+            Pixels::Shared(_) => unreachable!(),
+        }
+    }
+}
+
 /// A kept picture: pixels in rows of `width`, and how often they were replaced.
 pub(crate) struct Stored {
     pub width: usize,
-    pub pixels: Vec<u32>,
+    pub pixels: Pixels,
     pub(crate) version: u32,
+    /// The `Ui::run_gen` pass on which this picture was last referenced by a box or scene.
+    pub(crate) last_run: u64,
     /// Smaller copies, each half as wide and high as the one before, with their widths: made
     /// when the picture is first shown that small (mipmaps).
     smaller: Vec<(usize, Vec<u32>)>,
@@ -143,7 +183,7 @@ impl Stored {
     #[cfg(all(feature = "video", feature = "gpu-draw", not(target_family = "wasm")))]
     fn read_frame(&mut self) {
         let Some(frame) = self.frame.as_mut().filter(|frame| !frame.read) else { return };
-        frame.read = frame.read_into(&mut self.pixels);
+        frame.read = frame.read_into(self.pixels.as_owned_mut());
         self.smaller.clear();
     }
 }
@@ -204,6 +244,12 @@ pub struct Response {
     pub clicked: bool,
     /// The right button went down on it.
     pub right_clicked: bool,
+    /// The middle button went down on it.
+    ///
+    /// Like [`clicked`](Self::clicked), a middle click automatically schedules another description
+    /// pass before painting so state changes (closing a tab, opening in a new tab) reflect on the
+    /// same frame without calling [`Ui::rerun`].
+    pub middle_clicked: bool,
     /// It was clicked a second time in quick succession.
     pub double_clicked: bool,
     /// It has keyboard focus.
@@ -232,10 +278,10 @@ pub(crate) struct Input {
     pub pointer: Option<Point>,
     /// It moved since the last run.
     pub moved: bool,
-    /// Left, right, middle: held, pressed since the last run, released since the last run.
-    pub down: [bool; 3],
-    pub pressed: [bool; 3],
-    pub released: [bool; 3],
+    /// Left, right, middle, back, forward: held, pressed since the last run, released since the last run.
+    pub down: [bool; 5],
+    pub pressed: [bool; 5],
+    pub released: [bool; 5],
     /// The modifiers at the last press, its click count (1 to 3), and its time and place.
     pub mods: Mods,
     pub clicks: u8,
@@ -662,6 +708,7 @@ struct MemoSnap {
     pointer_shown: bool,
     moves_wanted: bool,
     title_bar: Id,
+    maximize_button: Id,
     takes_tab: [Id; 2],
     dialog_escape: Option<Id>,
     touch_dragged: usize,
@@ -1026,6 +1073,10 @@ pub struct Ui {
     pub(crate) fading: Option<Box<dyn std::any::Any>>,
     /// Per-frame token for caching `El::backdrop_blur` and `El::scale`/`El::rotate` across strips.
     blur_gen: u64,
+    /// Monotonic counter incremented at the start of every description pass (`Ui::begin`).
+    pub(crate) run_gen: u64,
+    /// Native OS handle of the host window (Win32 `HWND`, X11 window ID, macOS `NSWindow*`).
+    native_handle: Option<isize>,
     /// Scratch storage for cold per-box styles set on the `El` currently being built (flushed on
     /// `commit_extra` when `Spec::extra != 0`), keeping `El` and `Spec` zero-bloat.
     pub(crate) pending_radii: Corners,
@@ -1242,6 +1293,8 @@ impl Ui {
             clips: Vec::new(),
             fading: None,
             blur_gen: 0,
+            run_gen: 0,
+            native_handle: None,
             pending_radii: Corners::default(),
             pending_border_sides: (Color::NONE, Insets::ZERO),
             pending_shadow: Shadow::default(),
@@ -1287,6 +1340,17 @@ impl Ui {
     /// Nothing where the system has not said.
     pub fn window_placement(&self) -> Option<WindowPlacement> {
         self.place
+    }
+    /// The host window's native OS handle when backed by one: `HWND` on Windows, X11 window ID
+    /// on X11, `NSWindow*` on macOS; `None` on Wayland, the web, or a headless [`Surface`](crate::Surface).
+    #[must_use]
+    pub fn native_window_handle(&self) -> Option<isize> {
+        self.native_handle
+    }
+    /// Sets the native OS handle reported by [`native_window_handle`](Self::native_window_handle)
+    /// (called automatically by built-in window hosts, and available to custom hosts).
+    pub fn set_native_window_handle(&mut self, handle: Option<isize>) {
+        self.native_handle = handle.filter(|&h| h != 0);
     }
     /// Pixels per unit in this window.
     #[doc(alias("dpi"))]
@@ -1591,6 +1655,7 @@ impl Ui {
     /// Before the app describes the window: last run's boxes are set aside for comparison, and
     /// the page is opened.
     pub(crate) fn begin(&mut self) {
+        self.run_gen = self.run_gen.wrapping_add(1);
         #[cfg(debug_assertions)]
         std::mem::swap(&mut self.tree.specs, &mut self.old_specs);
         self.tree.clear();
@@ -1626,7 +1691,7 @@ impl Ui {
         self.asks.begin();
         (self.shapes_used, self.enabled, self.join_next, self.cells_next, self.pointer_shown, self.moves_wanted, self.hiding) = (0, true, false, false, false, false, None);
         self.input.held_asked = false;
-        (self.again, self.cursor, self.wake, self.wake_calls, self.window_state.title_bar, self.takes_tab) = (false, Cursor::Arrow, None, 0, 0, [0; 2]);
+        (self.again, self.cursor, self.wake, self.wake_calls, self.window_state.title_bar, self.window_state.maximize_button, self.takes_tab) = (false, Cursor::Arrow, None, 0, 0, 0, [0; 2]);
         // A screen reader's selection request goes into the text box once it has focus: now, or
         // after the one run that moves focus there.
         match self.reader_selects.take() {
@@ -1815,7 +1880,7 @@ impl Ui {
     /// pass.
     fn forget_handled_input(&mut self) {
         let input = &mut self.input;
-        (input.pressed, input.released, input.wheel, input.moved) = ([false; 3], [false; 3], [0.0; 2], false);
+        (input.pressed, input.released, input.wheel, input.moved) = ([false; 5], [false; 5], [0.0; 2], false);
         input.strokes.clear();
         input.strokes.extend(self.again_key.take().map(|(key, mods)| Stroke::Key(key, mods)));
         self.files.clear();
@@ -2574,12 +2639,12 @@ impl Ui {
         }
         let pressed = self.active == id && self.input.down[0];
         let clicked = self.active == id && hovered && self.input.released[0];
-        self.again |= clicked;
-        let (right_clicked, double_clicked) = (hovered && self.input.pressed[1], clicked && self.input.clicks == 2);
+        let (right_clicked, middle_clicked, double_clicked) = (hovered && self.input.pressed[1], hovered && self.input.pressed[2], clicked && self.input.clicks == 2);
+        self.again |= clicked | middle_clicked;
         // (Over it: the pointer lies in it, and the box under the pointer is of the layer being
         // described, not one over it.)
         let over = self.input.pointer.is_some_and(|at| rect.contains(at)) && self.hot_layer == self.layer_id();
-        self.asked = Response { id, rect, hovered, contains_pointer: over, pressed, clicked, right_clicked, double_clicked, focused: self.focus == id, changed: false };
+        self.asked = Response { id, rect, hovered, contains_pointer: over, pressed, clicked, right_clicked, middle_clicked, double_clicked, focused: self.focus == id, changed: false };
         self.asked
     }
     /// The same, for something pressed to act: Enter or Space click it too while it has focus.
@@ -2784,6 +2849,7 @@ impl Ui {
             pointer_shown: self.pointer_shown,
             moves_wanted: self.moves_wanted,
             title_bar: self.window_state.title_bar,
+            maximize_button: self.window_state.maximize_button,
             takes_tab: self.takes_tab,
             dialog_escape: self.dialog_escape,
             touch_dragged: self.touch.dragged.len(),
@@ -2860,7 +2926,12 @@ impl Ui {
     }
     /// Sets the window's current display refresh rate in Hz (clamped to 30–360 Hz).
     #[allow(dead_code)]
-    pub(crate) fn set_refresh_hz(&mut self, hz: f32) {
+    /// Sets the display refresh rate in Hz (clamped to `30.0..=360.0`), pacing [`spring`](Self::spring),
+    /// [`animate`](Self::animate), smooth scrolling, and [`frame_period`](Self::frame_period).
+    ///
+    /// Built-in window hosts update this automatically when windows open or move between monitors;
+    /// custom hosts driving [`Surface`](crate::Surface) or an external renderer can call it directly.
+    pub fn set_refresh_hz(&mut self, hz: f32) {
         if hz.is_finite() && hz > 0.0 {
             self.refresh_hz = hz.clamp(30.0, 360.0);
         }
@@ -3055,6 +3126,18 @@ impl Ui {
         self.input.held_asked = true;
         self.input.held.contains(&key)
     }
+    /// Whether mouse `button` went down since the last run (for example [`Button::Back`] or
+    /// [`Button::Forward`]). Automatically schedules another pass when true.
+    pub fn button_pressed(&mut self, button: Button) -> bool {
+        let hit = self.input.pressed[button as usize];
+        self.again |= hit;
+        hit
+    }
+    /// Whether mouse `button` is currently held down.
+    #[must_use]
+    pub fn button_down(&self, button: Button) -> bool {
+        self.input.down[button as usize]
+    }
 }
 
 /// The clipboard: text, pictures and files, out and in.
@@ -3097,10 +3180,20 @@ impl Ui {
     /// each `0xAARRGGBB`. Kept until [`drop_picture`](Self::drop_picture) or the window closes.
     #[doc(alias("image", "texture", "bitmap"))]
     pub fn add_picture(&mut self, width: usize, pixels: Vec<u32>) -> Picture {
+        self.put_picture(width, Pixels::Owned(pixels))
+    }
+    /// Takes a caller-shared picture (`Arc<[u32]>`) in without copying its pixels: `width` pixels
+    /// per row, rows from the top, each `0xAARRGGBB` straight alpha. Ideal for thumbnail or icon
+    /// caches shared across windows or app state.
+    pub fn add_shared_picture(&mut self, width: usize, pixels: std::sync::Arc<[u32]>) -> Picture {
+        self.put_picture(width, Pixels::Shared(pixels))
+    }
+    fn put_picture(&mut self, width: usize, pixels: Pixels) -> Picture {
         Picture(self.pictures.put(Stored {
             width,
             pixels,
             version: 0,
+            last_run: 0,
             smaller: Vec::new(),
             icon_images: Vec::new(),
             pick: Stored::pick_shown,
@@ -3110,9 +3203,12 @@ impl Ui {
     }
     /// Drops a picture: its pixels are freed, and where it still shows, nothing does. For apps
     /// whose pictures come and go (icons loaded as needed, a scrolled gallery): what is never
-    /// dropped is kept while the window is open.
+    /// dropped is kept while the window is open. Dropping an unshown picture (such as an off-screen
+    /// LRU eviction) does not schedule an extra description pass.
     pub fn drop_picture(&mut self, picture: Picture) {
-        self.again |= self.pictures.take(picture.0).is_some();
+        if let Some(stored) = self.pictures.take(picture.0) {
+            self.again |= stored.last_run == self.run_gen;
+        }
         #[cfg(feature = "hdr")]
         self.light.maps.remove(&picture.0);
     }
@@ -3137,8 +3233,9 @@ impl Ui {
             let icon_images = images.into_iter().map(|(width, pixels)| IconImage { width, pixels, smaller: Vec::new() }).collect();
             return Some(Picture(self.pictures.put(Stored {
                 width,
-                pixels,
+                pixels: Pixels::Owned(pixels),
                 version: 0,
+                last_run: 0,
                 smaller: Vec::new(),
                 icon_images,
                 pick: Stored::pick_shown,
@@ -3218,6 +3315,13 @@ impl Ui {
     }
     /// Replaces a picture's pixels: wherever it shows, these show from now on.
     pub fn set_picture(&mut self, picture: Picture, width: usize, pixels: Vec<u32>) {
+        self.replace_picture(picture, width, Pixels::Owned(pixels));
+    }
+    /// Replaces a picture's pixels with a caller-shared `Arc<[u32]>` without copying.
+    pub fn set_shared_picture(&mut self, picture: Picture, width: usize, pixels: std::sync::Arc<[u32]>) {
+        self.replace_picture(picture, width, Pixels::Shared(pixels));
+    }
+    fn replace_picture(&mut self, picture: Picture, width: usize, pixels: Pixels) {
         let Some(stored) = self.pictures.get_mut(picture.0) else { return };
         // (Only a size change invalidates the boxes so far.)
         self.again |= (width, pixels.len()) != (stored.width, stored.pixels.len());
@@ -3243,7 +3347,7 @@ impl Ui {
         let Some(stored) = self.pictures.get_mut(picture.0) else { return };
         let [_, _, width, height] = frame.crop;
         self.again |= (width, width * height) != (stored.width, stored.pixels.len());
-        stored.pixels.resize(width * height, 0);
+        stored.pixels.as_owned_mut().resize(width * height, 0);
         (stored.width, stored.version, stored.frame) = (width, stored.version + 1, Some(frame));
         stored.smaller.clear();
     }
@@ -3744,5 +3848,86 @@ mod tests {
         assert!(inner_ran);
         assert!(ui.visible_access_nodes().iter().any(|n| n.name == "Inside popup"));
         assert!(ui.visible_access_nodes().iter().any(|n| n.name == "Disabled" && !n.enabled));
+    }
+
+    #[test]
+    fn shared_pictures_smart_drop_middle_click_back_forward_and_native_handle() {
+        use std::sync::Arc;
+        let mut ui = test_ui(240.0, 160.0);
+        // Public refresh rate setter clamps safely and updates frame_period.
+        ui.set_refresh_hz(240.0);
+        assert_eq!(ui.refresh_hz(), 240.0);
+        assert_eq!(ui.frame_period(), Duration::from_micros(4_167));
+        ui.set_refresh_hz(f32::NAN);
+        assert_eq!(ui.refresh_hz(), 240.0);
+
+        // Native window handle round-trip.
+        assert_eq!(ui.native_window_handle(), None);
+        ui.set_native_window_handle(Some(0x1234));
+        assert_eq!(ui.native_window_handle(), Some(0x1234));
+        ui.set_native_window_handle(Some(0));
+        assert_eq!(ui.native_window_handle(), None);
+
+        // Shared Arc<[u32]> picture works with zero extra copy and set_shared_picture updates it.
+        let shared: Arc<[u32]> = Arc::from(vec![0xffff_0000; 4]);
+        let pic = ui.add_shared_picture(2, Arc::clone(&shared));
+        assert_eq!(Arc::strong_count(&shared), 2);
+        assert_eq!(ui.picture_size(pic), Some((2, 2)));
+        let unused_pic = ui.add_shared_picture(2, Arc::clone(&shared));
+        assert_eq!(Arc::strong_count(&shared), 3);
+
+        // Dropping an unshown picture inside describe must NOT set `again` (no wasted 2nd pass).
+        let mut passes = 0u32;
+        let mut drop_unused = true;
+        ui.run(&mut |ui| {
+            passes += 1;
+            ui.el().picture(pic).show();
+            if std::mem::take(&mut drop_unused) {
+                ui.drop_picture(unused_pic);
+            }
+        });
+        assert_eq!(passes, 1, "evicting an off-screen picture must not trigger a double describe");
+        assert_eq!(Arc::strong_count(&shared), 2);
+
+        // Dropping a picture THAT WAS drawn in the current pass MUST schedule a rerun.
+        passes = 0;
+        let mut drop_live = true;
+        ui.run(&mut |ui| {
+            passes += 1;
+            ui.el().picture(pic).show();
+            if std::mem::take(&mut drop_live) {
+                ui.drop_picture(pic);
+            }
+        });
+        assert!(passes >= 2, "dropping a live drawn picture must rerun to clear it");
+        assert_eq!(Arc::strong_count(&shared), 1);
+
+        // Response::middle_clicked and Button::Back / Button::Forward work cleanly.
+        let mut hits = [0u32; 3];
+        let mut btn_rect = Rect::EMPTY;
+        let run_step = |ui: &mut Ui, btn_rect: &mut Rect, hits: &mut [u32; 3]| {
+            ui.run(&mut |ui| {
+                let r = ui.button("Tab");
+                *btn_rect = r.rect;
+                hits[0] += r.middle_clicked as u32;
+                hits[1] += ui.button_pressed(Button::Back) as u32;
+                hits[2] += ui.button_pressed(Button::Forward) as u32;
+            });
+        };
+        run_step(&mut ui, &mut btn_rect, &mut hits);
+        let center = pt(btn_rect.x + btn_rect.w / 2.0, btn_rect.y + btn_rect.h / 2.0);
+        ui.event(Event::Move(center));
+        ui.event(Event::Press(Button::Middle, Mods::NONE));
+        run_step(&mut ui, &mut btn_rect, &mut hits);
+        assert_eq!(hits[0], 1);
+        ui.event(Event::Release(Button::Middle));
+        ui.event(Event::Press(Button::Back, Mods::NONE));
+        assert!(ui.button_down(Button::Back));
+        run_step(&mut ui, &mut btn_rect, &mut hits);
+        assert_eq!(hits[1], 1);
+        ui.event(Event::Release(Button::Back));
+        ui.event(Event::Press(Button::Forward, Mods::NONE));
+        run_step(&mut ui, &mut btn_rect, &mut hits);
+        assert_eq!(hits[2], 1);
     }
 }

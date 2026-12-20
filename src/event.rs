@@ -11,6 +11,10 @@ pub enum Button {
     Right,
     /// The one under the wheel.
     Middle,
+    /// The side button that navigates back (`XBUTTON1`).
+    Back,
+    /// The side button that navigates forward (`XBUTTON2`).
+    Forward,
 }
 
 /// Keys acted on by name. Typed text comes as [`Event::Text`].

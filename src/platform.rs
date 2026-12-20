@@ -463,7 +463,7 @@ pub fn system_text() -> Box<dyn crate::text::TextSystem> {
 }
 
 #[cfg(windows)]
-pub use crate::windows::{Messages, SystemClipboard};
+pub use crate::windows::{Messages, SystemClipboard, Win32MessageHook, Win32Presenter, set_win32_custom_drop_target, set_win32_message_hook};
 // Every system has these, each its own: the docs mark them as no single system's.
 #[cfg(target_os = "android")]
 #[cfg_attr(docsrs, doc(auto_cfg = false))]

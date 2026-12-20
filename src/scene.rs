@@ -171,7 +171,7 @@ pub struct MeshInstance {
     edges: Color,
     lit: bool,
     one_sided: bool,
-    texture: Option<Picture>,
+    pub(crate) texture: Option<Picture>,
     specular: f32,
     shininess: f32,
 }

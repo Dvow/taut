@@ -28,7 +28,7 @@ use crate::file_dialog::FileDialogRequest;
 use crate::frameless::HitTest;
 use crate::geom::{Rect, Size, pt, rect};
 use crate::id::Id;
-use crate::platform::{Clipboard, PicturesAndFiles, Window, WindowPlacement};
+use crate::platform::{Clipboard, PicturesAndFiles, Renderer, Window, WindowPlacement};
 use crate::screens::{OpenAt, Screen, window_origin};
 use crate::second_window::{WindowKind, WindowOpening};
 use crate::system_fonts::{GLYPHS, cached};
@@ -156,6 +156,23 @@ pub(crate) mod sys {
         pub high: u32,
         pub origin: POINT,
         pub advance: [i16; 2],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct KERNINGPAIR {
+        pub first: u16,
+        pub second: u16,
+        pub amount: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct APPBARDATA {
+        pub size: u32,
+        pub hwnd: HANDLE,
+        pub callback: u32,
+        pub edge: u32,
+        pub rect: RECT,
+        pub lparam: isize,
     }
     #[repr(C)]
     pub struct TRACKMOUSEEVENT {
@@ -357,6 +374,8 @@ pub(crate) mod sys {
         pub fn GetUpdateRgn(hwnd: HANDLE, region: HANDLE, erase: i32) -> i32;
         pub fn BeginPaint(hwnd: HANDLE, ps: *mut PAINTSTRUCT) -> HANDLE;
         pub fn EndPaint(hwnd: HANDLE, ps: *const PAINTSTRUCT) -> i32;
+        pub fn GetDC(hwnd: HANDLE) -> HANDLE;
+        pub fn ReleaseDC(hwnd: HANDLE, dc: HANDLE) -> i32;
         pub fn GetClientRect(hwnd: HANDLE, area: *mut RECT) -> i32;
         pub fn LoadCursorW(instance: HANDLE, name: *const u16) -> HANDLE;
         pub fn LoadIconW(instance: HANDLE, name: *const u16) -> HANDLE;
@@ -438,6 +457,7 @@ pub(crate) mod sys {
         pub fn SetViewportOrgEx(dc: HANDLE, x: i32, y: i32, old: *mut POINT) -> i32;
         pub fn GdiFlush() -> i32;
         pub fn GetGlyphOutlineW(dc: HANDLE, letter: u32, format: u32, metrics: *mut GLYPHMETRICS, size: u32, buffer: *mut u8, turn: *const [u16; 8]) -> u32;
+        pub fn GetKerningPairsW(dc: HANDLE, pairs: u32, out: *mut KERNINGPAIR) -> u32;
     }
     // A library every windowed program loads already, through shell32.
     #[link(name = "shcore")]
@@ -460,6 +480,7 @@ pub(crate) mod sys {
     #[link(name = "shell32")]
     unsafe extern "system" {
         pub fn DragFinish(drop: HANDLE);
+        pub fn SHAppBarMessage(msg: u32, data: *mut APPBARDATA) -> usize;
         pub fn SHCreateItemFromParsingName(name: *const u16, bind: *mut core::ffi::c_void, interface: *const [u32; 4], out: *mut *mut super::Com) -> i32;
     }
     #[link(name = "ole32")]
@@ -500,6 +521,12 @@ const WM_GETMINMAXINFO: u32 = 0x0024;
 /// `WM_NCCALCSIZE` and `WM_NCHITTEST`: asked of every window, answered by a frameless one.
 const WM_NCCALCSIZE: u32 = 0x0083;
 const WM_NCHITTEST: u32 = 0x0084;
+const WM_NCMOUSEMOVE: u32 = 0x00A0;
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const WM_NCLBUTTONUP: u32 = 0x00A2;
+const WM_NCLBUTTONDBLCLK: u32 = 0x00A3;
+const WM_NCMOUSELEAVE: u32 = 0x02A2;
+const HTMAXBUTTON: usize = 9;
 /// Asked by accessibility clients for the window's provider.
 const WM_GETOBJECT: u32 = 0x003D;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -524,6 +551,8 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+const WM_XBUTTONUP: u32 = 0x020C;
 /// The wheel turned with Ctrl held.
 const MK_CONTROL: usize = 0x0008;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
@@ -966,11 +995,34 @@ struct Glyph {
     advance: i32,
 }
 
-/// Direct-indexed ASCII glyph slots (`0x20..0x7f`) for one `(Face, px)` pair: `u32::MAX` means
-/// not yet rasterized, else an index into `SystemText::glyphs`.
+/// Direct-indexed ASCII glyph slots (`0x20..0x7f`) and kerning pairs for one `(Face, px)` pair:
+/// `u32::MAX` means not yet rasterized, else an index into `SystemText::glyphs`.
 struct AsciiGlyphs {
     key: (Face, i32),
     slots: [u32; 96],
+    kern: HashMap<(u8, u8), i32>,
+}
+
+/// Reads ASCII kerning pairs (`0x20..0x7f`) for the currently selected font in `dc`.
+#[cold]
+fn read_ascii_kerning(dc: HANDLE, handle: HANDLE) -> HashMap<(u8, u8), i32> {
+    let mut map = HashMap::new();
+    // SAFETY: queries kerning pairs for a live font on a live DC.
+    unsafe {
+        SelectObject(dc, handle);
+        let count = GetKerningPairsW(dc, 0, std::ptr::null_mut());
+        if count == 0 || count > 65_536 {
+            return map;
+        }
+        let mut raw = vec![KERNINGPAIR::default(); count as usize];
+        let got = GetKerningPairsW(dc, count, raw.as_mut_ptr()) as usize;
+        for pair in &raw[..got.min(raw.len())] {
+            if pair.amount != 0 && (0x20..0x7f).contains(&pair.first) && (0x20..0x7f).contains(&pair.second) {
+                map.insert((pair.first as u8, pair.second as u8), pair.amount);
+            }
+        }
+    }
+    map
 }
 
 /// Slot `0..96` for printable ASCII `0x20..0x7f`.
@@ -1010,13 +1062,25 @@ impl SystemText {
         (dc != 0).then(|| SystemText { fonts: Fonts::new(dc), glyphs: Vec::new(), cover: Vec::new(), other: HashMap::new(), ascii: Vec::new() })
     }
 
-    /// Drops all cached glyph pictures and lookup tables once the cache reaches `GLYPHS`.
+    /// Compacts the glyph cache when it reaches `GLYPHS`, retaining the newest half of active
+    /// ASCII font tables so hot UI fonts stay cached without a full re-rasterization cliff.
     #[cold]
-    fn clear_glyphs(&mut self) {
-        self.glyphs = Vec::new();
-        self.cover = Vec::new();
-        self.other = HashMap::new();
-        self.ascii = Vec::new();
+    fn evict_glyphs(&mut self) {
+        let keep_from = self.ascii.len() / 2;
+        let mut kept_ascii = self.ascii.split_off(keep_from);
+        let (mut new_glyphs, mut new_cover) = (Vec::new(), Vec::new());
+        for table in &mut kept_ascii {
+            for slot in table.slots.iter_mut().filter(|s| **s != u32::MAX) {
+                let mut g = self.glyphs[*slot as usize];
+                let (src, len) = (g.start as usize, (g.width * g.height) as usize);
+                g.start = new_cover.len() as u32;
+                new_cover.extend_from_slice(&self.cover[src..src + len]);
+                *slot = new_glyphs.len() as u32;
+                new_glyphs.push(g);
+            }
+        }
+        (self.glyphs, self.cover, self.ascii) = (new_glyphs, new_cover, kept_ascii);
+        self.other.clear();
     }
 
     /// The coverage slice for cached `glyph`.
@@ -1030,7 +1094,7 @@ impl SystemText {
     #[cold]
     fn raster(&mut self, font: Font, scale: f32, px: i32, code: u32, how: u32) -> u32 {
         if self.glyphs.len() >= GLYPHS {
-            self.clear_glyphs();
+            self.evict_glyphs();
         }
         let ((handle, _), dc) = (self.fonts.font(font, scale), self.fonts.dc);
         // Upright, unscaled, 65 grey levels (`GGO_GRAY8_BITMAP`, 6), rows padded to four bytes.
@@ -1056,33 +1120,40 @@ impl SystemText {
         idx
     }
 
-    /// Finds or inserts the ASCII slot table for `(face, px)`.
-    fn ascii_table(&mut self, key: (Face, i32)) -> usize {
+    /// Finds or inserts the ASCII slot table for `(face, px)`, promoting hits to most-recent.
+    fn ascii_table(&mut self, font: Font, scale: f32, key: (Face, i32)) -> usize {
         if let Some(at) = self.ascii.iter().rposition(|table| table.key == key) {
-            return at;
+            let last = self.ascii.len() - 1;
+            if at != last {
+                let entry = self.ascii.remove(at);
+                self.ascii.push(entry);
+            }
+            return last;
         }
-        self.add_ascii_table(key)
+        self.add_ascii_table(font, scale, key)
     }
 
     #[cold]
-    fn add_ascii_table(&mut self, key: (Face, i32)) -> usize {
+    fn add_ascii_table(&mut self, font: Font, scale: f32, key: (Face, i32)) -> usize {
         if self.ascii.len() >= 16 {
             self.ascii.remove(0);
         }
-        self.ascii.push(AsciiGlyphs { key, slots: [u32::MAX; 96] });
+        let (handle, _) = self.fonts.font(font, scale);
+        let kern = read_ascii_kerning(self.fonts.dc, handle);
+        self.ascii.push(AsciiGlyphs { key, slots: [u32::MAX; 96], kern });
         self.ascii.len() - 1
     }
 
     /// A printable ASCII glyph through the direct-indexed table.
     fn ascii_glyph(&mut self, font: Font, scale: f32, px: i32, slot: usize, letter: char) -> Glyph {
         let key = (font.face, px);
-        let table = self.ascii_table(key);
+        let table = self.ascii_table(font, scale, key);
         let idx = self.ascii[table].slots[slot];
         if idx != u32::MAX {
             return self.glyphs[idx as usize];
         }
         let idx = self.raster(font, scale, px, letter as u32, 6);
-        let table = self.ascii_table(key);
+        let table = self.ascii_table(font, scale, key);
         self.ascii[table].slots[slot] = idx;
         self.glyphs[idx as usize]
     }
@@ -1101,25 +1172,31 @@ impl SystemText {
     fn fill_ascii(&mut self, bytes: &[u8], font: Font, scale: f32, px: i32) -> usize {
         // Reserve room for up to 96 ASCII slots so the table stays valid across the whole string.
         if self.glyphs.len() + 96 > GLYPHS {
-            self.clear_glyphs();
+            self.evict_glyphs();
         }
-        let table = self.ascii_table((font.face, px));
+        let table = self.ascii_table(font, scale, (font.face, px));
         for &b in bytes {
             let slot = (b - 0x20) as usize;
             if self.ascii[table].slots[slot] == u32::MAX {
                 let idx = self.raster(font, scale, px, b as u32, 6);
+                let table = self.ascii_table(font, scale, (font.face, px));
                 self.ascii[table].slots[slot] = idx;
             }
         }
-        table
+        self.ascii_table(font, scale, (font.face, px))
     }
 
     /// Draws printable ASCII `bytes` whose glyphs are already in `self.ascii[table]`.
     fn draw_ascii(&self, canvas: &mut Canvas, bytes: &[u8], [mut pen, line]: [i32; 2], table: usize, color: Color) {
-        let ([cx0, cy0, cx1, cy1], slots) = (canvas.clip_pixels(), &self.ascii[table].slots);
-        let (glyphs, cover) = (&self.glyphs, &self.cover);
+        let ([cx0, cy0, cx1, cy1], ascii) = (canvas.clip_pixels(), &self.ascii[table]);
+        let (glyphs, cover, has_kern) = (&self.glyphs, &self.cover, !ascii.kern.is_empty());
+        let mut prev = 0u8;
         for &b in bytes {
-            let g = glyphs[slots[(b - 0x20) as usize] as usize];
+            if has_kern && prev != 0 {
+                pen += ascii.kern.get(&(prev, b)).copied().unwrap_or(0);
+            }
+            prev = b;
+            let g = glyphs[ascii.slots[(b - 0x20) as usize] as usize];
             let (gx, gy, w, h) = (pen + g.left, line - g.top, g.width as i32, g.height as i32);
             pen += g.advance;
             if w == 0 || gx >= cx1 || gx + w <= cx0 || gy >= cy1 || gy + h <= cy0 {
@@ -1321,8 +1398,11 @@ impl Messages {
         let button = match msg {
             WM_LBUTTONDOWN | WM_LBUTTONUP => Button::Left,
             WM_RBUTTONDOWN | WM_RBUTTONUP => Button::Right,
+            WM_XBUTTONDOWN | WM_XBUTTONUP if (w >> 16) as u16 == 1 => Button::Back,
+            WM_XBUTTONDOWN | WM_XBUTTONUP if (w >> 16) as u16 == 2 => Button::Forward,
             _ => Button::Middle,
         };
+        let xbtn = matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) && matches!((w >> 16) as u16, 1 | 2);
         // One wheel notch is 120 and scrolls three lines.
         let turn = (w >> 16) as i16 as f32 / 120.0 * 48.0;
         let events = match msg {
@@ -1330,6 +1410,8 @@ impl Messages {
             WM_MOUSELEAVE => [Some(Event::Leave), None],
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => [Some(at), Some(Event::Press(button, mods()))],
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => [Some(at), Some(Event::Release(button))],
+            WM_XBUTTONDOWN if xbtn => [Some(at), Some(Event::Press(button, mods()))],
+            WM_XBUTTONUP if xbtn => [Some(at), Some(Event::Release(button))],
             WM_MOUSEHWHEEL => [self.wheel_at(l, scale), Some(Event::Wheel(turn, 0.0))],
             // With Ctrl it zooms (a touchpad pinch arrives so); with Shift it scrolls sideways.
             WM_MOUSEWHEEL if w & MK_CONTROL != 0 => [self.wheel_at(l, scale), Some(Event::Zoom(crate::touch::wheel_zoom(turn / 48.0)))],
@@ -1457,6 +1539,10 @@ struct Open {
     min_size: (f32, f32),
     /// Whether `TrackMouseEvent` was asked to report the pointer leaving.
     tracking: bool,
+    /// Whether non-client mouse tracking (`TME_NONCLIENT`) is armed over `HTMAXBUTTON`.
+    nc_tracking: bool,
+    /// Whether the left mouse button went down on `HTMAXBUTTON`.
+    nc_max_pressed: bool,
     /// What turns Windows' messages into events.
     messages: Messages,
     /// Where the system was last told the text cursor is.
@@ -1798,11 +1884,41 @@ unsafe fn all_inside(hwnd: HANDLE, l: isize) -> isize {
     // SAFETY: as the caller promises: the rectangle is there to read and write.
     unsafe {
         let beyond = IsZoomed(hwnd) != 0 && GetWindowLongPtrW(hwnd, -16) & 0x0004_0000 != 0;
-        if beyond && GetMonitorInfoW(MonitorFromRect(area, 2), &mut screen) != 0 {
+        let monitor = MonitorFromRect(area, 2);
+        if beyond && GetMonitorInfoW(monitor, &mut screen) != 0 {
             *area = screen.work;
+            inset_autohide_taskbar(monitor, &screen, &mut *area);
         }
     }
     0
+}
+
+/// Insets a maximized frameless window by 1 px on the auto-hide taskbar's edge so Windows can
+/// still reveal the taskbar when the pointer reaches the screen border.
+#[cold]
+unsafe fn inset_autohide_taskbar(monitor: HANDLE, screen: &MONITORINFO, area: &mut RECT) {
+    let same = screen.work.left == screen.all.left && screen.work.top == screen.all.top && screen.work.right == screen.all.right && screen.work.bottom == screen.all.bottom;
+    if !same {
+        return;
+    }
+    let mut state = APPBARDATA { size: size_of::<APPBARDATA>() as u32, ..Default::default() };
+    // SAFETY: `SHAppBarMessage` queries taskbar auto-hide state (`ABM_GETSTATE` = 4, `ABS_AUTOHIDE` = 1)
+    // and edge (`ABM_GETTASKBARPOS` = 5).
+    unsafe {
+        if SHAppBarMessage(4, &mut state) & 1 == 0 {
+            return;
+        }
+        let mut pos = APPBARDATA { size: size_of::<APPBARDATA>() as u32, ..Default::default() };
+        if SHAppBarMessage(5, &mut pos) == 0 || MonitorFromRect(&pos.rect, 0) != monitor {
+            return;
+        }
+        match pos.edge {
+            0 => area.left += 1,
+            1 => area.top += 1,
+            2 => area.right -= 1,
+            _ => area.bottom -= 1,
+        }
+    }
 }
 
 /// An interface rectangle in whole window pixels: every pixel it touches.
@@ -1903,6 +2019,8 @@ impl Open {
                 wide: 0,
                 min_size,
                 tracking: false,
+                nc_tracking: false,
+                nc_max_pressed: false,
                 messages,
                 ime_spot: RECT::default(),
                 normal,
@@ -2094,6 +2212,10 @@ impl Open {
     /// a few megabytes for a drop-target window.) `ole` says whether OLE is initialized on this
     /// thread.
     fn take_files(&mut self, ole: bool) {
+        if CUSTOM_DROP_TARGET.get() {
+            self.files = true;
+            return;
+        }
         // SAFETY: Windows takes a drop target for the window and holds it until the window is
         // destroyed. Without OLE (only with it does Windows call the drop target on this
         // thread), the window gets `WS_EX_ACCEPTFILES` (16) instead: files then arrive as a
@@ -2305,7 +2427,7 @@ impl State {
                 unsafe { PostMessageW(window.hwnd, WM_WAKE, 0, 0) };
             }
             ui.changed();
-            window.asks_hit_test = window.edges || ui.window_state.title_bar != 0;
+            window.asks_hit_test = window.edges || ui.window_state.title_bar != 0 || ui.window_state.maximize_button != 0;
             window.keep_ime_off(ui.password_focused());
             // The system file dialog, if the app just asked for it, is shown once this message
             // is handled (reached only through `DIALOG`, so programs that never ask link none).
@@ -2411,6 +2533,7 @@ impl State {
         let how = if self.windows.iter().any(|window| window.hwnd == front) { 1 } else { 4 };
         let mut news = false;
         for at in kept..self.windows.len() {
+            self.in_window(at, |ui, w| ui.set_native_window_handle(Some(w.hwnd)));
             self.update_refresh_hz(at);
             news |= self.fit(at) == Some(true);
             if shown {
@@ -2709,8 +2832,48 @@ impl State {
         Some(match self.in_window(at, |ui, _| ui.hit_test(place, sized))? {
             HitTest::Client => 1,
             HitTest::TitleBar => 2,
+            HitTest::MaximizeButton => HTMAXBUTTON as isize,
             HitTest::Edge(across, down) => [13, 12, 14, 10, 1, 11, 16, 15, 17][(down * 3 + across + 4) as usize],
         })
+    }
+
+    /// Forwards non-client pointer movement or clicks over a custom `HTMAXBUTTON` into `Ui` so
+    /// hover highlighting and click-to-maximize work seamlessly alongside Win11 Snap Layouts.
+    fn nc_maximize_pointer(&mut self, at: usize, msg: u32, l: isize) -> Option<isize> {
+        let (hwnd, scale) = (self.windows[at].hwnd, self.windows[at].scale);
+        let screen = POINT { x: (l & 0xffff) as i16 as i32, y: (l >> 16 & 0xffff) as i16 as i32 };
+        let moved = pointer_at(hwnd, screen, scale);
+        if msg == WM_NCMOUSEMOVE {
+            return self.nc_maximize_move(at, hwnd, moved);
+        }
+        if msg == WM_NCLBUTTONDOWN {
+            self.windows[at].nc_max_pressed = true;
+            if self.in_window(at, |ui, _| moved.is_some_and(|ev| ui.event(ev)) | ui.event(Event::Press(Button::Left, mods()))) == Some(true) {
+                self.run();
+            }
+            return Some(0); // swallow so DefWindowProcW does not paint legacy caption buttons
+        }
+        if msg == WM_NCLBUTTONUP && std::mem::take(&mut self.windows[at].nc_max_pressed) {
+            if self.in_window(at, |ui, _| moved.is_some_and(|ev| ui.event(ev)) | ui.event(Event::Release(Button::Left))) == Some(true) {
+                self.run();
+            }
+            return Some(0);
+        }
+        (msg == WM_NCLBUTTONDBLCLK).then_some(0)
+    }
+
+    fn nc_maximize_move(&mut self, at: usize, hwnd: HANDLE, moved: Option<Event>) -> Option<isize> {
+        if !std::mem::replace(&mut self.windows[at].nc_tracking, true) {
+            let mut ask = TRACKMOUSEEVENT { size: size_of::<TRACKMOUSEEVENT>() as u32, flags: 0x12, hwnd, hover_time: 0 };
+            // SAFETY: plain non-client mouse leave request on a live window.
+            unsafe { TrackMouseEvent(&mut ask) };
+        }
+        if let Some(ev) = moved
+            && self.in_window(at, |ui, _| ui.event(ev)) == Some(true)
+        {
+            self.run();
+        }
+        None // let DefWindowProcW trigger Windows 11 Snap Layouts hover flyout
     }
 
     /// Window `at` was resized, minimized or restored: taken in, and the interface runs.
@@ -3031,9 +3194,18 @@ fn key(code: usize) -> Option<Key> {
         0x2E => Key::Delete,
         0x5D => Key::Menu,
         0x30..=0x39 | 0x41..=0x5A => Key::Char((code as u8 as char).to_ascii_lowercase()),
-        // The zoom keys: "=" ("+" with Shift) and "-", and the two on the number pad.
+        // The zoom keys and OEM punctuation keys (US layout positions).
+        0xBA => Key::Char(';'),
         0xBB => Key::Char('='),
+        0xBC => Key::Char(','),
         0xBD | 0x6D => Key::Char('-'),
+        0xBE => Key::Char('.'),
+        0xBF => Key::Char('/'),
+        0xC0 => Key::Char('`'),
+        0xDB => Key::Char('['),
+        0xDC => Key::Char('\\'),
+        0xDD => Key::Char(']'),
+        0xDE => Key::Char('\''),
         0x6B => Key::Char('+'),
         0x70..=0x7B => Key::F((code - 0x6F) as u8),
         _ => return None,
@@ -3347,6 +3519,11 @@ thread_local! {
 }
 
 unsafe extern "system" fn window_proc(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> isize {
+    if let Some(hook) = MESSAGE_HOOK.get()
+        && let Some(result) = hook(hwnd, msg, w, l)
+    {
+        return result;
+    }
     // A frameless window is all client. Windows sends `WM_NCCALCSIZE` inside every call that
     // resizes a window, so it is answered here first, from the window's own extra bytes.
     // SAFETY: Windows calls this for a window of this library's class, which has those bytes.
@@ -3386,6 +3563,14 @@ unsafe fn answer(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> Option<isize> {
         #[cfg(feature = "gpu")]
         WM_DRAW => state.draw_undrawn(at),
         WM_NCHITTEST if state.windows[at].asks_hit_test => return state.hit_test(at, l),
+        WM_NCMOUSEMOVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK if w == HTMAXBUTTON && state.windows[at].asks_hit_test => return state.nc_maximize_pointer(at, msg, l),
+        WM_NCMOUSELEAVE if state.windows[at].nc_tracking => {
+            state.windows[at].nc_tracking = false;
+            state.windows[at].nc_max_pressed = false;
+            if !state.windows[at].tracking && state.in_window(at, |ui, _| ui.event(Event::Leave)) == Some(true) {
+                state.run();
+            }
+        }
         WM_SIZE => state.resized(at),
         WM_MOVE => state.moved(at),
         // SAFETY: Windows sends this message with null or a setting's name.
@@ -3422,6 +3607,10 @@ unsafe fn answer(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> Option<isize> {
         WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
             state.windows[at].follow_mouse(msg, w);
             state.input(at, msg, w, l);
+        }
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            state.input(at, msg, w, l);
+            return Some(1);
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_SETFOCUS | WM_KILLFOCUS => state.input(at, msg, w, l),
         WM_SYSKEYDOWN | WM_SYSKEYUP => {
@@ -3629,6 +3818,308 @@ unsafe fn next_message(hwnd: HANDLE, msg: &mut MSG) -> bool {
     }
 }
 
+/// Signature of a Win32 message pre-filter hook installed via [`set_win32_message_hook`].
+///
+/// Return `Some(lresult)` to handle the message and skip `taut`'s default processing, or `None`
+/// to let `taut` process it normally. Never re-enter [`Ui`] from inside the hook; forward custom
+/// messages (`WM_COPYDATA`, `SHChangeNotify`, `WM_APP + N`) through a [`Channel`](crate::Channel)
+/// or [`Waker`].
+pub type Win32MessageHook = fn(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<isize>;
+
+thread_local! {
+    static MESSAGE_HOOK: Cell<Option<Win32MessageHook>> = const { Cell::new(None) };
+    static CUSTOM_DROP_TARGET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Installs (or clears with `None`) a thread-local Win32 message pre-filter hook for windows
+/// created by [`run`]. Call on the UI thread before [`run`].
+pub fn set_win32_message_hook(hook: Option<Win32MessageHook>) {
+    MESSAGE_HOOK.set(hook);
+}
+
+/// Opts out of `taut`'s built-in OLE `IDropTarget` registration on windows created by [`run`],
+/// allowing the application to register its own custom `IDropTarget` (for example with per-item
+/// shell drop zones) on [`Ui::native_window_handle`].
+pub fn set_win32_custom_drop_target(custom: bool) {
+    CUSTOM_DROP_TARGET.set(custom);
+}
+
+/// Presents a [`Ui`] directly onto a caller-owned Win32 `HWND` using `taut`'s full Windows
+/// rendering engine: Direct3D 11, Direct3D 12, Vulkan or OpenGL (`gpu` / `gpu-draw` shaders and
+/// GPU ClearType glyph atlas when enabled), with automatic fallback to `taut`'s 256 KB GDI
+/// ClearType strip buffer (`BitBlt`).
+///
+/// Use [`Win32Presenter::text_system`] when creating [`Ui::new`] so text renders with real
+/// Windows ClearType both on GPU (`gpu-draw`) and on the GDI strip fallback.
+pub struct Win32Presenter {
+    hwnd: HANDLE,
+    strip: Rc<Strip>,
+    wide: i32,
+    high: i32,
+    full: bool,
+    #[cfg(feature = "gpu")]
+    device: Option<crate::gpu_windows::Device>,
+    #[cfg(feature = "gpu")]
+    shown: Option<crate::gpu_windows::Shown>,
+}
+
+impl std::fmt::Debug for Win32Presenter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Win32Presenter").field("hwnd", &self.hwnd).field("width", &self.wide).field("height", &self.high).field("renderer", &self.renderer()).finish()
+    }
+}
+
+impl Drop for Win32Presenter {
+    fn drop(&mut self) {
+        #[cfg(feature = "gpu")]
+        if let Some(device) = &mut self.device {
+            device.idle();
+        }
+        #[cfg(feature = "gpu")]
+        drop(self.shown.take());
+    }
+}
+
+impl Win32Presenter {
+    /// Attaches a presenter to a live Win32 `hwnd`, attempting `renderer` (`Renderer::Auto`,
+    /// `Renderer::Direct3D11`, `Renderer::Direct3D12`, `Renderer::Vulkan`, `Renderer::OpenGL`, or
+    /// `Renderer::Cpu`). Returns `None` if `hwnd` is 0 or GDI cannot allocate a memory DC.
+    pub fn new(hwnd: isize, renderer: Renderer) -> Option<Self> {
+        if hwnd == 0 {
+            return None;
+        }
+        // SAFETY: allocates a memory DC owned by `Strip` and queries client bounds of `hwnd`.
+        let (dc, mut area) = unsafe { (CreateCompatibleDC(0), RECT::default()) };
+        if dc == 0 {
+            return None;
+        }
+        unsafe { GetClientRect(hwnd, &mut area) };
+        let (wide, high) = (area.right.max(0), area.bottom.max(0));
+        let strip = Rc::new(Strip { dc, bitmap: Cell::new(0), pixels: Cell::new(std::ptr::null_mut()), width: Cell::new(0), rows: Cell::new(0) });
+        strip.fit(wide);
+        #[cfg(feature = "gpu")]
+        let (device, shown) = Self::init_gpu(hwnd, renderer, [wide, high]);
+        #[cfg(not(feature = "gpu"))]
+        let _ = renderer;
+        Some(Win32Presenter {
+            hwnd,
+            strip,
+            wide,
+            high,
+            full: true,
+            #[cfg(feature = "gpu")]
+            device,
+            #[cfg(feature = "gpu")]
+            shown,
+        })
+    }
+
+    #[cfg(feature = "gpu")]
+    fn init_gpu(hwnd: HANDLE, renderer: Renderer, size: [i32; 2]) -> (Option<crate::gpu_windows::Device>, Option<crate::gpu_windows::Shown>) {
+        let asked = renderer.chosen(std::env::var("TAUT_RENDERER").ok().as_deref());
+        let mut device = match asked {
+            Renderer::Cpu => None,
+            Renderer::Auto => crate::gpu_windows::Device::gpu(asked, true),
+            other => crate::gpu_windows::Device::gpu(other, false),
+        };
+        let shown = device.as_mut().filter(|_| size[0] > 0 && size[1] > 0).and_then(|dev| crate::gpu_windows::Shown::new(dev, hwnd, size));
+        (device, shown)
+    }
+
+    /// Creates a ClearType [`TextSystem`] bound to this presenter's strip (and `gpu-draw`'s
+    /// per-glyph ClearType atlas when enabled). Pass this to [`Ui::new`].
+    pub fn text_system(&self) -> Box<dyn TextSystem> {
+        Box::new(GdiText { strip: Rc::clone(&self.strip), fonts: Fonts::new(self.strip.dc) })
+    }
+
+    /// The active presentation backend (`Direct3D11`, `Direct3D12`, `Vulkan`, `OpenGL`, or `Cpu`).
+    #[must_use]
+    pub fn renderer(&self) -> Renderer {
+        #[cfg(feature = "gpu")]
+        if self.shown.is_some()
+            && let Some(dev) = &self.device
+        {
+            return dev.renderer();
+        }
+        Renderer::Cpu
+    }
+
+    /// Updates the presenter's client pixel dimensions (call on `WM_SIZE` / `WM_DPICHANGED`).
+    /// Returns `true` if the backing surface was recreated and a full redraw is pending.
+    pub fn resize(&mut self, width: usize, height: usize) -> bool {
+        let (wide, high) = (width.min(i32::MAX as usize) as i32, height.min(i32::MAX as usize) as i32);
+        if (wide, high) == (self.wide, self.high) {
+            return false;
+        }
+        (self.wide, self.high) = (wide, high);
+        self.strip.fit(wide);
+        #[cfg(feature = "gpu")]
+        self.fit_gpu();
+        self.full = true;
+        true
+    }
+
+    #[cfg(feature = "gpu")]
+    fn fit_gpu(&mut self) {
+        if self.wide <= 0 || self.high <= 0 {
+            return;
+        }
+        let Some(dev) = self.device.as_mut() else { return };
+        if let Some(shown) = self.shown.as_mut() {
+            if shown.fit(dev, [self.wide, self.high]).is_none() && dev.removed() {
+                self.recover_gpu();
+            }
+            return;
+        }
+        self.shown = crate::gpu_windows::Shown::new(dev, self.hwnd, [self.wide, self.high]);
+    }
+
+    /// Presents everything that changed since the last frame (`ui.changes()`), or the full client
+    /// area after creation/resize.
+    pub fn present(&mut self, ui: &mut Ui) {
+        let places = ui.changes().as_slice().to_vec();
+        if self.wide <= 0 || self.high <= 0 {
+            return;
+        }
+        let scale = ui.scale();
+        let all = RECT { left: 0, top: 0, right: self.wide, bottom: self.high };
+        let rects: Vec<RECT> = if std::mem::take(&mut self.full) { vec![all] } else { places.iter().filter_map(|r| clip_rect(pixels_of(*r, scale), all)).collect() };
+        if rects.is_empty() {
+            return;
+        }
+        #[cfg(feature = "gpu")]
+        if self.shown.is_some() {
+            self.draw_parts(ui, 0, &rects);
+            self.present_gpu(&rects);
+            return;
+        }
+        // SAFETY: acquires and releases the window DC for GDI strip `BitBlt`.
+        let dc = unsafe { GetDC(self.hwnd) };
+        if dc != 0 {
+            self.draw_parts(ui, dc, &rects);
+            unsafe { ReleaseDC(self.hwnd, dc) };
+        }
+    }
+
+    /// Drop-in `WM_PAINT` handler: runs `BeginPaint`, draws the damaged `rcPaint` area via GPU or
+    /// the 256 KB GDI ClearType strip, presents, and calls `EndPaint`.
+    pub fn paint_wm_paint(&mut self, ui: &mut Ui) {
+        let mut ps = PAINTSTRUCT { hdc: 0, erase: 0, paint: RECT::default(), restore: 0, update: 0, reserved: [0; 32] };
+        // SAFETY: matched `BeginPaint` / `EndPaint` pair on a live window inside `WM_PAINT`.
+        let dc = unsafe { BeginPaint(self.hwnd, &mut ps) };
+        let all = RECT { left: 0, top: 0, right: self.wide, bottom: self.high };
+        let area = if std::mem::take(&mut self.full) { all } else { clip_rect(ps.paint, all).unwrap_or(all) };
+        if area.right > area.left && area.bottom > area.top {
+            #[cfg(feature = "gpu")]
+            let use_gpu = self.shown.is_some();
+            #[cfg(not(feature = "gpu"))]
+            let use_gpu = false;
+            self.draw_parts(ui, if use_gpu { 0 } else { dc }, &[area]);
+            #[cfg(feature = "gpu")]
+            if use_gpu {
+                self.present_gpu(&[area]);
+            }
+        }
+        unsafe { EndPaint(self.hwnd, &ps) };
+    }
+
+    fn draw_parts(&mut self, ui: &mut Ui, dc: HANDLE, parts: &[RECT]) {
+        self.strip.fit(self.wide);
+        let (from, pixels, width, rows) = (self.strip.dc, self.strip.pixels.get(), self.strip.width.get(), self.strip.rows.get());
+        if pixels.is_null() || width <= 0 {
+            return;
+        }
+        let s = ui.scale();
+        for &area in parts {
+            let part = rect(area.left as f32 / s, area.top as f32 / s, (area.right - area.left) as f32 / s, (area.bottom - area.top) as f32 / s);
+            #[cfg(feature = "gpu-draw")]
+            if dc == 0 && self.drawn_by_gpu(ui, area, part) {
+                continue;
+            }
+            self.draw_strip_area(ui, dc, from, pixels, width, rows, s, area, part);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_strip_area(&mut self, ui: &mut Ui, dc: HANDLE, from: HANDLE, pixels: *mut u32, width: i32, rows: i32, s: f32, area: RECT, part: Rect) {
+        let mut top = area.top;
+        while top < area.bottom {
+            let high = rows.min(area.bottom - top);
+            // SAFETY: strip owns `width * rows` pixels exclusively for this call.
+            let block = unsafe { std::slice::from_raw_parts_mut(pixels, (width * high) as usize) };
+            let mut canvas = Canvas::new(block, width as usize, high as usize, (0, top), s);
+            canvas.clip(part);
+            ui.paint(&mut canvas);
+            #[cfg(feature = "gpu")]
+            if dc == 0 {
+                self.upload_strip_row(pixels, width, area, top, high);
+                top += high;
+                continue;
+            }
+            // SAFETY: copies strip pixels to window DC (`SRCCOPY`).
+            unsafe { BitBlt(dc, area.left, top, area.right - area.left, high, from, area.left, 0, 0x00CC_0020) };
+            top += high;
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn upload_strip_row(&mut self, pixels: *mut u32, width: i32, area: RECT, top: i32, high: i32) {
+        let (Some(dev), Some(shown)) = (&self.device, &mut self.shown) else { return };
+        let first = pixels.wrapping_add(area.left.clamp(0, width) as usize);
+        // SAFETY: `pixels` holds `width` by at least `high` pixels and `area` is clipped within it.
+        unsafe { shown.upload(dev, [area.left, top], [area.right - area.left, high], first, width as usize) };
+    }
+
+    #[cfg(feature = "gpu-draw")]
+    fn drawn_by_gpu(&mut self, ui: &mut Ui, area: RECT, part: Rect) -> bool {
+        let place = [area.left, area.top, area.right, area.bottom];
+        let Some(dev) = self.device.as_mut().filter(|d| d.draws(place)) else { return false };
+        let (mut list, size, scale) = (std::mem::take(&mut dev.list), [self.wide, self.high], ui.scale());
+        list.begin(size);
+        let mut canvas = Canvas::recording(&mut list, size[0] as usize, size[1] as usize, (0, 0), scale);
+        canvas.clip(part);
+        ui.paint(&mut canvas);
+        drop(canvas);
+        let drawn = match (self.device.as_mut(), self.shown.as_mut()) {
+            (Some(dev), Some(shown)) => !list.failed && shown.draw(dev, &mut list, place),
+            _ => false,
+        };
+        list.finish(drawn);
+        if let Some(dev) = self.device.as_mut() {
+            dev.list = list;
+        }
+        drawn
+    }
+
+    #[cfg(feature = "gpu")]
+    fn present_gpu(&mut self, parts: &[RECT]) {
+        let (Some(dev), Some(shown)) = (&self.device, &mut self.shown) else { return };
+        if !shown.present(dev, parts) && dev.removed() {
+            self.recover_gpu();
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn recover_gpu(&mut self) {
+        let Some(mut old) = self.device.take() else { return };
+        old.idle();
+        drop(self.shown.take());
+        self.device = crate::gpu_windows::Device::again(old);
+        if let Some(dev) = self.device.as_mut()
+            && self.wide > 0
+            && self.high > 0
+        {
+            self.shown = crate::gpu_windows::Shown::new(dev, self.hwnd, [self.wide, self.high]);
+        }
+        self.full = true;
+    }
+}
+
+fn clip_rect(a: RECT, b: RECT) -> Option<RECT> {
+    let r = RECT { left: a.left.max(b.left), top: a.top.max(b.top), right: a.right.min(b.right), bottom: a.bottom.min(b.bottom) };
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
 /// Opens the window and runs the app in it, and in the second windows it describes, until the
 /// window is closed.
 pub fn run(window: Window, app: impl FnMut(&mut Ui) + 'static) {
@@ -3738,6 +4229,7 @@ pub(crate) fn open(window: Window, app: Box<dyn FnMut(&mut Ui)>) -> HANDLE {
         }
         // `run`'s loop shows the system file dialog: a window run by it can ask for one.
         ui.set_native_file_dialog(true);
+        ui.set_native_window_handle(Some(hwnd));
         ui.set_preferences(crate::preferences::of_windows());
         ui.set_screens(found);
         ui.set_refresh_hz(monitor_refresh_hz(hwnd));
@@ -7644,5 +8136,99 @@ RadioButton [Two] picked: True";
         assert!(w_semibold > w_regular && w_semibold < w_regular * 1.12, "semibold width {w_semibold} should stay tight relative to regular {w_regular}");
         fonts.free();
         unsafe { DeleteDC(dc) };
+    }
+
+    #[test]
+    fn oem_punctuation_keys_xbuttons_hook_and_win32_presenter_work() {
+        // 1. OEM punctuation keys and XBUTTON1/XBUTTON2 map cleanly in Messages::events.
+        let mut msgs = Messages::default();
+        let oem = [(0xBC, ','), (0xBE, '.'), (0xBF, '/'), (0xDB, '['), (0xDD, ']'), (0xBA, ';'), (0xC0, '`'), (0xDC, '\\'), (0xDE, '\'')];
+        for (vk, ch) in oem {
+            let mut got = Vec::new();
+            unsafe { msgs.events(WM_KEYDOWN, vk, 0, 1.0, |ev| got.push(ev)) };
+            assert!(matches!(got.as_slice(), [Event::Key(Key::Char(c), _)] if *c == ch), "vk 0x{vk:X} -> {got:?}");
+        }
+        let mut xevs = Vec::new();
+        unsafe {
+            msgs.events(WM_XBUTTONDOWN, 1 << 16, 0, 1.0, |ev| xevs.push(ev));
+            msgs.events(WM_XBUTTONUP, 1 << 16, 0, 1.0, |ev| xevs.push(ev));
+            msgs.events(WM_XBUTTONDOWN, 2 << 16, 0, 1.0, |ev| xevs.push(ev));
+            msgs.events(WM_XBUTTONUP, 2 << 16, 0, 1.0, |ev| xevs.push(ev));
+        }
+        assert!(xevs.iter().any(|e| matches!(e, Event::Press(Button::Back, _))));
+        assert!(xevs.iter().any(|e| matches!(e, Event::Release(Button::Back))));
+        assert!(xevs.iter().any(|e| matches!(e, Event::Press(Button::Forward, _))));
+        assert!(xevs.iter().any(|e| matches!(e, Event::Release(Button::Forward))));
+
+        // 2. Native window handle + Win32 message hook + HTMAXBUTTON forwarding on a real HWND.
+        static HOOK_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn test_hook(_hwnd: isize, msg: u32, _w: usize, _l: isize) -> Option<isize> {
+            if msg == 0x8123 {
+                HOOK_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(42);
+            }
+            None
+        }
+        set_win32_message_hook(Some(test_hook));
+        let max_clicks = Rc::new(Cell::new(0u32));
+        let max_rect = Rc::new(Cell::new(Rect::EMPTY));
+        let (mc, mr) = (Rc::clone(&max_clicks), Rc::clone(&max_rect));
+        let hwnd = open(
+            Window { frameless: true, width: 320.0, height: 180.0, ..Default::default() },
+            Box::new(move |ui: &mut Ui| {
+                let bar = ui.row().h(crate::Length::Px(32.0)).sense().open();
+                ui.spacer();
+                let btn = ui.button("Max");
+                mr.set(btn.rect);
+                if btn.clicked {
+                    mc.set(mc.get() + 1);
+                }
+                ui.close();
+                ui.set_title_bar(&bar);
+                ui.set_maximize_button(&btn);
+            }),
+        );
+        assert_ne!(hwnd, 0);
+        assert_eq!(state(hwnd).ui.native_window_handle(), Some(hwnd));
+        let ans = unsafe { window_proc(hwnd, 0x8123, 0, 0) };
+        assert_eq!(ans, 42);
+        assert_eq!(HOOK_SEEN.load(std::sync::atomic::Ordering::Relaxed), 1);
+        unsafe {
+            window_proc(hwnd, WM_WAKE, 0, 0);
+            window_proc(hwnd, WM_WAKE, 0, 0);
+        }
+        let r = max_rect.get();
+        assert!(r.w > 0.0 && r.h > 0.0, "maximize button laid out: {r:?}");
+        let mut pt_scr = POINT { x: (r.x + r.w / 2.0) as i32, y: (r.y + r.h / 2.0) as i32 };
+        unsafe { ClientToScreen(hwnd, &mut pt_scr) };
+        let l = (pt_scr.y as u16 as isize) << 16 | (pt_scr.x as u16 as isize);
+        assert_eq!(unsafe { window_proc(hwnd, WM_NCHITTEST, 0, l) }, HTMAXBUTTON as isize);
+        assert_eq!(unsafe { window_proc(hwnd, WM_NCLBUTTONDOWN, HTMAXBUTTON, l) }, 0);
+        assert_eq!(unsafe { window_proc(hwnd, WM_NCLBUTTONUP, HTMAXBUTTON, l) }, 0);
+        assert_eq!(max_clicks.get(), 1, "HTMAXBUTTON click must invoke custom maximize button");
+
+        // 3. Win32Presenter works cleanly on an external HWND (CPU ClearType strip + GPU when available).
+        let mut presenter = Win32Presenter::new(hwnd, Renderer::Cpu).expect("Win32Presenter::new");
+        let mut ext_ui = Ui::new(presenter.text_system(), Box::new(SystemClipboard));
+        ext_ui.resize(Size { w: 320.0, h: 180.0 }, 1.0);
+        ext_ui.run(&mut |ui| _ = ui.label("ClearType AVATAR To Way"));
+        presenter.resize(320, 180);
+        presenter.present(&mut ext_ui);
+        assert_eq!(presenter.renderer(), Renderer::Cpu);
+        drop(presenter);
+
+        // 4. SystemText loads ASCII kerning pairs and preserves hot ASCII tables on eviction.
+        let mut sys_text = SystemText::new().expect("SystemText::new");
+        let mut px = vec![0u32; 200 * 40];
+        let mut canvas = Canvas::new(&mut px, 200, 40, (0, 0), 1.0);
+        sys_text.draw(&mut canvas, "AVATAR To Way", 4.0, 4.0, Font::new(14.0), Color::WHITE);
+        assert!(!sys_text.ascii.is_empty());
+        let before_tables = sys_text.ascii.len();
+        sys_text.evict_glyphs();
+        assert!(sys_text.ascii.len() >= before_tables.div_ceil(2), "hot ASCII table kept on eviction");
+        assert!(!sys_text.glyphs.is_empty(), "retained ASCII glyphs compacted without cliff wipe");
+
+        set_win32_message_hook(None);
+        unsafe { DestroyWindow(hwnd) };
     }
 }
