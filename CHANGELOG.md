@@ -3,6 +3,16 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.8.1 (2026-12-19)
+
+- **1-click switching between popup, menu, dropdown, and popover triggers:** clicking a different
+  `menu_button`, `menu_bar` button, `select`/`select_value`, `combo`, `popover`, or `split_button`
+  while another popup is open now dismisses the open popup and opens the newly clicked one in a
+  single click (in any pass order), while clicking the same button toggles it closed, clicking an
+  ordinary button or empty space still only dismisses the popup, and modal `dialog` layers remain
+  strictly blocking. Hover-switching onto a sibling `menu_bar` button followed immediately by a
+  click now keeps that menu open rather than immediately closing it.
+
 ## 0.8.0 (2026-12-19)
 
 - **Closure-scoped containers everywhere:** added zero-cost `#[inline]` `*_with` closure wrappers

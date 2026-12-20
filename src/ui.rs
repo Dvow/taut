@@ -352,6 +352,11 @@ pub(crate) struct Popup {
     /// It hangs from a menu bar: while it is open, the pointer opens the others just by
     /// entering them.
     pub bar: bool,
+    /// It opened by hovering onto its menu-bar button from another open menu: the immediate
+    /// left press on that same button keeps it open instead of closing it.
+    pub hover_opened: bool,
+    /// The blocking backdrop layer's id (`id ^ POPUP` or `id ^ POPOVER`) for a depth-0 popup.
+    pub backdrop: Id,
 }
 
 /// A box in a group Tab stops at once and the arrows move within (roving tabindex): a radio
@@ -644,6 +649,7 @@ struct MemoSnap {
     id_scopes: usize,
     layers: usize,
     popups: usize,
+    popup_triggers: usize,
     wake_calls: u32,
     again: bool,
     rovers: usize,
@@ -921,6 +927,8 @@ pub struct Ui {
     /// The window has keyboard focus.
     pub(crate) window_focused: bool,
     pub(crate) popups: Vec<Popup>,
+    /// Popup trigger boxes described this pass: `(trigger_id, popup_id)`.
+    pub(crate) popup_triggers: Vec<(Id, Id)>,
     /// The menu bar's buttons as described: id and place each.
     pub(crate) bar: Vec<(Id, Rect)>,
     pub(crate) scrolls: ById<[f32; 2]>,
@@ -1167,6 +1175,7 @@ impl Ui {
             escaped: None,
             window_focused: true,
             popups: Vec::new(),
+            popup_triggers: Vec::new(),
             bar: Vec::new(),
             scrolls: ById::default(),
             gutters: ById::default(),
@@ -1608,7 +1617,11 @@ impl Ui {
         self.touch.zooms.clear();
         #[cfg(any(target_os = "ios", target_family = "wasm"))]
         self.crossing.offers.clear();
+        if self.input.pressed[0] && !self.popups.is_empty() {
+            self.switch_popup_on_press();
+        }
         self.bar.clear();
+        self.popup_triggers.clear();
         self.id_scopes.clear();
         self.asks.begin();
         (self.shapes_used, self.enabled, self.join_next, self.cells_next, self.pointer_shown, self.moves_wanted, self.hiding) = (0, true, false, false, false, false, None);
@@ -1833,7 +1846,7 @@ impl Ui {
         let (id, anchor) = self.bar[(at as i32 + step).rem_euclid(self.bar.len() as i32) as usize];
         self.popups.clear();
         // (Escape then gives focus back to this menu's button, not the first's.)
-        self.popups.push(Popup { id, anchor, back: id, ..open });
+        self.popups.push(Popup { id, anchor, back: id, hover_opened: false, backdrop: 0, ..open });
         self.again = true;
     }
 
@@ -2758,6 +2771,7 @@ impl Ui {
             id_scopes: self.id_scopes.len(),
             layers: self.layers.len(),
             popups: self.popups.len(),
+            popup_triggers: self.popup_triggers.len(),
             wake_calls: self.wake_calls,
             again: self.again,
             rovers: self.rovers.len(),
@@ -3337,8 +3351,49 @@ impl Ui {
     /// The same, `beside` its box or under it.
     pub(crate) fn pop_up(&mut self, id: Id, anchor: Rect, beside: bool) {
         self.popups.truncate(self.depth());
-        self.popups.push(Popup { id, anchor, back: self.focus, beside, bar: false });
+        self.popups.push(Popup { id, anchor, back: self.focus, beside, bar: false, hover_opened: false, backdrop: 0 });
         self.again = true;
+    }
+    /// Records `trigger` as opening popup `popup` so clicking it while another popup is open
+    /// switches directly instead of requiring two clicks.
+    #[inline]
+    pub(crate) fn register_popup_trigger(&mut self, trigger: Id, popup: Id) {
+        if self.popup_triggers.last() != Some(&(trigger, popup)) {
+            self.popup_triggers.push((trigger, popup));
+        }
+    }
+    /// The topmost sensing box at `p` strictly beneath layer `backdrop` (0 for none).
+    #[cold]
+    fn hit_under(&self, backdrop: Id, p: Point) -> (Id, Id) {
+        let Some((first, _)) = self.visible_boxes.layers.iter().rev().find(|(_, id)| *id == backdrop) else {
+            return (0, 0);
+        };
+        let at = self.visible_boxes.hits[..*first].iter().rposition(|(_, r)| r.contains(p));
+        let hot = at.map_or(0, |at| self.visible_boxes.hits[at].0);
+        let layer = at.and_then(|at| self.visible_boxes.layers.iter().rev().find(|(start, _)| *start <= at)).map_or(0, |(_, id)| *id);
+        (hot, layer)
+    }
+    /// If a left press landed on an open popup's backdrop directly over a different popup
+    /// trigger, closes the open popup and routes `hot` and focus to that trigger so it opens in
+    /// one click.
+    #[cold]
+    fn switch_popup_on_press(&mut self) {
+        if self.input.pressed[1] {
+            return;
+        }
+        let Some(first) = self.popups.first().copied() else { return };
+        if first.backdrop == 0 || self.hot != first.backdrop {
+            return;
+        }
+        let Some(at) = self.input.pointer else { return };
+        let (under, under_layer) = self.hit_under(first.backdrop, at);
+        if under == 0 || !self.popup_triggers.iter().any(|&(trigger, popup)| trigger == under && popup != first.id) {
+            return;
+        }
+        self.close_popup();
+        (self.hot, self.hot_layer) = (under, under_layer);
+        let focusable = self.reached.iter().any(|(_, stop, _)| *stop == under);
+        (self.focus, self.focus_shown) = (if focusable { under } else { 0 }, false);
     }
     /// Closes the open popup and every popup opened from it.
     pub fn close_popup(&mut self) {
@@ -3359,21 +3414,33 @@ impl Ui {
     /// popup (and goes no further); Escape closes the last.
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn popup(&mut self, id: Id) -> bool {
+        self.register_popup_trigger(id, id);
         let Some(depth) = self.popups.iter().position(|p| p.id == id) else { return false };
-        let Popup { anchor, beside, .. } = self.popups[depth];
+        let Popup { anchor, beside, hover_opened, .. } = self.popups[depth];
         if depth + 1 == self.popups.len() && self.key(Key::Escape, Mods::NONE) {
             self.close_popups(depth);
             return false;
         }
         // Only the first of a chain keeps the pointer: under a submenu, its parent menu can
         // still be reached.
-        let anchor = if beside { Anchor::Beside(anchor) } else { Anchor::Under(anchor, false) };
-        let around = self.layer(id ^ POPUP, anchor, depth == 0, Color::NONE);
+        let anchor_kind = if beside { Anchor::Beside(anchor) } else { Anchor::Under(anchor, false) };
+        let around = self.layer(id ^ POPUP, anchor_kind, depth == 0, Color::NONE);
+        if depth == 0 {
+            self.popups[0].backdrop = id ^ POPUP;
+            if hover_opened && !self.input.pointer.is_some_and(|at| anchor.contains(at)) {
+                self.popups[0].hover_opened = false;
+            }
+        }
         if let Some(layer) = self.layers.last_mut() {
             (layer.keys, layer.depth) = (true, depth as u32 + 1);
         }
         if around.hovered && (self.input.pressed[0] || self.input.pressed[1]) {
-            self.close_popup();
+            let keep = self.input.pressed[0] && !self.input.pressed[1] && hover_opened && self.input.pointer.is_some_and(|at| anchor.contains(at));
+            if keep {
+                self.popups[depth].hover_opened = false;
+            } else {
+                self.close_popup();
+            }
         }
         true
     }

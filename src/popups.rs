@@ -273,6 +273,7 @@ impl Ui {
     /// taller than the window scrolls.
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn menu(&mut self, id: Id) -> bool {
+        self.register_popup_trigger(id, id);
         let Some(depth) = self.popups.iter().position(|popup| popup.id == id) else { return false };
         // Left leaves a submenu.
         if depth > 0 && depth + 1 == self.popups.len() && self.key(Key::Left, Mods::NONE) {
@@ -515,9 +516,14 @@ impl Ui {
         // (Hovering opens it by moving over it, not by lying under a stationary pointer while
         // keys are pressed.)
         let over = self.input.moved && self.pointer().is_some_and(|at| state.rect.contains(at));
-        if state.clicked || keyed || !open && over && self.popups.first().is_some_and(|popup| popup.bar) {
+        let hover_switch = !open && over && self.popups.first().is_some_and(|popup| popup.bar);
+        if state.clicked || keyed || hover_switch {
             self.open_popup(state.id, state.rect);
+            let from_hover = hover_switch && !state.clicked && !keyed && !self.input.pressed[0];
             self.popups.iter_mut().for_each(|popup| popup.bar = true);
+            if let Some(popup) = self.popups.first_mut() {
+                popup.hover_opened = from_hover;
+            }
             (self.frame.keyed, self.frame.go_row) = (self.frame.keyed || keyed, keyed.then_some(0));
         }
         // Escape moves focus off the bar, back to where it was.
@@ -644,6 +650,7 @@ impl Ui {
     /// the window; it closes as a menu does, on a press outside or Escape.
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn popover(&mut self, id: Id) -> bool {
+        self.register_popup_trigger(id, id);
         let Some(depth) = self.popups.iter().position(|popup| popup.id == id) else { return false };
         let by = self.popups[depth].anchor;
         if depth + 1 == self.popups.len() && self.key(Key::Escape, Mods::NONE) {
@@ -652,6 +659,9 @@ impl Ui {
         }
         let t = self.theme;
         let around = self.layer(id ^ POPOVER, Anchor::At(pt(0.0, 0.0)), depth == 0, Color::NONE);
+        if depth == 0 {
+            self.popups[0].backdrop = id ^ POPOVER;
+        }
         let layer = self.layers.len() - 1;
         (self.layers[layer].keys, self.layers[layer].depth) = (true, depth as u32 + 1);
         if around.hovered && (self.input.pressed[0] || self.input.pressed[1]) {
@@ -1062,5 +1072,309 @@ mod tests {
         run_c_manual(&mut c_manual, &mut target_rect);
         assert_eq!(run_c_scoped(&mut c_scoped), Some(11));
         assert_eq!(crate::surface::Surface::draw(&mut c_scoped, 1024).pixels, crate::surface::Surface::draw(&mut c_manual, 1024).pixels, "context_menu_with must match manual context_menu/close");
+    }
+
+    fn center(r: Rect) -> Point {
+        pt(r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    fn click_once(ui: &mut Ui, at: Point, mut build: impl FnMut(&mut Ui)) {
+        use crate::event::{Button, Event};
+        let _ = ui.event(Event::Move(at));
+        let _ = ui.event(Event::Press(Button::Left, Mods::NONE));
+        let _ = ui.event(Event::Release(Button::Left));
+        ui.run(&mut build);
+    }
+
+    fn click_two_step(ui: &mut Ui, at: Point, mut build: impl FnMut(&mut Ui)) {
+        use crate::event::{Button, Event};
+        let _ = ui.event(Event::Move(at));
+        let _ = ui.event(Event::Press(Button::Left, Mods::NONE));
+        ui.run(&mut build);
+        let _ = ui.event(Event::Release(Button::Left));
+        ui.run(&mut build);
+    }
+
+    #[test]
+    fn menu_bar_one_click_switching_hover_click_toggle_and_outside_dismiss() {
+        use crate::event::{Button, Event};
+
+        #[derive(Default)]
+        struct State {
+            file_open: bool,
+            edit_open: bool,
+        }
+        fn build(state: &mut State, ui: &mut Ui) {
+            (state.file_open, state.edit_open) = (false, false);
+            ui.column().grow().with(|ui| {
+                ui.menu_bar_with(|ui| {
+                    ui.menu_button_with("&File", |ui| {
+                        state.file_open = true;
+                        let _ = ui.menu_item("&Open");
+                    });
+                    ui.menu_button_with("&Edit", |ui| {
+                        state.edit_open = true;
+                        let _ = ui.menu_item("&Undo");
+                    });
+                });
+            });
+        }
+        let mut state = State::default();
+        let mut ui = test_ui(320.0, 220.0);
+        ui.run(&mut |ui| build(&mut state, ui));
+        ui.run(&mut |ui| build(&mut state, ui));
+        let file = center(ui.bar[0].1);
+        let edit = center(ui.bar[1].1);
+
+        // 1. Open File, then Move(Edit) + Press + Release in one step -> Edit is open.
+        click_once(&mut ui, file, |ui| build(&mut state, ui));
+        assert!(state.file_open && !state.edit_open);
+        click_once(&mut ui, edit, |ui| build(&mut state, ui));
+        assert!(!state.file_open && state.edit_open, "File -> Edit must switch in 1 click");
+
+        // 2. With Edit open, Move(File) + Press + Release in one step -> File is open.
+        click_once(&mut ui, file, |ui| build(&mut state, ui));
+        assert!(state.file_open && !state.edit_open, "Edit -> File must switch in 1 click");
+
+        // 3. With File open, hover Edit (switches to Edit), then immediately Press + Release on Edit -> Edit stays open.
+        let _ = ui.event(Event::Move(edit));
+        ui.run(&mut |ui| build(&mut state, ui));
+        assert!(!state.file_open && state.edit_open, "hover onto Edit switches to Edit");
+        let _ = ui.event(Event::Press(Button::Left, Mods::NONE));
+        let _ = ui.event(Event::Release(Button::Left));
+        ui.run(&mut |ui| build(&mut state, ui));
+        assert!(!state.file_open && state.edit_open, "immediate click after hover-switch keeps Edit open");
+
+        // Second deliberate click on Edit closes it and stays closed after Release.
+        click_two_step(&mut ui, edit, |ui| build(&mut state, ui));
+        assert!(!state.file_open && !state.edit_open, "second click on Edit closes it");
+
+        // 4. Open File, then click File again -> File closes and stays closed after Release.
+        click_two_step(&mut ui, file, |ui| build(&mut state, ui));
+        assert!(state.file_open && !state.edit_open);
+        click_two_step(&mut ui, file, |ui| build(&mut state, ui));
+        assert!(!state.file_open && !state.edit_open, "clicking open File button closes it");
+
+        // 5. Open File, then click empty window space outside menu and bar -> File closes.
+        click_once(&mut ui, file, |ui| build(&mut state, ui));
+        assert!(state.file_open);
+        click_two_step(&mut ui, pt(280.0, 180.0), |ui| build(&mut state, ui));
+        assert!(!state.file_open && !state.edit_open, "clicking empty space closes open menu");
+    }
+
+    #[test]
+    fn standalone_menu_buttons_switch_in_one_click_both_orders() {
+        #[derive(Default)]
+        struct State {
+            a_open: bool,
+            b_open: bool,
+        }
+        fn build(state: &mut State, ui: &mut Ui) {
+            (state.a_open, state.b_open) = (false, false);
+            ui.row().pad(12.0).gap(12.0).with(|ui| {
+                ui.menu_button_with("Alpha", |ui| {
+                    state.a_open = true;
+                    let _ = ui.menu_item("A1");
+                });
+                ui.menu_button_with("Beta", |ui| {
+                    state.b_open = true;
+                    let _ = ui.menu_item("B1");
+                });
+            });
+        }
+        let mut state = State::default();
+        let mut ui = test_ui(320.0, 220.0);
+        ui.run(&mut |ui| build(&mut state, ui));
+        ui.run(&mut |ui| build(&mut state, ui));
+        let a = center(ui.bar[0].1);
+        let b = center(ui.bar[1].1);
+
+        // Two-step clicks: A opens, then B opens in 1 click, then A opens in 1 click.
+        click_two_step(&mut ui, a, |ui| build(&mut state, ui));
+        assert!(state.a_open && !state.b_open);
+        click_two_step(&mut ui, b, |ui| build(&mut state, ui));
+        assert!(!state.a_open && state.b_open, "standalone A -> B must switch in 1 click");
+        click_two_step(&mut ui, a, |ui| build(&mut state, ui));
+        assert!(state.a_open && !state.b_open, "standalone B -> A must switch in 1 click");
+
+        // Single-step clicks: A -> B -> A -> toggle A closed.
+        click_once(&mut ui, b, |ui| build(&mut state, ui));
+        assert!(!state.a_open && state.b_open);
+        click_once(&mut ui, a, |ui| build(&mut state, ui));
+        assert!(state.a_open && !state.b_open);
+        click_two_step(&mut ui, a, |ui| build(&mut state, ui));
+        assert!(!state.a_open && !state.b_open, "same-button click toggles standalone menu closed");
+    }
+
+    #[test]
+    fn select_dropdowns_switch_in_one_click_and_toggle_closed() {
+        use crate::event::Event;
+
+        #[derive(Default)]
+        struct State {
+            first: usize,
+            second: usize,
+            r1: Rect,
+            r2: Rect,
+            id1: Id,
+            id2: Id,
+        }
+        fn build(s: &mut State, ui: &mut Ui) {
+            ui.row().pad(12.0).gap(16.0).with(|ui| {
+                let s1 = ui.select(&mut s.first, &["One", "Two"]);
+                (s.r1, s.id1) = (s1.rect, s1.id);
+                let s2 = ui.select(&mut s.second, &["Red", "Blue"]);
+                (s.r2, s.id2) = (s2.rect, s2.id);
+            });
+        }
+        let mut s = State::default();
+        let mut ui = test_ui(360.0, 240.0);
+        ui.run(&mut |ui| build(&mut s, ui));
+        ui.run(&mut |ui| build(&mut s, ui));
+        let (p1, p2, id1, id2) = (center(s.r1), center(s.r2), s.id1, s.id2);
+
+        // Click Select 1 -> opens.
+        click_two_step(&mut ui, p1, |ui| build(&mut s, ui));
+        assert_eq!(ui.popups.first().map(|p| p.id), Some(id1));
+
+        // Single-click Select 2 -> Select 1 closes and Select 2 opens in 1 click.
+        click_two_step(&mut ui, p2, |ui| build(&mut s, ui));
+        assert_eq!(ui.popups.first().map(|p| p.id), Some(id2), "Select 1 -> Select 2 must switch in 1 click");
+
+        // Single-click Select 1 (before Select 2 in pass order) -> Select 1 opens in 1 click.
+        click_once(&mut ui, p1, |ui| build(&mut s, ui));
+        assert_eq!(ui.popups.first().map(|p| p.id), Some(id1), "Select 2 -> Select 1 must switch in 1 click");
+
+        // Same-button toggle closes Select 1 and stays closed after Release.
+        click_two_step(&mut ui, p1, |ui| build(&mut s, ui));
+        assert!(ui.popups.is_empty(), "clicking open Select 1 again must close it");
+
+        // Escape also closes an open Select.
+        click_once(&mut ui, p2, |ui| build(&mut s, ui));
+        assert_eq!(ui.popups.first().map(|p| p.id), Some(id2));
+        let _ = ui.event(Event::Key(Key::Escape, Mods::NONE));
+        ui.run(&mut |ui| build(&mut s, ui));
+        assert!(ui.popups.is_empty(), "Escape must close open Select");
+    }
+
+    #[test]
+    fn popover_buttons_switch_in_one_click_toggle_and_dismiss_outside() {
+        #[derive(Default)]
+        struct State {
+            a_open: bool,
+            b_open: bool,
+            ra: Rect,
+            rb: Rect,
+            rother: Rect,
+            other_clicks: u32,
+        }
+        fn build(s: &mut State, ui: &mut Ui) {
+            (s.a_open, s.b_open) = (false, false);
+            ui.row().pad(12.0).gap(12.0).with(|ui| {
+                let ba = ui.button("Pop A");
+                s.ra = ba.rect;
+                if ba.clicked {
+                    ui.open_popup(ba.id, ba.rect);
+                }
+                ui.popover_with(ba.id, |ui| {
+                    s.a_open = true;
+                    ui.label("Popover A");
+                });
+
+                let bb = ui.button("Pop B");
+                s.rb = bb.rect;
+                if bb.clicked {
+                    ui.open_popup(bb.id, bb.rect);
+                }
+                ui.popover_with(bb.id, |ui| {
+                    s.b_open = true;
+                    ui.label("Popover B");
+                });
+
+                let other = ui.button("Action");
+                s.rother = other.rect;
+                s.other_clicks += other.clicked as u32;
+            });
+        }
+        let mut s = State::default();
+        let mut ui = test_ui(360.0, 240.0);
+        ui.run(&mut |ui| build(&mut s, ui));
+        ui.run(&mut |ui| build(&mut s, ui));
+        let (pa, pb, pother) = (center(s.ra), center(s.rb), center(s.rother));
+
+        // Open Popover A -> single-click Popover B -> A closes and B opens.
+        click_two_step(&mut ui, pa, |ui| build(&mut s, ui));
+        assert!(s.a_open && !s.b_open);
+        click_two_step(&mut ui, pb, |ui| build(&mut s, ui));
+        assert!(!s.a_open && s.b_open, "Popover A -> Popover B must switch in 1 click");
+
+        // Popover B -> Popover A (reverse pass order) in 1 click.
+        click_once(&mut ui, pa, |ui| build(&mut s, ui));
+        assert!(s.a_open && !s.b_open, "Popover B -> Popover A must switch in 1 click");
+
+        // Same-button toggle closes Popover A and stays closed after Release.
+        click_two_step(&mut ui, pa, |ui| build(&mut s, ui));
+        assert!(!s.a_open && !s.b_open, "clicking open Popover A button must close it");
+
+        // Clicking an ordinary button outside an open popover closes the popover without clicking the button.
+        click_once(&mut ui, pa, |ui| build(&mut s, ui));
+        assert!(s.a_open);
+        click_two_step(&mut ui, pother, |ui| build(&mut s, ui));
+        assert!(!s.a_open && s.other_clicks == 0, "ordinary button behind open popover must not click");
+
+        // Clicking empty background closes Popover B.
+        click_once(&mut ui, pb, |ui| build(&mut s, ui));
+        assert!(s.b_open);
+        click_two_step(&mut ui, pt(340.0, 220.0), |ui| build(&mut s, ui));
+        assert!(!s.b_open, "clicking empty space must close popover");
+    }
+
+    #[test]
+    fn dialog_remains_modal_against_buttons_and_popup_triggers() {
+        struct State {
+            asking: bool,
+            behind_clicks: u32,
+            menu_open: bool,
+            rbtn: Rect,
+            rmenu: Rect,
+        }
+        fn build(s: &mut State, ui: &mut Ui) {
+            s.menu_open = false;
+            ui.row().pad(8.0).gap(8.0).with(|ui| {
+                let behind = ui.button("Behind");
+                s.rbtn = behind.rect;
+                s.behind_clicks += behind.clicked as u32;
+                ui.menu_button_with("Menu", |ui| {
+                    s.menu_open = true;
+                    let _ = ui.menu_item("Item");
+                });
+            });
+            s.rmenu = ui.bar.first().map_or(Rect::EMPTY, |&(_, r)| r);
+            if s.asking {
+                let beside = ui.dialog_with(|ui| {
+                    ui.label("Confirm?");
+                });
+                if beside.clicked {
+                    s.asking = false;
+                }
+            }
+        }
+        let mut s = State { asking: true, behind_clicks: 0, menu_open: false, rbtn: Rect::EMPTY, rmenu: Rect::EMPTY };
+        let mut ui = test_ui(360.0, 240.0);
+        ui.run(&mut |ui| build(&mut s, ui));
+        ui.run(&mut |ui| build(&mut s, ui));
+        assert!(s.asking && !s.rbtn.is_empty() && !s.rmenu.is_empty());
+        let (pbtn, pmenu) = (center(s.rbtn), center(s.rmenu));
+
+        // Clicking over a regular button behind a modal dialog dismisses the dialog without clicking the button.
+        click_two_step(&mut ui, pbtn, |ui| build(&mut s, ui));
+        assert!(!s.asking && s.behind_clicks == 0, "dialog must block clicks to regular buttons behind it");
+
+        // Reopen dialog: clicking over a popup trigger behind it also dismisses the dialog without opening the menu.
+        s.asking = true;
+        ui.run(&mut |ui| build(&mut s, ui));
+        ui.run(&mut |ui| build(&mut s, ui));
+        click_two_step(&mut ui, pmenu, |ui| build(&mut s, ui));
+        assert!(!s.asking && !s.menu_open, "dialog must block clicks to popup triggers behind it");
     }
 }

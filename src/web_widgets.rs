@@ -487,6 +487,7 @@ impl Ui {
         self.el().text(label, t.font, t.text).text_align(Align::Center).h(Length::Px(inner)).pad((10.0, 0.0)).fill(lit(&main)).radius(t.radius - 1.0).sense().focusable().show();
         self.el().w(Length::Px(1.0)).h(Length::Px(inner - 10.0)).fill(t.line).show();
         let arrow = self.press(self.next_id());
+        self.register_popup_trigger(arrow.id, main.id);
         let open = self.popups.iter().any(|popup| popup.id == main.id);
         let alt_down = (main.focused || arrow.focused) && self.key(Key::Down, Mods { alt: true, ..Mods::NONE });
         if (arrow.clicked || alt_down) && !open {
