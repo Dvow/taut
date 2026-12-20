@@ -1,6 +1,20 @@
-# taut's documents
+# taut — Zero-Dependency Cross-Platform Rust GUI Library
 
-Overview: [the front page](../README.md).
+**taut** is a zero-dependency Rust GUI library for **Windows, Linux (X11 & Wayland), macOS, iOS,
+Android, and the web (`wasm32`)**. It runs fast on the CPU with no third-party crates and no web
+view, with optional native GPU rendering (**Direct3D 11/12, Vulkan, OpenGL, Metal, WebGL2**) and
+**HDR**.
+
+- **Zero dependencies & link-stripped:** 0 crates; a hello-world window is ~339 KB on Windows.
+- **Fast partial updates:** ~8–9 µs virtualized list update, ~2 ns quiet pointer move, 0% idle CPU,
+  plus native GPU offscreen `opacity` layers and Dual-Kawase `backdrop_blur` (`gpu-draw`).
+- **Native accessibility:** UI Automation, AT-SPI, NSAccessibility, UIAccessibility, Android
+  accessibility nodes, and Web ARIA.
+- **Batteries included:** tables, `TreeTable`, virtualized lists & `tile_grid`, docking, Rope
+  `CodeEditor`, rich text, Markdown, charts, node graphs, SVG, PDF/printing, and headless `Trial`
+  testing.
+
+Repository: [github.com/Dvow/taut](https://github.com/Dvow/taut) · Crate: [crates.io/crates/taut](https://crates.io/crates/taut) · API docs: [docs.rs/taut](https://docs.rs/taut)
 
 ## The book
 
@@ -28,8 +42,8 @@ above it by `examples/book.rs`
 
 ## Reference
 
-- [The guide](../GUIDE.md): every call on one page; also on docs.rs as
-  [`taut::guide`](https://docs.rs/taut/latest/taut/guide/).
+- [The guide](https://docs.rs/taut/latest/taut/guide/): every call on one page
+  ([source](https://github.com/Dvow/taut/blob/main/GUIDE.md)).
 - [The API on docs.rs](https://docs.rs/taut): each item marked with the system and feature it
   needs.
 
@@ -45,5 +59,5 @@ above it by `examples/book.rs`
 
 ## Project
 
-- [Changes](../CHANGELOG.md)
-- [Design goals](../GOALS.md)
+- [Changes](https://github.com/Dvow/taut/blob/main/CHANGELOG.md)
+- [Design goals](https://github.com/Dvow/taut/blob/main/GOALS.md)

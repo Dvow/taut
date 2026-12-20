@@ -1,9 +1,9 @@
 [package]
 name = "taut"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 rust-version = "1.88"
-description = "A Rust GUI library for Windows, Linux, macOS, iOS and the web that aims to be small, fast and accessible, with zero dependencies and nothing compiled in that your program doesn't use."
+description = "Zero-dependency Rust GUI library for Windows, Linux, macOS, iOS, Android, and the web. Fast CPU rendering with optional native GPU (D3D11/12, Vulkan, OpenGL, Metal, WebGL2) and HDR, native accessibility, and link-stripped binaries."
 license = "(MIT OR Apache-2.0) AND Unicode-3.0 AND BSD-2-Clause AND BSD-3-Clause"
 repository = "https://github.com/Dvow/taut"
 homepage = "https://dvow.github.io/taut/"
@@ -65,9 +65,8 @@ color-profiles = []
 rare-jpeg = []
 # WOFF2 fonts, with a Brotli decoder. Without it, `FontFile::read` rejects them.
 woff2 = []
-# The built-in words (menus, file dialog, calendar, bars) in German, Spanish, French, Japanese,
-# Portuguese and Simplified Chinese, taken from the user's language. Without it, English until
-# the app sets its own.
+# The built-in words (menus, file dialog, calendar, bars) in 20 additional languages, taken from
+# the user's language. Without it, English until the app sets its own.
 translations = []
 # Windows shown by the GPU (Direct3D, Vulkan or OpenGL on Windows; OpenGL or Vulkan under X11;
 # Vulkan dmabufs under Wayland; Metal on macOS and iOS; Vulkan or OpenGL ES on Android), loaded

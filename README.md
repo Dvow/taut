@@ -2,9 +2,10 @@
 
 [![CI](https://github.com/Dvow/taut/actions/workflows/ci.yml/badge.svg)](https://github.com/Dvow/taut/actions/workflows/ci.yml)
 
-A GUI library for Rust on Windows, Linux, macOS and iOS with no dependencies: no crates, no web view, no
-graphics card needed. One function describes the window from the app's state; the library draws
-only what changed, and nothing while nothing happens.
+A zero-dependency Rust GUI library for Windows, Linux, macOS, iOS, Android, and the web: no
+third-party crates and no web view. Runs fast on the CPU with optional native GPU rendering
+(Direct3D 11/12, Vulkan, OpenGL, Metal, WebGL2) and HDR. One function describes the window from
+the app's state; the library draws only what changed, and nothing while nothing happens.
 
 | Windows 11 | Linux (X11) |
 | --- | --- |
@@ -14,7 +15,7 @@ only what changed, and nothing while nothing happens.
 
 ```toml
 [dependencies]
-taut = "0.8"
+taut = "0.9"
 ```
 
 ```rust,no_run
@@ -69,7 +70,7 @@ takes `&mut` to what it changes and returns what the user did.
   `backdrop_blur`—within a few levels. With `hdr`, colours and pictures brighter
   than SDR white on HDR screens (every GPU path on Windows, Wayland, Metal's EDR), Ultra HDR
   JPEGs among them.
-- **State:** 0.8. Names may change before 1.0 ([changes](CHANGELOG.md),
+- **State:** 0.9. Names may change before 1.0 ([changes](CHANGELOG.md),
   [what is missing](docs/what-is-missing.md)).
 
 ## Examples

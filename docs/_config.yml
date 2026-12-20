@@ -1,6 +1,6 @@
 # GitHub Pages (Jekyll). README.md is the front page.
-title: taut
-description: A GUI library for Rust, for Windows and Linux, with no dependencies.
+title: taut — Zero-Dependency Cross-Platform Rust GUI Library
+description: Zero-dependency Rust GUI library for Windows, Linux, macOS, iOS, Android, and the web — fast CPU rendering with optional native GPU (Direct3D 11/12, Vulkan, OpenGL, Metal, WebGL2), HDR, native accessibility, and link-stripped binaries.
 # Jekyll's plain theme, supported by GitHub Pages; adds no repository link.
 theme: minima
 # Page titles come from the first heading, which is then not repeated.

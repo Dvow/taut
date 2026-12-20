@@ -3,6 +3,14 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.9.1 (2026-12-20)
+
+- **Updated crate, docs.rs, README, and GitHub Pages metadata:** aligned top-level summaries and
+  feature lists in `Cargo.toml`, `src/lib.rs`, `README.md`, `docs/_config.yml`, and
+  `docs/README.md` with all 6 supported platforms (Windows, Linux, macOS, iOS, Android, Web),
+  optional native GPU rendering (Direct3D 11/12, Vulkan, OpenGL, Metal, WebGL2) and HDR, 20
+  built-in translation languages, and fixed relative root links on `dvow.github.io/taut/`.
+
 ## 0.9.0 (2026-12-20)
 
 - **Native window handles & external-HWND Win32 GPU/ClearType presenter:**

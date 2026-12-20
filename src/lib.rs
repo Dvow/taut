@@ -1,5 +1,6 @@
-//! taut: a GUI library for Windows and Linux with no dependencies. It draws its own UI with
-//! what the system has: no other crates, no web view, no GPU needed.
+//! taut: a zero-dependency Rust GUI library for Windows, Linux, macOS, iOS, Android, and the web.
+//! Runs on the CPU with no crates or web view, with optional native GPU rendering (Direct3D 11/12,
+//! Vulkan, OpenGL, Metal, WebGL2) and HDR.
 //!
 //! An app describes its window in one function, from its own state. The function reruns when
 //! something happens; the library lays out the result, diffs it against the screen, and redraws
@@ -42,15 +43,17 @@
 //!
 //! A program carries only the code it calls. What can't be told from the calls is a feature,
 //! all off by default: `right-to-left` (Hebrew, Arabic and other RTL scripts), `brahmic` (South
-//! and Southeast Asian scripts), `emoji` (colour emoji), `fallback-fonts` (characters a font
-//! lacks, in the font Windows would choose), `touch` (touch, pen and touchpad pinch gestures),
-//! `cff` (`.otf` fonts with PostScript outlines), `woff2` (WOFF2 web fonts),
-//! `color-profiles` (image colour profiles), `gpu` (windows shown by the GPU, see
-//! [`Renderer`]), `gpu-draw` (windows drawn by the GPU too, see [`Renderer`]), `hdr`
-//! (brightness past SDR white on HDR screens, see [`El::brightness`]), `ruby` (readings over rich
-//! text, and runs set across one em in vertical text: `Span::ruby`, `Span::upright`),
-//! `translations` (built-in words in six more languages) and `video` (video and sound by the
-//! system's player, see `Video`).
+//! and Southeast Asian scripts), `word-lists` (ICU word-break lists for Thai, Lao, Khmer and
+//! Burmese on Linux, Android and the web), `shaping` (OpenType ligatures, contextual forms,
+//! marks and kerning), `emoji` (colour emoji), `fallback-fonts` (characters a font lacks, in the
+//! system's fallback font), `touch` (touch, pen and touchpad pinch gestures), `cff` (`.otf` fonts
+//! with PostScript outlines), `hinting` (TrueType hinting instructions), `woff2` (WOFF2 web
+//! fonts), `color-profiles` (image colour profiles), `rare-jpeg` (hierarchical and arithmetic
+//! JPEG), `gpu` (windows shown by the GPU, see [`Renderer`]), `gpu-draw` (windows drawn by the
+//! GPU too, see [`Renderer`]), `hdr` (brightness past SDR white on HDR screens, see
+//! [`El::brightness`]), `ruby` (readings over rich text, and runs set across one em in vertical
+//! text: `Span::ruby`, `Span::upright`), `translations` (built-in words in 20 additional
+//! languages) and `video` (video and sound by the system's player, see `Video`).
 //!
 //! # Systems
 //!
