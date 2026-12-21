@@ -77,6 +77,7 @@ pub(crate) static WOKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 /// Text with `://` in it is an address, any other a path. On the web a path is an address
 /// relative to the page, or a picked file's (`/picked/<name>`, see [`web::picked`](crate::web)).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VideoSource {
     /// A file on disk.
     File(PathBuf),

@@ -15,7 +15,7 @@ the app's state; the library draws only what changed, and nothing while nothing 
 
 ```toml
 [dependencies]
-taut = "0.9"
+taut = "1.0"
 ```
 
 ```rust,no_run
@@ -72,7 +72,7 @@ takes `&mut` to what it changes and returns what the user did.
   `backdrop_blur`—within a few levels. With `hdr`, colours and pictures brighter
   than SDR white on HDR screens (every GPU path on Windows, Wayland, Metal's EDR), Ultra HDR
   JPEGs among them.
-- **State:** 0.9. Names may change before 1.0 ([changes](CHANGELOG.md),
+- **State:** 1.0. Public API is SemVer-stable ([changes](CHANGELOG.md),
   [what is missing](docs/what-is-missing.md)).
 
 ## Examples

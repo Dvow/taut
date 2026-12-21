@@ -121,6 +121,7 @@ impl From<f32> for Pen<'static> {
 /// ([`El::gradient_along`](crate::El::gradient_along)). Each stop is an offset from 0 to 1 and
 /// a colour, in order. The gradient spans the shape's bounds ([`Path::bounds`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Paint<'a> {
     /// One colour.
     Color(Color),

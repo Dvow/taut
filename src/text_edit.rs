@@ -69,6 +69,7 @@ impl TextEditState {
 /// An edit command for a text box from an app's own menu ([`Ui::text_command`]): what the box's
 /// keys and context menu do.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum TextCommand {
     /// Undoes the last change (Ctrl+Z).
     Undo,

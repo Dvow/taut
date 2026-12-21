@@ -1,7 +1,28 @@
 # Changes
 
-Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
-code changes; a new patch version (0.1.0 → 0.1.1) never does.
+Changes an app can notice, newest first. Starting with 1.0.0, taut follows Semantic Versioning:
+new minor releases (`1.0` → `1.1`) are backwards-compatible; patch releases (`1.0.0` → `1.0.1`)
+carry only bug fixes.
+
+## 1.0.0 (2026-12-21)
+
+First stable release of `taut` — a zero-dependency Rust GUI library for Windows, Linux (X11 &
+Wayland), macOS, iOS, Android, and the web, with fast CPU rendering, optional native GPU drawing
+(`gpu`, `gpu-draw`) and HDR (`hdr`), native screen-reader accessibility, and link-stripped binaries.
+
+- **SemVer API freeze & extensibility guarantees:**
+  - Marked forward-extensible public enums and response structs (`HitTest`, `WindowKind`,
+    `TextCommand`, `TokenKind`, `RichBlockKind`, `Paint`, `VideoSource`,
+    `WindowControlsResponse`, `TitleBarResponse`) `#[non_exhaustive]` alongside existing
+    `#[non_exhaustive]` types (`Event`, `Key`, `Role`, `Response`, `Syntax`, `Renderer`,
+    `Backdrop`, etc.), and derived `PartialEq` on `WindowControlsResponse` and `TitleBarResponse`.
+  - Verified zero rustdoc warnings (`RUSTDOCFLAGS="-D warnings"`) across all feature combinations
+    and all 10 book chapters + `GUIDE.md` + `README.md` doc tests.
+- **Accessibility letter-layout parity on window resize (`src/accessibility.rs`):**
+  - Fixed `follow_letters` inside `Ui::move_nodes` to re-lay out cached `AccessNode` letter boxes
+    whenever a text box's width or height changes (such as wrapped paragraphs re-wrapping when a
+    primary or secondary window is resized), and kept `move_nodes` synchronized with vertical-text
+    and whole-document accessibility hooks.
 
 ## 0.9.6 (2026-12-21)
 

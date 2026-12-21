@@ -105,7 +105,8 @@ pub(crate) fn control_button(ui: &mut Ui, icon: Icon, label: &str, size: [f32; 2
 
 /// Responses from the Minimize, Maximize/Restore, and Close buttons drawn by
 /// [`Ui::window_controls`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct WindowControlsResponse {
     /// The Minimize button (`Response::default()` when hidden).
     pub minimize: Response,
@@ -226,7 +227,8 @@ impl<'a> WindowControls<'a> {
 }
 
 /// Responses from [`Ui::title_bar`]: the draggable title-bar box and its window control buttons.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct TitleBarResponse {
     /// The outer bar container (already registered with [`Ui::set_title_bar`]).
     pub bar: Response,
@@ -371,6 +373,7 @@ const CORNER: f32 = 16.0;
 
 /// What the pointer is over in its window at a point: a hit test.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HitTest {
     /// Nothing: the point belongs to the UI.
     #[default]

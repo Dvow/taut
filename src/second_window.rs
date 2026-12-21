@@ -63,6 +63,7 @@ pub struct SecondWindow {
 
 /// A second window's relation to the first, its owner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WindowKind {
     /// A peer of the first: its own taskbar entry, stacked as the user arranges, minimized
     /// separately.

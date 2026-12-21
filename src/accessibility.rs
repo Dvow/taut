@@ -1350,14 +1350,14 @@ fn lay_all_letters(nodes: &mut [AccessNode], old: &[(Id, Arc<Letters>)], boxes: 
     }
 }
 
-/// Brings a node's letters along as it moves (`boxes` start at its own): where it still shows,
-/// they lie where its text's box now does; come into view, they are laid out; gone out of it,
-/// it has none.
+/// Brings a node's letters along as it moves (`boxes` start at its own): where it still shows
+/// at the same size, they lie where its text's box now does; resized or come into view, they
+/// are laid out; gone out of it, it has none.
 fn follow_letters(node: &mut AccessNode, boxes: &[AccessBox], tree: &Tree, text: &mut dyn TextSystem, scale: f32) {
     let shown = node.letters.take().filter(|_| node.visible);
     let text_box = shown.as_ref().and_then(|_| boxes.iter().find(|(at, ..)| *at == node.text_box));
     match (shown, text_box) {
-        (Some(letters), Some(found)) => (node.letters, node.text_rect) = (Some(letters), found.1),
+        (Some(letters), Some(found)) if found.1.w == node.text_rect.w && found.1.h == node.text_rect.h => (node.letters, node.text_rect) = (Some(letters), found.1),
         (was, _) => lay_node_letters(node, boxes, tree, text, scale, was.as_ref()),
     }
 }
@@ -1833,7 +1833,7 @@ impl Ui {
     /// node's box was found, in order. (Notes sorted.)
     fn move_nodes(&mut self, boxes: &mut Vec<AccessBox>) -> bool {
         let window = rect(0.0, 0.0, self.size().w, self.size().h);
-        let Ui { visible_boxes: survey, tree, notes, access_nodes: nodes, visible_access_nodes: visible, text, scale, .. } = self;
+        let Ui { visible_boxes: survey, tree, notes, access_nodes: nodes, visible_access_nodes: visible, text, scale, writings, .. } = self;
         walk_access_boxes(survey, boxes, tree, notes, window);
         *visible = OnceCell::new();
         // (A cell and what is in it are one box: the next node may be of the same box.)
@@ -1843,6 +1843,12 @@ impl Ui {
             next += found;
             (_, one.rect, one.seen, one.visible) = boxes[next];
             follow_letters(one, &boxes[next..], tree, text.as_mut(), *scale);
+        }
+        if let Some(vertical) = crate::vertical_paragraph::VERTICAL.get() {
+            (vertical.tell_letters)(writings, nodes, boxes);
+        }
+        if let Some(tell) = crate::markdown_view::WHOLE.get() {
+            tell(writings, nodes);
         }
         true
     }
@@ -2410,5 +2416,33 @@ mod tests {
         assert_eq!((bold.on, bold.mixed, bold.check_state()), (None, true, Some(CheckState::Mixed)));
         let case = trial.find(Role::CheckBox, "Case");
         assert_eq!((case.on, case.mixed, case.check_state()), (Some(true), false, Some(CheckState::On)));
+    }
+
+    #[test]
+    fn resizing_a_window_relays_wrapped_access_letters() {
+        let mut trial = Trial::new(crate::SecondWindow::new(220.0, 200.0), |second, ui| {
+            ui.column().grow().open();
+            ui.paragraph(LONG);
+            ui.close();
+            if ui.window(second, "Second") {
+                ui.column().grow().scroll().open();
+                ui.paragraph(LONG);
+                ui.close();
+                ui.close();
+            }
+        });
+        trial.resize(220.0, 200.0, 1.0);
+        let narrow_lines = trial.find(Role::Text, LONG).line_starts().len();
+        assert!(narrow_lines > 2);
+        // Widening the main window and the second window re-wraps their paragraphs; moved
+        // access nodes must relay their letter boxes rather than keeping stale wrapped widths.
+        trial.resize(620.0, 200.0, 1.0);
+        let wide_lines = trial.find(Role::Text, LONG).line_starts().len();
+        assert!(wide_lines < narrow_lines, "{narrow_lines} -> {wide_lines}");
+        let mut sub = trial.window("Second");
+        let sub_narrow = sub.find(Role::Text, LONG).line_starts().len();
+        sub.resize(620.0, 320.0, 1.0);
+        let sub_wide = sub.find(Role::Text, LONG).line_starts().len();
+        assert!(sub_wide < sub_narrow, "{sub_narrow} -> {sub_wide}");
     }
 }

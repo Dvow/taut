@@ -30,6 +30,7 @@ pub struct RichStyle {
 
 /// Block-level paragraph style in a [`RichDoc`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RichBlockKind {
     /// Body paragraph.
     #[default]

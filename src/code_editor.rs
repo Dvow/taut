@@ -52,6 +52,7 @@ static FINDINGS: AtomicU64 = AtomicU64::new(0);
 
 /// A code token's kind, for its colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TokenKind {
     /// Identifiers, punctuation, and anything else.
     Plain,
