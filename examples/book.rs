@@ -498,12 +498,12 @@ mod chips {
         if state.hovered {
             ui.set_cursor(Cursor::Hand);
         }
-        let (fill, ink) = match (*on, state.hovered) {
-            (true, _) => (t.accent, t.on_accent),
-            (false, true) => (t.hover, t.text),
-            (false, false) => (t.raised, t.text_dim),
+        let (fill, ink, edge) = match (*on, state.hovered) {
+            (true, _) => (t.accent, t.on_accent, t.accent),
+            (false, true) => (t.hover, t.text, t.line_strong),
+            (false, false) => (t.raised, t.text_dim, t.line),
         };
-        ui.el().text(name, t.font, ink).pad((12.0, 5.0)).fill(fill).border(t.line, 1.0).radius(14.0).sense().focusable().show();
+        ui.el().text(name, t.font, ink).pad((12.0, 5.0)).fill(fill).border(edge, 1.0).radius(14.0).sense().focusable().show();
         ui.tell(&state, Role::CheckBox, Some(*on), "");
         state
     }

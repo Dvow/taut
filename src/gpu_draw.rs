@@ -542,6 +542,25 @@ impl DrawList {
         self.quad(at, clip, [at, [radius, thick, 0.0, 0.0], [0.0; 4], channels(color)], RING, 0.0);
     }
 
+    /// `Canvas::rounded_under_border`: rounded fill inset by half of an opaque border over it.
+    #[inline]
+    pub(crate) fn ring_under_border(&mut self, r: Rect, radius: f32, border_width: f32, color: Color, scale: f32, clip: [i32; 4]) {
+        if color.is_none() || r.is_empty() {
+            return;
+        }
+        let outer = [r.x, r.y, r.right(), r.bottom()].map(|side| (side * scale).round());
+        let radius = (radius * scale).min((outer[2] - outer[0]) / 2.0).min((outer[3] - outer[1]) / 2.0).max(0.0);
+        let shrink = (border_width * scale).round().max(1.0) * 0.5;
+        let whole = shrink.floor();
+        let at = [outer[0] + whole, outer[1] + whole, outer[2] - whole, outer[3] - whole];
+        if at[0] >= at[2] || at[1] >= at[3] {
+            return;
+        }
+        let shape = [outer[0] + shrink, outer[1] + shrink, outer[2] - shrink, outer[3] - shrink];
+        let inner_r = (radius - shrink).max(0.0);
+        self.quad(at, clip, [shape, [inner_r, -1.0, 0.0, 0.0], [0.0; 4], channels(color)], RING, 0.0);
+    }
+
     /// A soft shadow under a rounded rectangle (`Canvas::shadow`).
     #[inline]
     pub(crate) fn shadow(&mut self, r: Rect, radius: f32, reach: f32, color: Color, scale: f32, clip: [i32; 4]) {
@@ -1469,6 +1488,7 @@ pub(crate) mod tests {
         ui.row().gap(7.0).open();
         ui.el().size(40.0, 40.0).fill(red).radius(9.5).show();
         ui.el().size(41.0, 37.0).fill(Color::rgb(0x2050a0).with_alpha(0.6)).border(ink, 3.0).radius(10.0).show();
+        ui.el().size(38.0, 24.0).fill(Color::rgb(0xbdbdbd)).border(ink, 1.0).radius(12.0).show();
         ui.el().size(40.0, 40.0).fill(Color::WHITE).shadow(10.0).radius(6.0).show();
         ui.el().size(30.0, 30.0).border(red.with_alpha(0.5), 1.0).show();
         ui.el().icon(Icon::line("M2 2 14 14M14 2 2 14"), 31.0, ink).show();

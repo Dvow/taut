@@ -670,6 +670,36 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// A filled rounded rectangle inset by half of an opaque border drawn on top of it, so the
+    /// fill never bleeds through the border's anti-aliased outer corners.
+    pub(crate) fn rounded_under_border(&mut self, r: Rect, radius: f32, border_width: f32, color: Color) {
+        #[cfg(feature = "gpu-draw")]
+        if let Some(list) = self.list.as_deref_mut() {
+            return list.ring_under_border(r, radius, border_width, color, self.scale, self.clip);
+        }
+        if color.is_none() || r.is_empty() {
+            return;
+        }
+        let s = self.scale;
+        let (x0, y0, x1, y1) = ((r.x * s).round(), (r.y * s).round(), (r.right() * s).round(), (r.bottom() * s).round());
+        let radius = (radius * s).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+        let shrink = (border_width * s).round().max(1.0) * 0.5;
+        let (whole, half) = (shrink.floor(), shrink.fract());
+        let (ix0, iy0, ix1, iy1) = (x0 + whole, y0 + whole, x1 - whole, y1 - whole);
+        if ix0 >= ix1 || iy0 >= iy1 {
+            return;
+        }
+        let r_at_int = (radius - whole).max(0.0);
+        let (radius, thick) = if r_at_int <= half {
+            (0.0, f32::INFINITY)
+        } else if half > 0.0 {
+            (r_at_int, f32::NEG_INFINITY)
+        } else {
+            (r_at_int, f32::INFINITY)
+        };
+        self.ring_snapped([ix0, iy0, ix1, iy1], radius, thick, color);
+    }
+
     /// A rounded rectangle, of which only the outer `thick` is drawn (all of it for infinity).
     fn ring(&mut self, r: Rect, radius: f32, thick: f32, color: Color) {
         #[cfg(feature = "gpu-draw")]
@@ -683,6 +713,11 @@ impl<'a> Canvas<'a> {
         let (x0, y0, x1, y1) = ((r.x * s).round(), (r.y * s).round(), (r.right() * s).round(), (r.bottom() * s).round());
         let radius = (radius * s).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
         let thick = if thick.is_finite() { (thick * s).round().max(1.0) } else { f32::INFINITY };
+        self.ring_snapped([x0, y0, x1, y1], radius, thick, color);
+    }
+
+    /// Draws a rounded rectangle or outline already snapped to physical pixel coordinates.
+    fn ring_snapped(&mut self, [x0, y0, x1, y1]: [f32; 4], radius: f32, thick: f32, color: Color) {
         let [cx0, cy0, cx1, cy1] = self.clip;
         let (left, top, right, bottom) = ((x0 as i32).max(cx0), (y0 as i32).max(cy0), (x1 as i32).min(cx1), (y1 as i32).min(cy1));
         if left >= right || top >= bottom {
@@ -1987,6 +2022,9 @@ fn shadow_edge(row: &mut [u32], start: i32, [x_lo, x_hi]: [f32; 2], dy2: f32, [r
 #[cold]
 #[inline(never)]
 fn ring_cover_at(x: i32, y: i32, [x0, y0, x1, y1]: [f32; 4], radius: f32, thick: f32) -> f32 {
+    if thick == f32::NEG_INFINITY {
+        return inside(x, y, x0 + 0.5, y0 + 0.5, x1 - 0.5, y1 - 0.5, (radius - 0.5).max(0.0));
+    }
     let outer = inside(x, y, x0, y0, x1, y1, radius);
     let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
     // Inside the hole's bounding box but outside its rounded corner counts as outline.
@@ -2010,13 +2048,13 @@ fn fill_local_corner(mask: &mut [u8; 256], bounds: [f32; 4], [x0, y0]: [i32; 2],
 /// Fills a symmetric `ends`x`ends` quarter-corner mask at the origin, exploiting `(x, y) == (y, x)`.
 fn fill_origin_corner(mask: &mut [u8; 256], radius: f32, thick: f32, ends: usize) {
     let (hollow, inner_r) = (thick.is_finite(), (radius - thick).max(0.0));
-    let inner_edge = thick + inner_r;
+    let (inner_edge, bias) = (thick + inner_r, if thick == f32::NEG_INFINITY { 0.0 } else { 0.5 });
     for ly in 0..ends {
         let (py, dy) = (ly as f32 + 0.5, radius - (ly as f32 + 0.5));
         let idy = inner_edge - py;
         for lx in ly..ends {
             let (px, dx) = (lx as f32 + 0.5, radius - (lx as f32 + 0.5));
-            let outer = if dx > 0.0 && dy > 0.0 { (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0) } else { 1.0 };
+            let outer = if dx > 0.0 && dy > 0.0 { (radius - (dx * dx + dy * dy).sqrt() + bias).clamp(0.0, 1.0) } else { 1.0 };
             let cov = if !hollow || outer <= 0.0 || px < thick || py < thick {
                 outer
             } else {
@@ -2575,6 +2613,24 @@ mod tests {
         assert_eq!(px[0], 0, "the very corner is outside");
         assert_eq!(px[6 * 12 + 6], 0xffffffff, "the middle is inside");
         assert!(px.iter().any(|p| *p != 0 && *p != 0xffffffff), "the edge has in-between pixels");
+    }
+
+    #[test]
+    fn rounded_under_border_stops_fill_from_bleeding_through_corners() {
+        let (bg, fill, edge) = (Color::rgb(0x171717), Color::rgb(0xbdbdbd), Color::rgb(0x2c2c2c));
+        for width in [1.0f32, 2.0, 3.0] {
+            let mut px = vec![bg.0; 48 * 32];
+            let mut c = Canvas::new(&mut px, 48, 32, (0, 0), 1.0);
+            let box_r = rect(2.0, 2.0, 44.0, 28.0);
+            c.rounded_under_border(box_r, 14.0, width, fill);
+            c.border(box_r, 14.0, width, edge);
+            // Outer top row (y = 2) must never bleed bright fill past the dark border.
+            let max_r = (0..48).map(|x| (px[2 * 48 + x] >> 16) & 0xff).max().unwrap();
+            let limit = if width >= 2.0 { 0x2c } else { 0x34 };
+            assert!(max_r <= limit, "width={width}: outer corner bled bright fill (max R = {max_r:#x} > {limit:#x})");
+            // Interior must still be exact fill.
+            assert_eq!(px[16 * 48 + 24], fill.0, "width={width}: interior fill mismatch");
+        }
     }
 
     #[test]

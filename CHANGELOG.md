@@ -14,13 +14,17 @@ code changes; a new patch version (0.1.0 → 0.1.1) never does.
     hairlines, `#1a1a1a` / `#575757` / `#787878` ink, and deep graphite `#2e2e2e` accent), paired
     with desaturated matte semantic status colors (`red`, `amber`, `green`, `blue`). Full WCAG AA+
     contrast is preserved across dark, light, high-contrast, and `.accented(...)` themes.
-- **Control & documentation polish:**
+- **Control, rendering & documentation polish:**
+  - Fixed anti-aliased fill bleed along rounded corners when an opaque border or focus ring is drawn
+    over a filled rounded box (both CPU `Canvas` and GPU `gpu-draw` inset the fill by half the
+    border thickness, eliminating bright outer corner halos while preserving CPU/GPU pixel parity).
   - Upgraded `Ui::slider` and `Ui::range` thumbs to crisp accent-ringed knobs that fill solid on
     hover, press, and keyboard focus; toned down the OFF-state `Ui::switch` thumb to `text_dim`
     (leaving high-contrast themes unchanged).
   - Updated the manual `Surface` snippet in `GUIDE.md` to use `platform::system_text()` instead of
-    the bitmap test font `BuiltInFont`, refreshed all 36 book screenshots, 6 visual snapshots, and
-    `docs/windows.png`, and stabilized the iOS Simulator track-load wait in `tests/video_apple.rs`.
+    the bitmap test font `BuiltInFont`, updated the active chip border in `docs/03-parts-and-state.md`,
+    refreshed all 36 book screenshots, 6 visual snapshots, and `docs/windows.png`, and stabilized
+    the iOS Simulator track-load wait in `tests/video_apple.rs`.
 
 ## 0.9.3 (2026-12-20)
 

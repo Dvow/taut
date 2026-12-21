@@ -717,9 +717,17 @@ impl Painter<'_> {
             } else if spec.frame.shadow > 0.0 {
                 self.shadow(r, spec.radius, spec.frame.shadow, canvas);
             }
+            let opaque_border = if spec.extra & (EXTRA_BORDERS | EXTRA_RADII | EXTRA_SHADOW) == 0 && spec.radius > 0.0 {
+                let focus_w = if self.focus != 0 && spec.id == self.focus { 2.0 } else { 0.0 };
+                let border_w = if spec.border_width > 0.0 && (spec.border.0 >> 24) == 0xff { spec.border_width } else { 0.0 };
+                border_w.max(focus_w)
+            } else {
+                0.0
+            };
             match spec.content {
                 Content::Gradient { stops, turn } => self.gradient(r, spec.radius, stops, turn, canvas),
                 _ if !spec.fill.is_none() && spec.extra & EXTRA_RADII != 0 => self.fill_corners(step.at, r, spec.fill, canvas),
+                _ if !spec.fill.is_none() && opaque_border > 0.0 => canvas.rounded_under_border(r, spec.radius, opaque_border, spec.fill),
                 _ if !spec.fill.is_none() => canvas.rounded(r, spec.radius, spec.fill),
                 _ => {}
             }
