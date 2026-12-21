@@ -1741,6 +1741,7 @@ impl<App: FnMut(&mut Ui)> Host<App> {
         if title_bar {
             let hit = shown.frame.as_ref().map_or(HitTest::Client, |framed| framed.title_bar.ui.hit_test(place, sized));
             return match hit {
+                HitTest::MaximizeButton => HitTest::Client,
                 HitTest::Edge(0, 1) => HitTest::TitleBar,
                 HitTest::Edge(across, 1) => HitTest::Edge(across, 0),
                 _ => hit,

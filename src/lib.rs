@@ -32,7 +32,7 @@
 //!
 //! | Area | Core types |
 //! |---|---|
-//! | Window & app loop | [`run`], [`Window`], [`SecondWindow`], [`Ui`], [`El`], [`Response`], [`Theme`] |
+//! | Window & app loop | [`run`], [`Window`], [`SecondWindow`], [`TitleBar`], [`WindowControls`], [`Ui`], [`El`], [`Response`], [`Theme`] |
 //! | Data & trees | [`Table`], [`Column`], [`TreeView`], [`TreeItem`], [`TreeTable`], [`Selection`] |
 //! | Text, code & docs | [`CodeEditor`], [`Syntax`], [`RichDoc`], [`Markdown`], [`Font`], [`Face`] |
 //! | Workspaces & graphs | [`Dock`], [`Panel`], [`Graph`], [`PanZoom`], [`Chart`], [`FileDialog`], [`Inspector`] |
@@ -472,7 +472,7 @@ pub use emoji::Emoji;
 pub use event::{Button, Cursor, Event, Key, Mods};
 pub use file_dialog::{FileDialog, FileDialogRequest, FileWords};
 pub use font_file::{AppFonts, FontFile};
-pub use frameless::HitTest;
+pub use frameless::{HitTest, TitleBar, TitleBarResponse, WindowControls, WindowControlsResponse};
 pub use gamepad::GamepadButton;
 pub use geom::{Corners, Insets, Point, Rect, Size, Transform};
 pub use id::Id;

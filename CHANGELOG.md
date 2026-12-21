@@ -5,6 +5,19 @@ code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
 ## 0.9.4 (2026-12-20)
 
+- **Composable frameless title bar & window controls (`Ui::title_bar`, `Ui::window_controls`):**
+  - Added [`Ui::window_controls`](crate::Ui::window_controls) (`WindowControls` builder +
+    `WindowControlsResponse`) drawing native-feeling Minimize, Maximize/Restore, and Close
+    buttons using shared hand-built vector glyph paths (zero SVG parser required, cached per
+    `(glyph, px)` in `ui.masks`), theme-matched hover/pressed/close-red/unfocused-dim styling,
+    automatic `Ui::maximized()` glyph swapping, accessibility button roles/labels, automatic
+    `Ui::set_maximize_button` registration for Windows 11 Snap Layouts, configurable size/button
+    visibility, and optional `.intercept_close(true)` for unsaved-changes prompts.
+  - Added [`Ui::title_bar`](crate::Ui::title_bar) (`TitleBar` builder + `TitleBarResponse`)
+    wrapping arbitrary user widgets (menus, tabs, search bars, breadcrumbs, spacers) inside a
+    customizable full-width draggable frameless bar (`height`, `button_width`, `fill`,
+    `gradient`, `border_bottom`, `pad`, `gap`) with flush top-right window controls; deduplicated
+    glyphs and button rendering with Wayland CSD in `src/decorations.rs`.
 - **Refined neutral grayscale default themes (`Theme::dark()` and `Theme::light()`):**
   - Replaced the previous blue/purple-tinted default palettes with pure neutral (`R = G = B`)
     studio graphite (`#171717` / `#1f1f1f` / `#272727` / `#2f2f2f` / `#353535`, whisper-quiet

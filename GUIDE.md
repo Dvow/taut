@@ -963,10 +963,13 @@ interface themselves pass settings with
 ## Kinds of window
 
 `Window { frameless: true, .. }` opens the first window without a system frame;
-`ui.frameless_window(&mut state, title)` a second one. The app draws its own title strip and names
-it with `ui.set_title_bar` every run: dragging it moves the window (buttons in it still work),
-double-click maximizes and restores, and edges and corners resize. The app's buttons do the
-rest.
+`ui.frameless_window(&mut state, title)` a second one. For most frameless apps, `ui.title_bar()`
+builds a draggable header with arbitrary user widgets inside and native-feeling Minimize,
+Maximize/Restore (with Windows 11 Snap Layouts), and Close controls on the right—or drop
+`ui.window_controls().show()` into any custom header row. For full manual control, name any
+sensing box with `ui.set_title_bar` (and `ui.set_maximize_button`) every run: dragging empty bar
+space moves the window (buttons in it still work), double-click maximizes and restores, and edges
+and corners resize.
 
 ```rust,no_run
 use taut::{Length, SecondWindow, Ui, Window};
