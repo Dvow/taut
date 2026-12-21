@@ -294,7 +294,7 @@ mod checks {
     fn tracks_captions_and_speed() {
         let file = written("languages.mp4", &movie(30, 10, false, &TWO_LANGUAGES, &TWO_CAPTIONS));
         let mut trial = trial(Video::open_silent(file).unwrap(), false);
-        until(&mut trial, "the tracks and the first frame", |video| video.sound_tracks().len() == 2 && video.size().is_some());
+        until(&mut trial, "the tracks and the first frame", |video| video.sound_tracks().len() == 2 && video.caption_tracks().len() == 2 && video.size().is_some());
         assert_eq!((languages(trial.app.sound_tracks()), languages(trial.app.caption_tracks())), (vec!["en".to_string(), "de".into()], vec!["en".to_string(), "fr".into()]));
         trial.app.set_sound_track(1);
         assert_eq!(trial.app.sound_track(), Some(1));

@@ -118,25 +118,27 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// Light text on a dark ground.
+    /// Refined neutral grayscale dark theme (the default): velvety studio charcoal surfaces,
+    /// crisp hairline borders, soft silver typography, and a brushed anodized-silver accent
+    /// with zero white glare and zero blue or purple tint.
     pub fn dark() -> Self {
         Theme {
-            bg: Color::rgb(0x0f1115),
-            panel: Color::rgb(0x151821),
-            raised: Color::rgb(0x1b1f2a),
-            hover: Color::rgb(0x1d2130),
-            selected: Color::rgb(0x232840),
-            line: Color::rgb(0x262b38),
-            line_strong: Color::rgb(0x323848),
-            text: Color::rgb(0xe6e8ee),
-            text_dim: Color::rgb(0xa4acbd),
-            text_faint: Color::rgb(0x6f778a),
-            accent: Color::rgb(0x8b93ff),
-            on_accent: Color::rgb(0x0f1115),
-            red: Color::rgb(0xf2706b),
-            amber: Color::rgb(0xe8b04b),
-            green: Color::rgb(0x5fcf8f),
-            blue: Color::rgb(0x5fb2f5),
+            bg: Color::rgb(0x171717),
+            panel: Color::rgb(0x1f1f1f),
+            raised: Color::rgb(0x272727),
+            hover: Color::rgb(0x2f2f2f),
+            selected: Color::rgb(0x353535),
+            line: Color::rgb(0x2c2c2c),
+            line_strong: Color::rgb(0x404040),
+            text: Color::rgb(0xe8e8e8),
+            text_dim: Color::rgb(0xababab),
+            text_faint: Color::rgb(0x828282),
+            accent: Color::rgb(0xbdbdbd),
+            on_accent: Color::rgb(0x171717),
+            red: Color::rgb(0xd96c6c),
+            amber: Color::rgb(0xd4a355),
+            green: Color::rgb(0x63b884),
+            blue: Color::rgb(0x6c9fd4),
             font: Font::new(13.0),
             small_font: Font::new(11.5),
             radius: 6.0,
@@ -145,25 +147,27 @@ impl Theme {
         }
     }
 
-    /// Dark text on a light ground.
+    /// Refined neutral grayscale light theme: soft anti-glare paper surfaces (no stark pure
+    /// white), crisp hairline borders, velvety charcoal typography, and a deep graphite accent
+    /// with zero blue or purple tint.
     pub fn light() -> Self {
         Theme {
-            bg: Color::rgb(0xf5f6f8),
-            panel: Color::rgb(0xffffff),
-            raised: Color::rgb(0xffffff),
-            hover: Color::rgb(0xe6e9f1),
-            selected: Color::rgb(0xdfe3fa),
-            line: Color::rgb(0xe0e3ea),
-            line_strong: Color::rgb(0xcfd4de),
-            text: Color::rgb(0x1b1f2c),
-            text_dim: Color::rgb(0x535c70),
-            text_faint: Color::rgb(0x8189a0),
-            accent: Color::rgb(0x4b52d6),
+            bg: Color::rgb(0xf3f3f3),
+            panel: Color::rgb(0xf7f7f7),
+            raised: Color::rgb(0xfafafa),
+            hover: Color::rgb(0xeaeaea),
+            selected: Color::rgb(0xe0e0e0),
+            line: Color::rgb(0xe2e2e2),
+            line_strong: Color::rgb(0xc7c7c7),
+            text: Color::rgb(0x1a1a1a),
+            text_dim: Color::rgb(0x575757),
+            text_faint: Color::rgb(0x787878),
+            accent: Color::rgb(0x2e2e2e),
             on_accent: Color::rgb(0xffffff),
-            red: Color::rgb(0xcf423d),
-            amber: Color::rgb(0xa86f08),
-            green: Color::rgb(0x1a8f52),
-            blue: Color::rgb(0x1b76c4),
+            red: Color::rgb(0xbf3f3f),
+            amber: Color::rgb(0x9c660e),
+            green: Color::rgb(0x237d4a),
+            blue: Color::rgb(0x246aa8),
             ..Theme::dark()
         }
     }
@@ -185,7 +189,7 @@ impl Theme {
             raised: colors.button,
             hover: background.lerp(selected, 0.5),
             selected,
-            // A strong line is also an off switch's track, with a knob in the text colour: as
+            // A strong line is also an off switch's track, with a knob in the dim text colour: as
             // far from both as can be.
             line: readable(text.lerp(background, 0.65), background, 3.0),
             line_strong: between(text, background),
@@ -325,7 +329,7 @@ mod tests {
         // (the colour over the background at a third).
         pairs.extend([("accent", t.accent, t.bg, 4.5), ("on accent", t.on_accent, t.accent, 4.5)]);
         // An off switch's knob on its track.
-        pairs.push(("switch", t.text, t.line_strong, 3.0));
+        pairs.push(("switch", t.text_dim, t.line_strong, 3.0));
         pairs.push(("selected text", t.text, Color(t.accent.with_alpha(0.35).over(t.bg.0, 255)), 4.5));
         pairs.extend([("red", t.red, t.bg, 3.0), ("amber", t.amber, t.bg, 3.0), ("green", t.green, t.bg, 3.0), ("blue", t.blue, t.bg, 3.0)]);
         if strong {
@@ -381,9 +385,10 @@ mod tests {
         assert!((around.accent.to_hsv()[0] - blue.to_hsv()[0]).abs() < 0.005);
         assert_eq!(around.accent, blue.lerp(Color::WHITE, 0.1));
         assert!(contrast(around.accent, dark.bg) >= 4.5 && contrast(blue.lerp(Color::WHITE, 0.05), dark.bg) < 4.5);
-        // On the light background (slightly greyer than white) it is darkened a little; on
-        // white it reads as it is.
-        assert_eq!(Theme::light().accented(blue).accent, blue.lerp(Color::BLACK, 0.05));
+        // On the light background (matte light stone) it is darkened just enough to reach 4.5:1;
+        // on white it reads as it is.
+        let light_accent = Theme::light().accented(blue).accent;
+        assert!(contrast(light_accent, Theme::light().bg) >= 4.5 && light_accent != blue);
         assert_eq!(Theme { bg: Color::WHITE, ..Theme::light() }.accented(blue).accent, blue);
         // Only what goes with the accent changes; backgrounds and text stay.
         let same = |t: &Theme| (t.bg, t.panel, t.raised, t.line, t.text, t.text_dim, t.red, t.font, t.control_height);

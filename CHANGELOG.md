@@ -3,6 +3,25 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.9.4 (2026-12-20)
+
+- **Refined neutral grayscale default themes (`Theme::dark()` and `Theme::light()`):**
+  - Replaced the previous blue/purple-tinted default palettes with pure neutral (`R = G = B`)
+    studio graphite (`#171717` / `#1f1f1f` / `#272727` / `#2f2f2f` / `#353535`, whisper-quiet
+    `#2c2c2c` / `#404040` hairlines, `#e8e8e8` / `#ababab` / `#828282` typography, and brushed
+    anodized silver `#bdbdbd` accent with zero white glare) and anti-glare stone paper light
+    surfaces (`#f3f3f3` / `#f7f7f7` / `#fafafa` / `#eaeaea` / `#e0e0e0`, `#e2e2e2` / `#c7c7c7`
+    hairlines, `#1a1a1a` / `#575757` / `#787878` ink, and deep graphite `#2e2e2e` accent), paired
+    with desaturated matte semantic status colors (`red`, `amber`, `green`, `blue`). Full WCAG AA+
+    contrast is preserved across dark, light, high-contrast, and `.accented(...)` themes.
+- **Control & documentation polish:**
+  - Upgraded `Ui::slider` and `Ui::range` thumbs to crisp accent-ringed knobs that fill solid on
+    hover, press, and keyboard focus; toned down the OFF-state `Ui::switch` thumb to `text_dim`
+    (leaving high-contrast themes unchanged).
+  - Updated the manual `Surface` snippet in `GUIDE.md` to use `platform::system_text()` instead of
+    the bitmap test font `BuiltInFont`, refreshed all 36 book screenshots, 6 visual snapshots, and
+    `docs/windows.png`, and stabilized the iOS Simulator track-load wait in `tests/video_apple.rs`.
+
 ## 0.9.3 (2026-12-20)
 
 - **Windows CPU ClearType strip & text batching (3–4× faster full-pane CPU paint, 100% pixel-identical):**

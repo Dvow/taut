@@ -328,7 +328,7 @@ impl Ui {
         let over = self.animate(state.id, if *on { 1.0 } else { 0.0 }, SLIDE);
         self.row().size(30.0, 16.0).pad(2.0).radius(8.0).fill(if *on { t.accent } else { t.line_strong }).open();
         self.el().w(Length::Px(14.0 * over)).show();
-        self.el().size(12.0, 12.0).radius(6.0).fill(if *on { t.on_accent } else { t.text }).show();
+        self.el().size(12.0, 12.0).radius(6.0).fill(if *on { t.on_accent } else { t.text_dim }).show();
         self.close();
         self.choice_label(label);
         self.close();
@@ -399,8 +399,9 @@ impl Ui {
         self.row().w(Length::Grow(1.0)).h(Length::Px(t.control_height)).radius(4.0).sense().focusable().open();
         self.tell_value(&state, Role::Slider, [*value, low, low + span]);
         self.tell_step(span / 20.0);
+        let active = state.hovered || state.pressed || state.focused;
         self.el().w(Length::Grow(along)).h(Length::Px(4.0)).radius(2.0).fill(t.accent).show();
-        self.el().size(knob, knob).radius(knob / 2.0).fill(if state.hovered || state.pressed { t.text } else { t.text_dim }).show();
+        self.el().size(knob, knob).radius(knob / 2.0).fill(if active { t.accent } else { t.raised }).border(if active { t.text } else { t.accent }, 2.0).show();
         self.el().w(Length::Grow(1.0 - along)).h(Length::Px(4.0)).radius(2.0).fill(t.line_strong).show();
         self.close();
         state
@@ -442,13 +443,18 @@ impl Ui {
         *low = (*low + self.arrows(&first) * step).clamp(least, *high);
         *high = (*high + self.arrows(&second) * step).clamp(*low, least + span);
         let along = |value: f32| ((value - least) / span).clamp(0.0, 1.0);
-        let lit = |of: &Response, held: bool| if of.focused || state.pressed && taken == Some(held) { t.text } else { t.text_dim };
+        let knob_style = |of: &Response, held: bool| {
+            let active = of.focused || of.hovered || state.pressed && taken == Some(held);
+            (if active { t.accent } else { t.raised }, if active { t.text } else { t.accent })
+        };
+        let (low_fill, low_ring) = knob_style(&first, false);
+        let (high_fill, high_ring) = knob_style(&second, true);
         self.el().w(Length::Grow(along(*low))).h(Length::Px(4.0)).radius(2.0).fill(t.line_strong).show();
-        self.el().key("low").size(knob, knob).radius(knob / 2.0).fill(lit(&first, false)).focusable().show();
+        self.el().key("low").size(knob, knob).radius(knob / 2.0).fill(low_fill).border(low_ring, 2.0).focusable().show();
         self.tell_value_named(&first, Role::Slider, [*low, least, *high], &names[0]);
         self.tell_step(step);
         self.el().w(Length::Grow(along(*high) - along(*low))).h(Length::Px(4.0)).fill(t.accent).show();
-        self.el().key("high").size(knob, knob).radius(knob / 2.0).fill(lit(&second, true)).focusable().show();
+        self.el().key("high").size(knob, knob).radius(knob / 2.0).fill(high_fill).border(high_ring, 2.0).focusable().show();
         self.tell_value_named(&second, Role::Slider, [*high, *low, least + span], &names[1]);
         self.tell_step(step);
         self.el().w(Length::Grow(1.0 - along(*high))).h(Length::Px(4.0)).radius(2.0).fill(t.line_strong).show();

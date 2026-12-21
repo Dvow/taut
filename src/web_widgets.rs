@@ -41,7 +41,7 @@ const STAR_SIZE: f32 = 20.0;
 const SHEEN_MS: u128 = 1400;
 const SHEEN_WAY: [f32; 2] = [-0.4, 1.4];
 /// Initials' colour: dark, since every avatar colour is light.
-const INITIALS_INK: Color = Color::rgb(0x1b1f2c);
+const INITIALS_INK: Color = Color::rgb(0x1a1a1a);
 
 /// Words these parts show or tell screen readers, and the names of a range's thumbs. English
 /// until the app sets its own ([`ui.widget_words`](Ui::widget_words)).
@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn the_band_of_light_goes_over_a_placeholder_and_comes_round_again() {
-        let (ground, light) = (Color::rgb(0x262b38), Color::rgb(0x323848));
+        let (ground, light) = (Color::rgb(0x2c2c2c), Color::rgb(0x404040));
         let middle = |millis| sheen(millis, ground, light)[1].0;
         assert!(middle(0) < 0.0 && middle(SHEEN_MS - 1) > 1.0, "it starts before the start and ends beyond the end");
         assert!(middle(300) < middle(600) && middle(SHEEN_MS) == middle(0));

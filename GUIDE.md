@@ -1340,10 +1340,10 @@ Under another renderer, in a DLL or in a test, keep a `Ui` and a `Surface`:
 
 ```rust,no_run
 use taut::geom::{Size, pt};
-use taut::text::BuiltInFont;
+use taut::platform;
 use taut::{Event, LocalClipboard, Surface, Ui};
 
-let mut ui = Ui::new(Box::new(BuiltInFont), Box::new(LocalClipboard::default()));
+let mut ui = Ui::new(platform::system_text(), Box::new(LocalClipboard::default()));
 ui.resize(Size { w: 400.0, h: 300.0 }, 1.0);
 let mut surface = Surface::default();
 
