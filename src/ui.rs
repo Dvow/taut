@@ -760,7 +760,7 @@ struct MemoSnap {
 /// | Creative controls | [`knob`](Self::knob), [`xy_pad`](Self::xy_pad), [`curve_editor`](Self::curve_editor), [`timeline`](Self::timeline) |
 /// | Menus, popups & overlays | [`menu_bar_with`](Self::menu_bar_with), [`menu_button_with`](Self::menu_button_with), [`menu_item`](Self::menu_item), [`menu_checkbox`](Self::menu_checkbox), [`context_menu_with`](Self::context_menu_with), [`tooltip`](Self::tooltip), [`popover_with`](Self::popover_with), [`popup_with`](Self::popup_with), [`dialog_with`](Self::dialog_with), [`notice`](Self::notice), [`command_palette`](Self::command_palette) |
 /// | Windows, panels & docks | [`window`](Self::window), [`window_with`](Self::window_with), [`frameless_window_with`](Self::frameless_window_with), [`title_bar`](Self::title_bar), [`window_controls`](Self::window_controls), [`panel_with`](Self::panel_with), [`dock_with`](Self::dock_with), [`docked_with`](Self::docked_with), [`tool_bar_with`](Self::tool_bar_with), [`file_dialog`](Self::file_dialog) |
-/// | Input, focus & reruns | [`interact`](Self::interact), [`press`](Self::press), [`key`](Self::key), [`keys`](Self::keys), [`typed`](Self::typed), [`focus`](Self::focus), [`set_focus`](Self::set_focus), [`set_enabled`](Self::set_enabled), [`with_enabled`](Self::with_enabled), [`rerun`](Self::rerun), [`wake_after`](Self::wake_after), [`animate`](Self::animate), [`spring`](Self::spring) |
+/// | Input, focus & reruns | [`interact`](Self::interact), [`press`](Self::press), [`key`](Self::key), [`keys`](Self::keys), [`typed`](Self::typed), [`focus`](Self::focus), [`set_focus`](Self::set_focus), [`take_tab`](Self::take_tab), [`set_enabled`](Self::set_enabled), [`with_enabled`](Self::with_enabled), [`rerun`](Self::rerun), [`wake_after`](Self::wake_after), [`animate`](Self::animate), [`spring`](Self::spring) |
 /// | Media, assets & host | [`add_picture_file`](Self::add_picture_file), [`add_drawing`](Self::add_drawing), [`add_animation`](Self::add_animation), [`add_mesh`](Self::add_mesh), [`set_fonts`](Self::set_fonts), [`channel`](Self::channel), [`copy`](Self::copy), [`clipboard`](Self::clipboard), [`set_title`](Self::set_title), [`quit`](Self::quit) |
 pub struct Ui {
     /// The colours and sizes everything is drawn with. Change any of it at any time.
@@ -3076,6 +3076,14 @@ impl Ui {
     pub fn set_focus(&mut self, id: Id) {
         (self.focus, self.reveal, self.again) = (id, id != 0, true);
     }
+    /// Tells the window that widget `id`, while focused, handles `Key::Tab` and `Shift+Tab`
+    /// itself instead of cycling keyboard focus (for example, a terminal emulator or an
+    /// autocomplete input).
+    pub fn take_tab(&mut self, id: Id) {
+        if id != 0 && self.focus == id {
+            self.takes_tab = [id; 2];
+        }
+    }
     /// Selects all text in the box being typed into, or in the one
     /// [`set_focus`](Self::set_focus) is focusing: a box opening with a name to be typed over.
     pub fn select_all(&mut self) {
@@ -3929,5 +3937,56 @@ mod tests {
         ui.event(Event::Press(Button::Forward, Mods::NONE));
         run_step(&mut ui, &mut btn_rect, &mut hits);
         assert_eq!(hits[2], 1);
+    }
+
+    #[test]
+    fn take_tab_delivers_tab_and_shift_tab_without_losing_focus() {
+        let mut ui = test_ui(320.0, 160.0);
+        let mut ids = [0u64; 2];
+        let mut got = [0u32; 2];
+        let run_frame = |ui: &mut Ui, claim: bool, ids: &mut [Id; 2], got: &mut [u32; 2]| {
+            ui.run(&mut |ui| {
+                ui.column().pad(8.0).gap(6.0).open();
+                let r = ui.el().key("term").size(200.0, 40.0).sense().focusable().show();
+                ids[0] = r.id;
+                if claim {
+                    ui.take_tab(r.id);
+                }
+                if r.focused {
+                    got[0] += ui.key(Key::Tab, Mods::NONE) as u32;
+                    got[1] += ui.key(Key::Tab, Mods::SHIFT) as u32;
+                }
+                let sibling = ui.el().key("other").size(200.0, 40.0).sense().focusable().show();
+                ids[1] = sibling.id;
+                // An unfocused sibling calling `take_tab` must not clobber the focused widget.
+                ui.take_tab(sibling.id);
+                ui.close();
+            });
+        };
+
+        run_frame(&mut ui, true, &mut ids, &mut got);
+        assert_ne!(ids[0], 0);
+        assert_ne!(ids[1], 0);
+        ui.set_focus(ids[0]);
+        run_frame(&mut ui, true, &mut ids, &mut got);
+        assert_eq!(ui.focus(), ids[0]);
+
+        // Tab and Shift+Tab go straight to the custom widget without moving focus.
+        ui.event(Event::Key(Key::Tab, Mods::NONE));
+        run_frame(&mut ui, true, &mut ids, &mut got);
+        assert_eq!(ui.focus(), ids[0], "Tab must stay on custom widget");
+        assert_eq!(got, [1, 0]);
+
+        ui.event(Event::Key(Key::Tab, Mods::SHIFT));
+        run_frame(&mut ui, true, &mut ids, &mut got);
+        assert_eq!(ui.focus(), ids[0], "Shift+Tab must stay on custom widget");
+        assert_eq!(got, [1, 1]);
+
+        // Once the widget stops calling `take_tab`, Tab cycles focus to the sibling again.
+        run_frame(&mut ui, false, &mut ids, &mut got);
+        ui.event(Event::Key(Key::Tab, Mods::NONE));
+        run_frame(&mut ui, false, &mut ids, &mut got);
+        assert_eq!(ui.focus(), ids[1], "without take_tab, Tab moves focus to sibling");
+        assert_eq!(got, [1, 1]);
     }
 }

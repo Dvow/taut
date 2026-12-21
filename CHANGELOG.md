@@ -3,6 +3,33 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.9.5 (2026-12-21)
+
+- **`CodeEditor` native multi-cursor, code folding, indent guides, centered reveal & IDE helpers:**
+  - Exposed native multi-cursor methods (`cursor_count`, `selections`, `add_cursor_above`,
+    `add_cursor_below`, `add_next_occurrence` + native `Ctrl+D`, and `clear_extra_cursors`) and
+    native line-hiding code folding (`toggle_fold`, `toggle_fold_at_cursor`, `fold_all`,
+    `unfold_all`, `folded_count`, `is_folded`).
+  - Added optional painted 1px vertical indentation guides (`CodeEditor::show_indent_guides`,
+    default `false`), inheriting depth across blank lines and highlighting the active cursor's
+    enclosing indent column in `Theme::line_strong`.
+  - Fixed the first-frame reveal race in `Ui::code_editor` (holding `reveal` until layout measures
+    viewport height instead of dropping it on pass 1) and added `go_to_line_centered` and
+    `reveal_centered` (centering the target row near the upper third of the viewport).
+  - Added `suppress_context_menu` (default `false`) for custom IDE context menus, viewport/mouse
+    inspection helpers (`top_visible_line`, `gutter_width`, `hovered_byte`, `take_gutter_click`
+    preserving selection when clicking the left breakpoint margin), and `set_highlight_query` /
+    `clear_highlight_query` for custom find bars.
+- **Custom widget Tab capture (`Ui::take_tab`):**
+  - Added [`Ui::take_tab`](crate::Ui::take_tab) so focused custom widgets (such as terminal
+    emulators or autocomplete inputs) can receive `Key::Tab` and `Shift+Tab` directly via
+    `Ui::key` instead of cycling keyboard focus.
+- **Windows 11 native rounded corners & DWM drop shadow on opaque frameless windows:**
+  - Applied `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND` and (when `Backdrop::None`) a 1px
+    bottom `DwmExtendFrameIntoClientArea` margin to opaque `frameless: true` windows (`!transparent`)
+    so frameless apps keep native Windows 11 rounded corners and DWM drop shadows while leaving
+    `transparent: true` windows and full-window `Backdrop` glass margins untouched.
+
 ## 0.9.4 (2026-12-20)
 
 - **Composable frameless title bar & window controls (`Ui::title_bar`, `Ui::window_controls`):**

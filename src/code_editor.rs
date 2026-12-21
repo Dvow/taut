@@ -664,6 +664,9 @@ struct Change {
 struct Finding {
     open: bool,
     replacing: bool,
+    /// Highlight matches of `words` even while the built-in find bar is closed (set by
+    /// [`CodeEditor::set_highlight_query`]).
+    external_highlight: bool,
     words: String,
     with: String,
     case: bool,
@@ -694,6 +697,11 @@ pub struct CodeEditor {
     pub tab_width: usize,
     /// Tab indents with a tab character instead of spaces.
     pub hard_tabs: bool,
+    /// Paints vertical 1px indentation guides at each `tab_width` stop inside leading whitespace.
+    pub show_indent_guides: bool,
+    /// Skips the built-in right-click edit context menu so the app can attach its own via
+    /// [`Ui::context_menu_with`].
+    pub suppress_context_menu: bool,
     rope: Rope,
     /// Lazy flat copy populated only when a caller asks for [`CodeEditor::text`].
     flat: OnceLock<String>,
@@ -739,8 +747,23 @@ pub struct CodeEditor {
     view: [f32; 2],
     moved: Duration,
     reveal: bool,
+    reveal_center: bool,
     clicks: u8,
     escaped: bool,
+    /// Zero-based first visible line from the last frame.
+    top_visible_line: usize,
+    /// Width of the line-number gutter in logical units from the last frame.
+    gutter_width: f32,
+    /// Document byte offset currently hovered over the text area, if any.
+    hovered_byte: Option<usize>,
+    /// Zero-based line of the most recent non-fold left-click in the gutter, consumed by
+    /// [`CodeEditor::take_gutter_click`].
+    clicked_gutter: Option<usize>,
+    /// Current pointer press originated in a non-selecting gutter zone (fold chevron or
+    /// breakpoint margin), so subsequent drag frames do not disturb selection.
+    gutter_press: bool,
+    /// Per-frame active vertical indent guide `(column, first_line, last_line)`.
+    active_guide: Option<(u32, usize, usize)>,
     /// The bracket pair at the primary cursor, as of a version and position.
     paired: (u64, usize, Option<[usize; 2]>),
     /// The last highlighted line's pieces, which line, and as of which version.
@@ -783,6 +806,8 @@ impl std::fmt::Debug for CodeEditor {
             .field("wrap", &self.wrap)
             .field("tab_width", &self.tab_width)
             .field("hard_tabs", &self.hard_tabs)
+            .field("show_indent_guides", &self.show_indent_guides)
+            .field("suppress_context_menu", &self.suppress_context_menu)
             .finish_non_exhaustive()
     }
 }
@@ -801,6 +826,8 @@ impl CodeEditor {
             wrap: false,
             tab_width: 4,
             hard_tabs: false,
+            show_indent_guides: false,
+            suppress_context_menu: false,
             rope: Rope::from(text.into()),
             flat: OnceLock::new(),
             widths: Vec::new(),
@@ -827,8 +854,15 @@ impl CodeEditor {
             view: [0.0; 2],
             moved: Duration::ZERO,
             reveal: false,
+            reveal_center: false,
             clicks: 1,
             escaped: false,
+            top_visible_line: 0,
+            gutter_width: 0.0,
+            hovered_byte: None,
+            clicked_gutter: None,
+            gutter_press: false,
+            active_guide: None,
             paired: (u64::MAX, 0, None),
             pieces: Vec::new(),
             coloured: (u64::MAX, 0),
@@ -984,6 +1018,7 @@ impl CodeEditor {
         self.pending_edits.clear();
         self.edits_overflowed = false;
         self.cursor_rect = Rect::EMPTY;
+        (self.reveal_center, self.top_visible_line, self.hovered_byte, self.clicked_gutter, self.gutter_press) = (false, 0, None, None, false);
         self.index();
     }
     /// The primary cursor's line and column, both from 1 (column in characters).
@@ -1000,7 +1035,146 @@ impl CodeEditor {
         let indent = indent_len(&self.rope.slice(start..end));
         self.sels = vec![Sel::at(start + indent)];
         self.unfold_cursors();
+        (self.reveal, self.reveal_center) = (true, false);
+    }
+    /// Puts the cursor at the start of a line (from 1), unfolded and scrolled near the upper
+    /// third of the viewport on the next frame.
+    pub fn go_to_line_centered(&mut self, line: usize) {
+        self.go_to_line(line);
+        self.reveal_center = true;
+    }
+    /// Schedules the primary cursor to be scrolled near the upper third of the viewport on the
+    /// next frame.
+    pub fn reveal_centered(&mut self) {
+        (self.reveal, self.reveal_center) = (true, true);
+    }
+
+    // ---- multi-cursor, folding & viewport inspection ----
+
+    /// Number of active cursors (always at least 1).
+    pub fn cursor_count(&self) -> usize {
+        self.sels.len()
+    }
+    /// All active selection ranges (`start..end`, empty for carets without a selection), with the
+    /// primary cursor first.
+    pub fn selections(&self) -> Vec<Range<usize>> {
+        self.sels.iter().map(Sel::range).collect()
+    }
+    /// Adds a cursor one row above the topmost cursor at the primary cursor's column. Returns
+    /// `true` if a new cursor was added.
+    pub fn add_cursor_above(&mut self) -> bool {
+        self.add_cursor_dir(true)
+    }
+    /// Adds a cursor one row below the bottommost cursor at the primary cursor's column. Returns
+    /// `true` if a new cursor was added.
+    pub fn add_cursor_below(&mut self) -> bool {
+        self.add_cursor_dir(false)
+    }
+    /// Selects the word under the primary cursor if nothing is selected, otherwise adds a cursor
+    /// selecting the next matching occurrence (wrapping around the document), matching `Ctrl+D`.
+    /// Returns `true` if the selection or cursor count changed.
+    pub fn add_next_occurrence(&mut self) -> bool {
+        let picked = self.sels[0].range();
+        if picked.is_empty() {
+            return self.select_word_at_primary();
+        }
+        let needle = self.rope.slice(picked).into_owned();
+        let after = self.sels.last().map_or(0, |sel| sel.range().end);
+        let len = self.rope.len_bytes();
+        let Some(found) = self.next_unselected(&needle, after, len).or_else(|| self.next_unselected(&needle, 0, len)) else {
+            return false;
+        };
+        let forward = self.sels[0].cursor >= self.sels[0].anchor;
+        let (anchor, cursor) = if forward { (found.start, found.end) } else { (found.end, found.start) };
+        self.sels.push(Sel { cursor, anchor, column: None });
+        self.ghost = None;
+        self.unfold_cursors();
         self.reveal = true;
+        true
+    }
+    /// Drops all secondary cursors, leaving only the primary cursor.
+    pub fn clear_extra_cursors(&mut self) {
+        self.sels.truncate(1);
+    }
+
+    /// Toggles folding of the block starting at zero-based `line`. Returns `true` if `line`
+    /// started a foldable (or already folded) block.
+    pub fn toggle_fold(&mut self, line: usize) -> bool {
+        line < self.rope.len_lines() && self.fold(line)
+    }
+    /// Toggles folding at the primary cursor's line, or folds the innermost enclosing foldable
+    /// block containing the cursor. Returns `true` if fold state changed.
+    pub fn toggle_fold_at_cursor(&mut self) -> bool {
+        let line = self.line_of(self.sels[0].cursor);
+        self.fold(line) || self.fold_around(line)
+    }
+    /// Folds every top-level foldable block in the document without nesting inside already-folded
+    /// spans.
+    pub fn fold_all(&mut self) {
+        let (lines, mut line) = (self.rope.len_lines(), 0);
+        while line < lines {
+            let Some(last) = self.block(line) else {
+                line += 1;
+                continue;
+            };
+            if !self.is_folded(line) {
+                self.fold(line);
+            }
+            line = last + 1;
+        }
+    }
+    /// Unfolds every folded block in the document.
+    pub fn unfold_all(&mut self) {
+        if !self.folds.is_empty() {
+            self.folds.clear();
+            self.tops_stale = true;
+        }
+    }
+    /// Number of currently folded blocks.
+    pub fn folded_count(&self) -> usize {
+        self.folds.len()
+    }
+    /// Whether zero-based `line` is the standing header line of a currently folded block.
+    pub fn is_folded(&self, line: usize) -> bool {
+        line.checked_add(1).is_some_and(|next| self.folds.iter().any(|run| run[0] as usize == next))
+    }
+
+    /// Zero-based line at the top of the viewport from the last frame.
+    pub fn top_visible_line(&self) -> usize {
+        self.top_visible_line
+    }
+    /// Width of the line-number gutter in logical units from the last frame (`0.0` before the
+    /// first frame).
+    pub fn gutter_width(&self) -> f32 {
+        self.gutter_width
+    }
+    /// UTF-8 document byte offset currently hovered over the text area, or `None` when not
+    /// hovered or while over the gutter.
+    pub fn hovered_byte(&self) -> Option<usize> {
+        self.hovered_byte
+    }
+    /// Returns and clears the zero-based line number of the most recent left-click in the gutter
+    /// (excluding fold-chevron toggles), if any.
+    pub fn take_gutter_click(&mut self) -> Option<usize> {
+        self.clicked_gutter.take()
+    }
+    /// Highlights all matches of `query` natively without opening the built-in find bar (for
+    /// apps providing a custom find bar). Passing an empty `query` clears the highlight.
+    pub fn set_highlight_query(&mut self, query: impl Into<String>, case_sensitive: bool, whole_word: bool) {
+        let query = query.into();
+        self.finding.external_highlight = !query.is_empty();
+        self.finding.words = query;
+        self.finding.case = case_sensitive;
+        self.finding.whole = whole_word;
+    }
+    /// Clears any external match highlight set by [`set_highlight_query`](Self::set_highlight_query).
+    pub fn clear_highlight_query(&mut self) {
+        if self.finding.external_highlight {
+            self.finding.external_highlight = false;
+            if !self.finding.open {
+                self.finding.words.clear();
+            }
+        }
     }
 
     // ---- IDE overlays ----
@@ -1372,6 +1546,42 @@ impl CodeEditor {
         let text = self.line_text(line);
         let indent = indent_len(&text);
         (indent < text.len()).then(|| columns(&text[..indent], 0, self.tab_width.max(1) as u32))
+    }
+    /// Visual leading indentation column of `line`, inheriting from the nearest non-blank line
+    /// within 16 lines when `line` is blank.
+    fn indent_for_guides(&self, line: usize) -> u32 {
+        if let Some(depth) = self.depth(line) {
+            return depth;
+        }
+        let lines = self.rope.len_lines();
+        let above = (line.saturating_sub(16)..line).rev().find_map(|idx| self.depth(idx));
+        let below = (line + 1..(line + 17).min(lines)).find_map(|idx| self.depth(idx));
+        match (above, below) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 0,
+        }
+    }
+    /// Active vertical indent guide `(column, first_line, last_line)` enclosing `line` within
+    /// `[vis_start, vis_end]`, if any.
+    fn active_indent_guide(&self, line: usize, vis_start: usize, vis_end: usize) -> Option<(u32, usize, usize)> {
+        let tab = self.tab_width.max(1) as u32;
+        let indent = self.indent_for_guides(line);
+        if indent >= tab
+            && let Some(last) = self.block(line)
+        {
+            return Some(((indent / tab) * tab, line + 1, last));
+        }
+        if indent <= tab {
+            return None;
+        }
+        let col = ((indent - 1) / tab) * tab;
+        let up_limit = vis_start.min(line).max(line.saturating_sub(256));
+        let start = (up_limit..line).rev().find(|&idx| self.depth(idx).is_some_and(|d| d <= col)).map_or(up_limit, |idx| idx + 1);
+        let down_limit = vis_end.max(line).min(self.rope.len_lines().saturating_sub(1)).min(line.saturating_add(256));
+        let end = (line + 1..=down_limit).find(|&idx| self.depth(idx).is_some_and(|d| d <= col)).map_or(down_limit, |idx| idx.saturating_sub(1));
+        Some((col, start, end))
     }
     /// The last line of the block line `line` starts, if it starts one: the following lines
     /// indented further, up to the last non-blank one. (The next non-blank line is searched
@@ -1867,11 +2077,11 @@ impl CodeEditor {
             return true;
         }
         if mods.ctrl && mods.alt && matches!(key, Key::Up | Key::Down) {
-            return self.add_cursor(key == Key::Up);
+            self.add_cursor_dir(key == Key::Up);
+            return true;
         }
         if mods.ctrl && mods.alt && key == Key::Char('f') {
-            let line = self.line_of(self.sels[0].cursor);
-            return self.fold(line) || self.fold_around(line);
+            return self.toggle_fold_at_cursor();
         }
         self.go(key, mods, page)
     }
@@ -1904,6 +2114,7 @@ impl CodeEditor {
             Key::Tab if plain && mods.shift => self.outdent(),
             Key::Tab if plain => self.tab(),
             Key::Char('a') if mods == Mods::CTRL => self.sels = vec![Sel { cursor: self.rope.len_bytes(), anchor: 0, column: None }],
+            Key::Char('d') if mods == Mods::CTRL => _ = self.add_next_occurrence(),
             Key::Char('c') if mods == Mods::CTRL => self.copy(clipboard),
             Key::Char('x') if mods == Mods::CTRL => {
                 self.copy(clipboard);
@@ -1942,20 +2153,56 @@ impl CodeEditor {
         if !picked.is_empty() && !picked.contains('\n') {
             self.finding.words = picked.into_owned();
         }
-        (self.finding.open, self.finding.replacing, self.finding.focus) = (true, replacing, true);
+        (self.finding.open, self.finding.replacing, self.finding.focus, self.finding.external_highlight) = (true, replacing, true, false);
     }
 
-    /// Ctrl+Alt+Up/Down: adds a cursor a row above the top one or below the bottom one, at the
-    /// primary's column.
-    fn add_cursor(&mut self, up: bool) -> bool {
-        let edge = self.sels.iter().map(|sel| sel.cursor).fold(if up { usize::MAX } else { 0 }, |edge, at| if up { edge.min(at) } else { edge.max(at) });
-        let column = self.sels[0].column.unwrap_or_else(|| self.place(self.sels[0].cursor).1);
+    /// Adds a cursor one row above (`up`) or below the outermost cursor at the primary cursor's
+    /// column, merging duplicates. Returns `true` if the cursor count grew.
+    fn add_cursor_dir(&mut self, up: bool) -> bool {
         self.tops();
-        let (to, _) = self.row_away(edge, if up { -1 } else { 1 }, Some(column));
-        if to != edge {
-            self.sels.push(Sel { column: Some(column), ..Sel::at(to) });
+        let edge = self.sels.iter().map(|sel| sel.cursor).fold(if up { usize::MAX } else { 0 }, |edge, at| if up { edge.min(at) } else { edge.max(at) });
+        let (row, _) = self.place(edge);
+        let Some(target) = row.checked_add_signed(if up { -1 } else { 1 }).filter(|&r| r < self.row_count()) else { return false };
+        let column = self.sels[0].column.unwrap_or_else(|| self.place(self.sels[0].cursor).1);
+        let to = self.at_column(target, column);
+        let before = self.sels.len();
+        self.sels.push(Sel { column: Some(column), ..Sel::at(to) });
+        self.merge();
+        if self.sels.len() > before {
+            self.reveal = true;
+            return true;
         }
+        false
+    }
+
+    /// Selects the word under or immediately before the primary cursor.
+    fn select_word_at_primary(&mut self) -> bool {
+        let at = self.sels[0].cursor;
+        if !self.in_word_at(at) && (at == 0 || !self.in_word_at(self.step_at(at, false))) {
+            return false;
+        }
+        let start = self.word_edge_at(at, false);
+        let end = self.word_edge_at(start, true);
+        if start == end {
+            return false;
+        }
+        self.sels[0] = Sel { cursor: end, anchor: start, column: None };
+        self.ghost = None;
+        self.unfold_cursors();
+        self.reveal = true;
         true
+    }
+
+    /// First case-sensitive occurrence of `needle` in `from..to` that does not overlap any
+    /// existing selection.
+    fn next_unselected(&self, needle: &str, mut from: usize, to: usize) -> Option<Range<usize>> {
+        while let Some(found) = self.rope.find_in(from..to, needle, true) {
+            if !self.sels.iter().map(Sel::range).any(|r| found.start < r.end && r.start < found.end) {
+                return Some(found);
+            }
+            from = found.end.max(self.step_at(found.start, true));
+        }
+        None
     }
 
     /// Cursor movement keys (with Shift, selecting); returns whether this was one.
@@ -2029,11 +2276,17 @@ impl CodeEditor {
         }
     }
 
-    /// Folds the nearest block around line `line` that starts above it.
+    /// Folds the innermost enclosing foldable block containing `line` that starts above it.
     fn fold_around(&mut self, line: usize) -> bool {
-        let Some(depth) = (0..=line).rev().find_map(|inside| self.depth(inside)) else { return false };
-        let outer = (0..line).rev().find(|above| self.depth(*above).is_some_and(|outer| outer < depth));
-        outer.is_some_and(|outer| self.fold(outer))
+        let mut min_depth = self.depth(line).unwrap_or(u32::MAX);
+        for above in (0..line).rev() {
+            let Some(depth) = self.depth(above).filter(|&d| d < min_depth) else { continue };
+            min_depth = depth;
+            if self.block(above).is_some_and(|last| last >= line) {
+                return self.fold(above);
+            }
+        }
+        false
     }
 
     // ---- the pointer ----
@@ -2220,6 +2473,7 @@ impl Ui {
         code.checked_in = self.asks.spelling.hooks().and_then(|hooks| (hooks.asked)(&mut self.asks.spelling));
         let t = self.theme;
         let sizes = self.code_sizes(code);
+        code.gutter_width = sizes.numbers;
         if let Some(room) = self.rooms.get(&code.measured) {
             code.view = [room[0], room[1]];
         }
@@ -2237,11 +2491,16 @@ impl Ui {
         } else if state.hovered {
             self.set_cursor(Cursor::Text);
         }
-        self.update_hovered_diagnostic(code, &state, sizes);
+        self.update_code_hover(code, &state, sizes);
         self.find_bar(code);
         self.go_bar(code);
-        if std::mem::take(&mut code.reveal) {
-            self.reveal_code(code, id, sizes);
+        if code.reveal {
+            if code.view[1] > 0.0 {
+                code.reveal = false;
+                self.reveal_code(code, id, sizes);
+            } else {
+                self.again = true;
+            }
         }
         self.code_view(code, &state, sizes, hint);
         self.close();
@@ -2252,7 +2511,9 @@ impl Ui {
             self.tooltip(&tip, &diag.message);
         }
         state.changed = code.version != version;
-        self.edit_menu(&state, false);
+        if !code.suppress_context_menu {
+            self.edit_menu(&state, false);
+        }
         state
     }
 
@@ -2341,24 +2602,37 @@ impl Ui {
             self.set_cursor(if on_numbers { Cursor::Arrow } else { Cursor::Text });
         }
         if !state.pressed {
+            code.gutter_press = false;
             return;
         }
         let first = self.input.pressed[0] && state.hovered;
         let row = (((p.y - whole.y + offset[1]) / sizes.row).max(0.0) as usize).min(code.row_count() - 1);
         if first && on_numbers {
-            return self.number_pressed(code, row, p.x - whole.x > sizes.numbers - 16.0);
+            return self.number_pressed(code, row, p.x - whole.x, sizes.numbers);
+        }
+        if !first && code.gutter_press {
+            return;
         }
         let at = self.code_at_x(code, row, p.x - whole.x + offset[0] - sizes.text, sizes);
         code.point(at, self.input.clicks, first, self.input.mods);
     }
 
-    /// A click on the gutter at row `row`: on the fold marker it folds or unfolds the line's
-    /// block; elsewhere it selects the line.
-    fn number_pressed(&mut self, code: &mut CodeEditor, row: usize, on_mark: bool) {
+    /// A click on the gutter at row `row` at gutter-local `gx`: on a foldable chevron it toggles
+    /// folding; in the left breakpoint margin it records a gutter click without disturbing
+    /// selection; elsewhere it records a gutter click and selects the line.
+    fn number_pressed(&mut self, code: &mut CodeEditor, row: usize, gx: f32, numbers: f32) {
         let line = code.line_at(row);
-        if on_mark && code.fold(line) {
+        if gx > numbers - 16.0 && code.fold(line) {
+            code.gutter_press = true;
             return;
         }
+        code.clicked_gutter = Some(line);
+        self.again = true;
+        if gx < 16.0 {
+            code.gutter_press = true;
+            return;
+        }
+        code.gutter_press = false;
         let picked = code.whole_line(code.rope.line_to_byte(line));
         code.sels = vec![picked];
         code.clicks = 3;
@@ -2479,8 +2753,10 @@ impl Ui {
         let shift = if code.inlay_hints.is_empty() && !code.ghost_on(line) { 0.0 } else { self.code_inline_shift(code, line, from, at, false, sizes) };
         let x = sizes.text + self.code_x(code, from, at, start, sizes) + shift;
         let mut offset = self.scrolls.get(&id).copied().unwrap_or_default();
+        let center = std::mem::take(&mut code.reveal_center);
         let top = row as f32 * sizes.row;
-        offset[1] = offset[1].min(top).max(top + sizes.row - high);
+        let max_y = (code.row_count() as f32 * sizes.row - high).max(0.0);
+        offset[1] = if center { (top - high * 0.35).clamp(0.0, max_y) } else { offset[1].min(top).max(top + sizes.row - high) };
         offset[0] = offset[0].min(x - sizes.text).max(x + 2.0 * sizes.column - wide).max(0.0);
         match offset == [0.0; 2] {
             true => self.scrolls.remove(&id),
@@ -2593,7 +2869,10 @@ impl Ui {
         code.cursor_rect = Rect::EMPTY;
         let caret = state.focused && self.window_focused && self.blink(code.moved);
         let rows = self.rows(code.row_count(), sizes.row);
+        code.top_visible_line = code.line_at(rows.start);
         let line = code.line_of(code.sels[0].cursor);
+        let vis_end = code.line_at(rows.end.saturating_sub(1));
+        code.active_guide = code.show_indent_guides.then(|| code.active_indent_guide(line, code.top_visible_line, vis_end)).flatten();
         let paired = if state.focused { code.paired() } else { None };
         for row in rows {
             self.code_row(code, row, line, [state.focused, caret], paired, sizes, state.rect);
@@ -2621,8 +2900,9 @@ impl Ui {
             let right = if range.end > to { self.code_x_at(code, ctx, to, false) + if ends { sizes.column } else { 0.0 } } else { self.code_x_at(code, ctx, range.end, false) };
             self.code_mark(left, right - left, sizes, picked, false);
         }
+        let show_matches = code.finding.open || code.finding.external_highlight;
         let mut found = from;
-        while let Some(range) = code.finding.open.then(|| code.next_match(found, to)).flatten() {
+        while let Some(range) = show_matches.then(|| code.next_match(found, to)).flatten() {
             let (left, right) = (self.code_x_at(code, ctx, range.start, true), self.code_x_at(code, ctx, range.end, false));
             self.code_mark(left, right - left, sizes, t.amber.with_alpha(0.3), false);
             found = range.end.max(range.start + 1);
@@ -2630,6 +2910,10 @@ impl Ui {
         for at in paired.into_iter().flatten().filter(|at| (from..to).contains(at)) {
             let left = self.code_x_at(code, ctx, at, true);
             self.code_mark(left, sizes.column, sizes, t.text_dim, true);
+        }
+        let first_row = from == code.rope.line_to_byte(this);
+        if code.show_indent_guides && first_row {
+            self.code_indent_guides(code, this, sizes);
         }
         self.code_letters(code, ctx);
         if inline {
@@ -2649,8 +2933,27 @@ impl Ui {
                 _ => _ = self.el().size(1.0, sizes.line).fill(if blinks { t.text } else { Color::NONE }).place((Align::Start, Align::Center)).offset(x, 0.0).show(),
             }
         }
-        self.code_numbers(code, this, from == code.rope.line_to_byte(this), line, sizes);
+        self.code_numbers(code, this, first_row, line, sizes);
         self.close();
+    }
+
+    /// Paints crisp 1px vertical indent guides at each `tab_width` stop strictly below `line`'s
+    /// visual indentation (skipping column 0).
+    fn code_indent_guides(&mut self, code: &CodeEditor, line: usize, sizes: Sizes) {
+        let tab = code.tab_width.max(1) as u32;
+        let indent = code.indent_for_guides(line).min(tab.saturating_mul(64));
+        if indent <= tab {
+            return;
+        }
+        let t = self.theme;
+        let dim = t.line.with_alpha(0.6);
+        let active_col = code.active_guide.filter(|&(_, s, e)| (s..=e).contains(&line)).map(|(col, _, _)| col);
+        let mut col = tab;
+        while col < indent {
+            let color = if active_col == Some(col) { t.line_strong } else { dim };
+            self.el().size(1.0, sizes.row).fill(color).offset(sizes.text + col as f32 * sizes.column, 0.0).show();
+            col += tab;
+        }
     }
 
     /// Draws the primary caret box and returns its window-coordinate rectangle (falling back to
@@ -2832,33 +3135,41 @@ impl Ui {
         }
     }
 
-    /// Updates `code.hovered_diag` and `code.hovered_diag_rect` from the pointer position.
-    fn update_hovered_diagnostic(&mut self, code: &mut CodeEditor, state: &Response, sizes: Sizes) {
-        if code.diagnostics.is_empty() {
-            code.hovered_diag = None;
+    /// Updates `code.hovered_byte`, `code.hovered_diag`, and `code.hovered_diag_rect` from the
+    /// pointer position.
+    fn update_code_hover(&mut self, code: &mut CodeEditor, state: &Response, sizes: Sizes) {
+        let scroller = self.visible_boxes.scrollers.iter().find(|scroller| scroller.id == state.id).map(|scroller| scroller.rect);
+        let (Some(whole), Some(p)) = (scroller, self.input.pointer.filter(|_| state.hovered)) else {
+            (code.hovered_byte, code.hovered_diag) = (None, None);
+            return;
+        };
+        if p.x - whole.x < sizes.numbers {
+            (code.hovered_byte, code.hovered_diag) = (None, None);
             return;
         }
-        let Some(whole) = self.visible_boxes.scrollers.iter().find(|scroller| scroller.id == state.id).map(|scroller| scroller.rect) else {
-            code.hovered_diag = None;
-            return;
-        };
-        let Some(p) = self.input.pointer.filter(|p| state.hovered && p.x - whole.x >= sizes.numbers) else {
-            code.hovered_diag = None;
-            return;
-        };
         code.tops();
         let offset = self.scrolls.get(&state.id).copied().unwrap_or_default();
         let row_f = (p.y - whole.y + offset[1]) / sizes.row;
         if row_f < 0.0 || row_f as usize >= code.row_count() {
-            code.hovered_diag = None;
+            (code.hovered_byte, code.hovered_diag) = (None, None);
             return;
         }
         let row = row_f as usize;
+        let rel_x = p.x - whole.x + offset[0] - sizes.text;
+        code.hovered_byte = Some(self.code_at_x(code, row, rel_x, sizes));
+        self.update_hovered_diagnostic(code, (whole, offset), (row, rel_x), sizes);
+    }
+
+    /// Updates `code.hovered_diag` and `code.hovered_diag_rect` for a pointer over `row` at `rel_x`.
+    fn update_hovered_diagnostic(&mut self, code: &mut CodeEditor, (whole, offset): (Rect, [f32; 2]), (row, rel_x): (usize, f32), sizes: Sizes) {
+        if code.diagnostics.is_empty() {
+            code.hovered_diag = None;
+            return;
+        }
         let (line, from, to, start) = code.row_span(row);
         let ends = to == code.line_ends(line).1;
         let inline = !code.hints_on(line).is_empty() || code.ghost_on(line);
         let ctx = RowCtx { line, from, to, ends, start, sizes, inline };
-        let rel_x = p.x - whole.x + offset[0] - sizes.text;
         let mut found = None;
         for idx in code.diag_range(line) {
             let span = [code.diagnostics[idx].start, code.diagnostics[idx].end];
@@ -3889,5 +4200,197 @@ mod tests {
             tokens(&Syntax::RUST, "FN LET fn let"),
             [("FN", TokenKind::Type), (" ", TokenKind::Plain), ("LET", TokenKind::Type), (" ", TokenKind::Plain), ("fn", TokenKind::Keyword), (" ", TokenKind::Plain), ("let", TokenKind::Keyword)]
         );
+    }
+
+    #[test]
+    fn public_multi_cursor_and_next_occurrence_api() {
+        let mut code = CodeEditor::new("foo bar\nfoo baz\nfoo qux", &Syntax::PLAIN);
+        assert_eq!(code.cursor_count(), 1);
+        assert_eq!(code.selections(), vec![0..0]);
+
+        // Above from row 0 does not add a bogus cursor on the same row.
+        assert!(!code.add_cursor_above());
+        assert_eq!(code.cursor_count(), 1);
+
+        // Below adds cursors on row 1 and row 2, then stops at the bottom row.
+        assert!(code.add_cursor_below());
+        assert!(code.add_cursor_below());
+        assert!(!code.add_cursor_below());
+        assert_eq!(code.cursor_count(), 3);
+        assert_eq!(code.selections(), vec![0..0, 8..8, 16..16]);
+
+        // Clearing extra cursors keeps only the primary cursor.
+        code.clear_extra_cursors();
+        assert_eq!(code.cursor_count(), 1);
+        assert_eq!(code.selections(), vec![0..0]);
+
+        // From row 2, add_cursor_above adds row 1 and row 0.
+        code.set_cursor(18); // "fo|o qux"
+        assert!(code.add_cursor_above());
+        assert!(code.add_cursor_above());
+        assert!(!code.add_cursor_above());
+        assert_eq!(code.cursor_count(), 3);
+        code.clear_extra_cursors();
+
+        // add_next_occurrence selects word under cursor first, then each next occurrence (wrapping), then returns false.
+        code.set_cursor(9); // inside second "foo" (8..11)
+        assert!(code.add_next_occurrence());
+        assert_eq!(code.selections(), vec![8..11]);
+        assert!(code.add_next_occurrence());
+        assert_eq!(code.selections(), vec![8..11, 16..19]);
+        assert!(code.add_next_occurrence());
+        assert_eq!(code.selections(), vec![8..11, 16..19, 0..3]);
+        assert!(!code.add_next_occurrence(), "no remaining unselected occurrences");
+
+        // Typing replaces all three occurrences simultaneously.
+        code.put("cat", true);
+        assert_eq!(code.text(), "cat bar\ncat baz\ncat qux");
+        code.clear_extra_cursors();
+
+        // Native Ctrl+D behaves identically.
+        code.set_cursor(1);
+        keys(&mut code, &[(Key::Char('d'), CTRL), (Key::Char('d'), CTRL)]);
+        assert_eq!(code.selections(), vec![0..3, 8..11]);
+    }
+
+    #[test]
+    fn public_code_folding_api_shrinks_row_count() {
+        let sample = "fn a() {\n    if true {\n        x();\n    }\n    y();\n}\nfn b() {\n    z();\n}\n";
+        let mut code = CodeEditor::new(sample, &Syntax::RUST);
+        code.tops();
+        let full_rows = code.row_count();
+        assert_eq!(full_rows, 10);
+        assert_eq!(code.folded_count(), 0);
+        assert!(!code.is_folded(0));
+
+        // Toggle fold on line 0 shrinks row count and sets is_folded(0).
+        assert!(code.toggle_fold(0));
+        code.tops();
+        assert!(code.is_folded(0));
+        assert_eq!(code.folded_count(), 1);
+        assert!(code.row_count() < full_rows, "folding line 0 must reduce row_count ({} < {full_rows})", code.row_count());
+
+        // Non-foldable line returns false.
+        assert!(!code.toggle_fold(5));
+        assert!(!code.toggle_fold(999));
+
+        // Unfolding restores full row count.
+        assert!(code.toggle_fold(0));
+        code.tops();
+        assert_eq!(code.folded_count(), 0);
+        assert_eq!(code.row_count(), full_rows);
+
+        // toggle_fold_at_cursor from inside nested `if` folds the innermost enclosing block (line 1).
+        code.set_cursor(code.line_col_to_byte(2, 8));
+        assert!(code.toggle_fold_at_cursor());
+        assert!(code.is_folded(1));
+        assert!(!code.is_folded(0));
+        // Calling again on the standing header line unfolds line 1.
+        assert!(code.toggle_fold_at_cursor());
+        assert!(!code.is_folded(1));
+
+        // fold_all folds all top-level blocks without nesting inside already-folded spans.
+        code.fold_all();
+        code.tops();
+        assert_eq!(code.folded_count(), 2);
+        assert!(code.is_folded(0));
+        assert!(!code.is_folded(1));
+        assert!(code.is_folded(6));
+        assert!(code.row_count() < full_rows);
+
+        // unfold_all clears every fold and restores full row count.
+        code.unfold_all();
+        code.tops();
+        assert_eq!(code.folded_count(), 0);
+        assert_eq!(code.row_count(), full_rows);
+    }
+
+    #[test]
+    fn first_frame_centered_reveal_scrolls_and_keeps_selection() {
+        let many: String = (1..=200).map(|i| format!("    let line_{i} = {i};\n")).collect();
+        let mut code = CodeEditor::new(many, &Syntax::RUST);
+        code.go_to_line_centered(120);
+        let mut ui = Ui::new(Box::new(crate::text::BuiltInFont), Box::new(LocalClipboard::default()));
+        ui.resize(crate::geom::Size { w: 480.0, h: 240.0 }, 1.0);
+        // Single first frame must settle reveal without dropping it or losing cursor position.
+        ui.run(&mut |ui| _ = ui.code_editor(&mut code, "Source"));
+        assert_eq!(code.cursor(), (120, 5));
+        let r = code.cursor_rect();
+        assert!(!r.is_empty(), "first-frame go_to_line_centered must yield a visible cursor_rect");
+        assert!(r.y > 40.0 && r.y < 140.0, "centered cursor should sit near top 35% of 240px viewport, got y={}", r.y);
+        assert!(code.top_visible_line() > 100 && code.top_visible_line() < 120, "top_visible_line={}", code.top_visible_line());
+
+        // reveal_centered preserves a multi-character selection across the jump.
+        let line180 = code.line_col_to_byte(179, 4);
+        code.set_selection(line180, line180 + 3);
+        code.reveal_centered();
+        ui.run(&mut |ui| _ = ui.code_editor(&mut code, "Source"));
+        assert_eq!(code.selected_text().as_ref(), "let");
+        assert!(!code.cursor_rect().is_empty());
+        assert!(code.top_visible_line() > 160 && code.top_visible_line() < 180);
+    }
+
+    #[test]
+    fn indent_guides_hover_gutter_click_external_highlight_and_suppress_menu() {
+        let sample = "fn main() {\n    if ok {\n        work();\n\n        more();\n    }\n}\n";
+        let mut code = CodeEditor::new(sample, &Syntax::RUST);
+        let mut w = Headless::new();
+        w.settle(&mut code);
+        let baseline = w.screen.pixels.clone();
+        assert!(code.gutter_width() > 20.0);
+        assert_eq!(code.top_visible_line(), 0);
+        assert_eq!(code.hovered_byte(), None);
+        assert_eq!(code.take_gutter_click(), None);
+
+        // Enabling show_indent_guides paints vertical hairlines (including blank line inheritance) with partial-redraw parity.
+        code.show_indent_guides = true;
+        code.set_cursor(code.line_col_to_byte(2, 8));
+        w.run(&mut code);
+        assert_ne!(w.screen.pixels, baseline, "indent guides must render visibly when enabled");
+        code.show_indent_guides = false;
+        code.set_cursor(0);
+        w.run(&mut code);
+        assert_eq!(w.screen.pixels, baseline, "disabling indent guides restores exact baseline pixels");
+
+        // External highlight query highlights matches without opening the built-in find bar.
+        code.set_highlight_query("work", true, true);
+        w.run(&mut code);
+        assert!(!code.finding.open, "external highlight must not open the built-in find bar");
+        assert_ne!(w.screen.pixels, baseline, "external highlight query must paint match boxes");
+        code.clear_highlight_query();
+        w.run(&mut code);
+        assert_eq!(w.screen.pixels, baseline);
+
+        // hovered_byte maps pointer over text area to exact byte offset and None over gutter.
+        let sizes = w.ui.code_sizes(&code);
+        w.event(crate::event::Event::Move(crate::geom::pt(1.0 + sizes.text + 3.0 * sizes.column, 1.0 + sizes.row * 0.5)), &mut code);
+        assert_eq!(code.hovered_byte(), Some(3), "hovering column 3 on line 0 ('m' in main) returns byte 3");
+        w.event(crate::event::Event::Move(crate::geom::pt(8.0, 1.0 + sizes.row * 0.5)), &mut code);
+        assert_eq!(code.hovered_byte(), None, "hovering over the gutter returns None");
+
+        // Clicking left breakpoint margin (< 16px) records clicked_gutter without wiping selection.
+        code.set_selection(3, 7); // "main"
+        w.run(&mut code);
+        w.click(crate::geom::pt(8.0, 1.0 + sizes.row * 2.5), &mut code);
+        assert_eq!(code.take_gutter_click(), Some(2));
+        assert_eq!(code.take_gutter_click(), None);
+        assert_eq!(code.selection(), 3..7, "breakpoint margin click must not wipe selection");
+
+        // Clicking the fold chevron on foldable line 0 toggles fold without recording a gutter click.
+        w.click(crate::geom::pt(1.0 + code.gutter_width() - 6.0, 1.0 + sizes.row * 0.5), &mut code);
+        assert!(code.is_folded(0));
+        assert_eq!(code.take_gutter_click(), None);
+        code.unfold_all();
+        w.run(&mut code);
+
+        // suppress_context_menu prevents the built-in edit context menu on right-click.
+        code.suppress_context_menu = true;
+        w.run(&mut code);
+        let before_rc = w.screen.pixels.clone();
+        let text_pt = crate::geom::pt(1.0 + sizes.text + 2.0 * sizes.column, 1.0 + sizes.row * 0.5);
+        for ev in [crate::event::Event::Move(text_pt), crate::event::Event::Press(crate::event::Button::Right, NONE), crate::event::Event::Release(crate::event::Button::Right)] {
+            w.event(ev, &mut code);
+        }
+        assert_eq!(w.screen.pixels, before_rc, "suppress_context_menu must prevent built-in context menu");
     }
 }

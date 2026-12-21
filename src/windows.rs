@@ -2823,6 +2823,9 @@ impl State {
             let opening = self.ui.window_opening(id).unwrap_or_default();
             let owner = if matches!(opening.kind, WindowKind::Tool | WindowKind::Dialog) { self.windows[0].hwnd } else { 0 };
             let Some(window) = Open::make(title, size, opening, false, self.place_for(size, opening), id, owner) else { continue };
+            if opening.frameless {
+                style_frameless_frame(window.hwnd, true);
+            }
             // SAFETY: the window finds the state by the same pointer the first one does.
             unsafe { SetWindowLongPtrW(window.hwnd, -21, state) };
             self.windows.push(window);
@@ -4479,6 +4482,9 @@ pub(crate) fn open(window: Window, app: Box<dyn FnMut(&mut Ui)>) -> HANDLE {
         let Some(mut first) = Open::make(window.title, size, opening, window.transparent, place_on(&found, asked, size, looks), 0, 0) else { return 0 };
         let hwnd = first.hwnd;
         let backdrop = !window.transparent && apply_backdrop(hwnd, window.backdrop);
+        if window.frameless && !window.transparent {
+            style_frameless_frame(hwnd, !backdrop);
+        }
         if window.transparent {
             first.transparent = Some(Box::new(SeeThrough::new()));
         }
@@ -4542,6 +4548,22 @@ fn apply_backdrop(hwnd: HANDLE, backdrop: crate::platform::Backdrop) -> bool {
             return false;
         }
         DwmExtendFrameIntoClientArea(hwnd, &raw const margins) >= 0
+    }
+}
+
+/// Gives an opaque frameless window native Windows 11 rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE`
+/// = 33, `DWMWCP_ROUND` = 2; safely ignored on Windows 10) and, when `shadow` is set (no full-window
+/// DWM backdrop), a 1px bottom frame margin so Windows 10 and 11 draw the native DWM drop shadow.
+#[cold]
+fn style_frameless_frame(hwnd: HANDLE, shadow: bool) {
+    let round: i32 = 2;
+    let margins = [0i32, 0, 0, 1];
+    // SAFETY: `hwnd` is alive and `round`/`margins` outlive the calls.
+    unsafe {
+        DwmSetWindowAttribute(hwnd, 33, (&raw const round).cast(), 4);
+        if shadow {
+            DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
+        }
     }
 }
 
