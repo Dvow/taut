@@ -203,6 +203,10 @@ pub(crate) struct Shown {
     picture: Com,
     /// Width and height in pixels of both.
     size: [i32; 2],
+    /// Whether the next `Present1` must be a full present (`DirtyRectsCount = 0`), required by
+    /// DXGI flip-model swap chains after creation or `ResizeBuffers` (`DXGI_ERROR_INVALID_CALL`
+    /// otherwise).
+    full_present: bool,
     /// The view the GPU draws into the texture through, where its device draws (null if not).
     #[cfg(feature = "gpu-draw")]
     target: Com,
@@ -223,6 +227,7 @@ impl Shown {
             chain: null_mut(),
             picture: null_mut(),
             size: [0; 2],
+            full_present: true,
             #[cfg(feature = "gpu-draw")]
             target: null_mut(),
             #[cfg(feature = "hdr")]
@@ -284,6 +289,7 @@ impl Shown {
             self.target = crate::gpu_draw_windows::Pipeline::target(device.device, self.picture);
         }
         self.size = size;
+        self.full_present = true;
         Some(true)
     }
 
@@ -322,8 +328,9 @@ impl Shown {
         if !self.go_hdr(device) {
             return false;
         }
-        let dirty = inside(dirty, self.size);
-        let (changed, mut back) = (Changed { count: dirty.len() as u32, rects: dirty.as_ptr(), scroll: null(), offset: null() }, null_mut());
+        let dirty = if self.full_present { &[] } else { inside(dirty, self.size) };
+        let rects = if dirty.is_empty() { null() } else { dirty.as_ptr() };
+        let (changed, mut back) = (Changed { count: dirty.len() as u32, rects, scroll: null(), offset: null() }, null_mut());
         // SAFETY: the swap chain's GetBuffer (9) gives its back buffer, released after the
         // context's CopyResource (47) between textures of one size and format; Present1 (22),
         // in step with the screen (1), with rectangles inside the buffer.
@@ -343,7 +350,12 @@ impl Shown {
             release(back);
             function::<unsafe extern "system" fn(Com, u32, u32, *const Changed) -> i32>(self.chain, 22)(self.chain, 1, 0, &changed)
         };
-        presented >= 0
+        if presented >= 0 {
+            self.full_present = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Puts the swap chain in scRGB where the window is lit on an HDR screen, its pass made first,
@@ -353,7 +365,12 @@ impl Shown {
         if self.hdr.wanted() && self.pass.is_none() {
             self.pass = Some(crate::hdr_windows::Pass11::new(device.device));
         }
-        self.hdr.switch(self.chain, self.size, self.pass.as_ref().is_some_and(Option::is_some))
+        let was = self.hdr.on;
+        let ok = self.hdr.switch(self.chain, self.size, self.pass.as_ref().is_some_and(Option::is_some));
+        if ok && self.hdr.on != was {
+            self.full_present = true;
+        }
+        ok
     }
 
     /// Draws the texture into `back` in scRGB, where the swap chain is. Says whether it did: if

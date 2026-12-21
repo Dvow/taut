@@ -3,6 +3,26 @@
 Changes an app can notice, newest first. Before 1.0, a new minor version (0.1 → 0.2) may need
 code changes; a new patch version (0.1.0 → 0.1.1) never does.
 
+## 0.9.6 (2026-12-21)
+
+- **Windows frameless minimize placement & size fix (`src/windows.rs`, `src/platform.rs`):**
+  - Guarded `State::fit` and `State::moved` with `IsIconic(hwnd)` so minimizing a `frameless: true`
+    window (whose `WM_NCCALCSIZE` claims the full `160×28` minimized frame at `-32000, -32000` as
+    client area) no longer overwrites `Ui::window_placement()` with `(-32000, -32000, 160, 28)` or
+    resizes the UI and swap chain to `160×28`.
+  - Hardened [`Window::with_placement`](crate::Window::with_placement) to ignore stale minimized
+    sentinel coordinates (`<= -31000`) and clamp persisted dimensions to at least
+    `min_width` × `min_height`, so apps automatically recover from previously saved corrupt
+    placements.
+- **Windows DXGI `Present1` full-present & blank-surface race fix (`src/gpu_d3d11.rs`, `src/gpu_d3d12.rs`, `src/windows.rs`):**
+  - Tracked `full_present` across swap-chain creation, `ResizeBuffers`, and HDR mode switches on
+    Direct3D 11 and Direct3D 12 (passing `DirtyRectsCount = 0` and `pDirtyRects = NULL`), fixing
+    silent `DXGI_ERROR_INVALID_CALL` (`0x887A0001`) failures when a partial dirty rect arrived
+    before a full present.
+  - Tracked `needs_whole` on GPU-backed windows so freshly created or resized backings always draw
+    and present the full client area before any partial `WM_DRAW` or clipped `WM_PAINT` update can
+    leave unrendered black regions around newly hovered controls.
+
 ## 0.9.5 (2026-12-21)
 
 - **`CodeEditor` native multi-cursor, code folding, indent guides, centered reveal & IDE helpers:**

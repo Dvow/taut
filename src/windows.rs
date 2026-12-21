@@ -1826,6 +1826,10 @@ struct Open {
     /// while another thread of the program painted, and then sends no paint.)
     #[cfg(feature = "gpu")]
     undrawn: Vec<RECT>,
+    /// True after a GPU surface is freshly created or resized (its backing texture is blank),
+    /// ensuring the entire client area is drawn and presented whole before any partial update.
+    #[cfg(feature = "gpu")]
+    needs_whole: bool,
 }
 
 /// The full picture of a see-through (layered) window, which Windows shows it from: not drawn
@@ -2281,6 +2285,8 @@ impl Open {
                 cloaked: false,
                 #[cfg(feature = "gpu")]
                 undrawn: Vec::new(),
+                #[cfg(feature = "gpu")]
+                needs_whole: false,
             };
             made.frame(true); // themes are dark until an app says otherwise
             Some(made)
@@ -2994,6 +3000,19 @@ impl State {
         let dc = unsafe { BeginPaint(hwnd, &mut ps) };
         #[cfg(feature = "gpu")]
         let dc = if self.windows[at].shown.is_some() { 0 } else { dc };
+        #[cfg(feature = "gpu")]
+        if dc == 0 && std::mem::take(&mut self.windows[at].needs_whole) {
+            let all = RECT { left: 0, top: 0, right: self.windows[at].wide, bottom: self.windows[at].high };
+            self.windows[at].undrawn.clear();
+            if all.right > 0 && all.bottom > 0 {
+                self.draw(at, 0, all);
+                self.present(at, &[]);
+            }
+            // SAFETY: ends the paint begun above.
+            unsafe { EndPaint(hwnd, &ps) };
+            self.uncloak(at);
+            return;
+        }
         let parts = stale.parts.get(..stale.header[2] as usize).filter(|parts| !parts.is_empty()).unwrap_or(std::slice::from_ref(&ps.paint));
         parts.iter().for_each(|part| self.draw(at, dc, *part));
         #[cfg(feature = "gpu")]
@@ -3042,12 +3061,14 @@ impl State {
 
     /// Takes in window `at`'s client size and screen place and tells its interface. Says
     /// whether any of it was news. (Nothing for a minimized window: it has no size and keeps
-    /// its old one.)
+    /// its old one. A frameless window still reports a `160x28` client rect at `-32000,-32000`
+    /// while minimized because `WM_NCCALCSIZE` makes all of it client, so `IsIconic` is checked
+    /// explicitly.)
     fn fit(&mut self, at: usize) -> Option<bool> {
         let (hwnd, mut area) = (self.windows[at].hwnd, RECT::default());
         // SAFETY: plain queries about a live window.
-        let (_, corner, zoomed) = unsafe { (GetClientRect(hwnd, &mut area), corner_of(hwnd), IsZoomed(hwnd) != 0) };
-        if area.right <= 0 || area.bottom <= 0 {
+        let (_, corner, zoomed, iconic) = unsafe { (GetClientRect(hwnd, &mut area), corner_of(hwnd), IsZoomed(hwnd) != 0, IsIconic(hwnd) != 0) };
+        if iconic || area.right <= 0 || area.bottom <= 0 {
             return None;
         }
         (self.windows[at].wide, self.windows[at].high) = (area.right, area.bottom);
@@ -3186,7 +3207,10 @@ impl State {
     }
     /// Window `at` moved: its interface is told and runs, so its app hears.
     fn moved(&mut self, at: usize) {
-        // SAFETY: `MONITOR_DEFAULTTONEAREST` (2) returns the monitor the live window is mostly on.
+        // SAFETY: plain queries about a live window (`MONITOR_DEFAULTTONEAREST` = 2).
+        if unsafe { IsIconic(self.windows[at].hwnd) } != 0 {
+            return;
+        }
         let screen = unsafe { MonitorFromWindow(self.windows[at].hwnd, 2) };
         if std::mem::replace(&mut self.windows[at].monitor, screen) != screen {
             let hz = screen_refresh_hz(screen);
@@ -3273,6 +3297,10 @@ impl State {
         if cloak && shown.is_some() {
             self.cloak(at);
         }
+        if shown.is_some() {
+            self.windows[at].needs_whole = true;
+            self.windows[at].undrawn.clear();
+        }
         self.windows[at].shown = shown;
         self.in_window(at, |ui, _| ui.renderer = renderer);
     }
@@ -3282,9 +3310,17 @@ impl State {
     /// device asks for. (More than eight: the rectangle around them, as a paint.)
     fn draw_undrawn(&mut self, at: usize) {
         let (wide, high) = (self.windows[at].wide, self.windows[at].high);
+        if self.windows[at].shown.is_none() || wide <= 0 || high <= 0 {
+            self.windows[at].undrawn.clear();
+            return;
+        }
+        if self.windows[at].needs_whole {
+            self.draw_whole(at);
+            return;
+        }
         let inside = |part: RECT| RECT { left: part.left.max(0), top: part.top.max(0), right: part.right.min(wide), bottom: part.bottom.min(high) };
         let mut parts: Vec<RECT> = std::mem::take(&mut self.windows[at].undrawn).into_iter().map(inside).filter(|part| part.left < part.right && part.top < part.bottom).collect();
-        if parts.is_empty() || self.windows[at].shown.is_none() {
+        if parts.is_empty() {
             return;
         }
         if parts.len() > 8 {
@@ -3302,12 +3338,17 @@ impl State {
 
     /// Draws all of window `at` into its texture and presents it, now.
     fn draw_whole(&mut self, at: usize) {
-        let (window, widest) = (&self.windows[at], self.windows.iter().map(|window| window.wide).max().unwrap_or(0));
-        let all = RECT { left: 0, top: 0, right: window.wide, bottom: window.high };
-        if window.shown.is_some() {
+        let widest = self.windows.iter().map(|window| window.wide).max().unwrap_or(0);
+        let window = &mut self.windows[at];
+        let (hwnd, all) = (window.hwnd, RECT { left: 0, top: 0, right: window.wide, bottom: window.high });
+        if window.shown.is_some() && all.right > 0 && all.bottom > 0 {
+            window.needs_whole = false;
+            window.undrawn.clear();
+            // SAFETY: the window is alive; the whole client is drawn and presented now.
+            unsafe { ValidateRect(hwnd, &all) };
             self.strip.fit(widest);
             self.draw(at, 0, all);
-            self.present(at, &[all]);
+            self.present(at, &[]);
             self.uncloak(at);
         }
     }
@@ -3336,7 +3377,11 @@ impl State {
         let Some(shown) = &mut window.shown else { return };
         match shown.fit(device, [window.wide, window.high]) {
             // SAFETY: the window is alive.
-            Some(true) => _ = unsafe { InvalidateRect(window.hwnd, std::ptr::null(), 0) },
+            Some(true) => {
+                window.needs_whole = true;
+                window.undrawn.clear();
+                _ = unsafe { InvalidateRect(window.hwnd, std::ptr::null(), 0) };
+            }
             Some(false) => {}
             None => self.lost(),
         }
@@ -7531,11 +7576,15 @@ RadioButton [Two] picked: True";
         let (there, small, within, on_strip) = (WindowPlacement { position: (120, 90), width: 400.0, height: 240.0, maximized: false }, outside(hwnd), inside_on_screen(hwnd), pt(200.0, 15.0));
         assert_eq!((ui().window_placement(), stands(), bare, lies_at(hwnd, on_strip)), (Some(there), (false, false, false, false), within == small, 2));
 
-        // Minimized by its app, it is, and its interface knows; it comes back as it was.
+        // Minimized by its app, it is, and its interface knows; its normal placement and size stay
+        // intact (even on frameless windows where `GetClientRect` reports `160x28` at `-32000,-32000`),
+        // and it comes back as it was.
         asks(&|app| app.minimize = true);
         assert!(iconic() && ui().window_minimized());
+        assert_eq!(ui().window_placement(), Some(there));
+        assert_eq!(ui().size(), Size { w: 400.0, h: 240.0 });
         asks(&|app| app.forward = true);
-        assert!(!iconic() && !ui().window_minimized() && outside(hwnd) == small);
+        assert!(!iconic() && !ui().window_minimized() && outside(hwnd) == small && ui().window_placement() == Some(there));
 
         // Asked to maximize, it does, and says so with its restore place. A frameless window is
         // then placed so its missing frame lies past the screen's edges: its client is the work

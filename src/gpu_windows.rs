@@ -1177,4 +1177,31 @@ pub(crate) mod tests {
         unsafe { DestroyWindow(hwnd) };
         fake(Faked::default());
     }
+
+    #[test]
+    fn partial_present_after_creation_and_resize_uses_full_present_without_dxgi_error() {
+        fake(Faked { software: true, keep: true, ..Faked::default() });
+        for path in [Renderer::Direct3D11, Renderer::Direct3D12] {
+            let Some(mut device) = Device::gpu(path, false) else { continue };
+            let hwnd = open(Window { renderer: Renderer::Cpu, position: Some((-30_000, -30_000)), width: 200.0, height: 150.0, ..Window::default() }, Box::new(|_| {}));
+            let mut shown = Shown::new(&mut device, hwnd, [200, 150]).expect("WARP shown");
+            let partial = [RECT { left: 10, top: 10, right: 60, bottom: 40 }];
+            // First Present1 after CreateSwapChainForHwnd must promote partial dirty rects to full
+            // (`DirtyRectsCount = 0`) rather than failing with `DXGI_ERROR_INVALID_CALL`.
+            assert!(shown.present(&device, &partial), "{path:?}: first present with partial rect must succeed");
+            assert!(last_presented(hwnd).2.is_empty(), "{path:?}: first present must use full present");
+            // Subsequent partial present passes the dirty rect through unchanged.
+            assert!(shown.present(&device, &partial), "{path:?}: second partial present must succeed");
+            assert_eq!(last_presented(hwnd).2, partial, "{path:?}: second present should preserve dirty rect");
+            // After ResizeBuffers (`fit`), the next Present1 must again promote partial to full.
+            assert_eq!(shown.fit(&mut device, [240, 180]), Some(true));
+            assert!(shown.present(&device, &partial), "{path:?}: first present after ResizeBuffers must succeed");
+            assert!(last_presented(hwnd).2.is_empty(), "{path:?}: present after ResizeBuffers must use full present");
+            device.idle();
+            drop(shown);
+            drop(device);
+            unsafe { DestroyWindow(hwnd) };
+        }
+        fake(Faked::default());
+    }
 }

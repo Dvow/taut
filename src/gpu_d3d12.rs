@@ -481,6 +481,9 @@ pub(crate) struct Shown {
     waiting: Vec<Waiting>,
     /// Width and height in pixels of the swap chain and the texture.
     size: [i32; 2],
+    /// Whether the next `Present1` must be a full present (`DirtyRectsCount = 0`), required by
+    /// DXGI flip-model swap chains after creation or `ResizeBuffers`.
+    full_present: bool,
     /// Its HDR, and the pass to scRGB once tried (see `hdr_windows`).
     #[cfg(feature = "hdr")]
     pub(crate) hdr: crate::hdr_windows::Hdr,
@@ -504,6 +507,7 @@ impl Shown {
             upload_fence: 0,
             waiting: Vec::new(),
             size: [0; 2],
+            full_present: true,
             #[cfg(feature = "hdr")]
             hdr: Default::default(),
             #[cfg(feature = "hdr")]
@@ -552,6 +556,7 @@ impl Shown {
         self.room = (size[0] as usize * 4).next_multiple_of(ROW_ALIGNMENT) * size[1] as usize + 2 * ROW_ALIGNMENT;
         (self.upload, self.written) = buffer(device.device, UPLOAD_HEAP, self.room, GENERIC_READ)?;
         self.size = size;
+        self.full_present = true;
         Some(true)
     }
 
@@ -644,8 +649,9 @@ impl Shown {
         if !self.go_hdr(device) {
             return false;
         }
-        let (dirty, mut back) = (inside(dirty, self.size), null_mut());
-        let changed = Changed { count: dirty.len() as u32, rects: dirty.as_ptr(), scroll: null(), offset: null() };
+        let (dirty, mut back) = (if self.full_present { &[] } else { inside(dirty, self.size) }, null_mut());
+        let rects = if dirty.is_empty() { null() } else { dirty.as_ptr() };
+        let changed = Changed { count: dirty.len() as u32, rects, scroll: null(), offset: null() };
         // SAFETY: the swap chain's GetCurrentBackBufferIndex (36) and GetBuffer (9).
         unsafe {
             let index = function::<unsafe extern "system" fn(Com) -> u32>(self.chain, 36)(self.chain);
@@ -695,6 +701,9 @@ impl Shown {
         kept.read();
         #[cfg(feature = "hdr")]
         self.lit_ran(pass);
+        if presented >= 0 {
+            self.full_present = false;
+        }
         taken && presented >= 0 && done
     }
 
@@ -705,10 +714,15 @@ impl Shown {
         if self.hdr.wanted() && self.pass.is_none() {
             self.pass = Some(crate::hdr_windows::Pass12::new(device.device));
         }
-        if self.hdr.wanted() != self.hdr.on {
+        let was = self.hdr.on;
+        if self.hdr.wanted() != was {
             device.wait();
         }
-        self.hdr.switch(self.chain, self.size, self.pass.as_ref().is_some_and(Option::is_some))
+        let ok = self.hdr.switch(self.chain, self.size, self.pass.as_ref().is_some_and(Option::is_some));
+        if ok && self.hdr.on != was {
+            self.full_present = true;
+        }
+        ok
     }
 
     /// The pass to scRGB, its gains ready, taken out while the frame is recorded: where the swap

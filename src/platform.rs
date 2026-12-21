@@ -219,7 +219,13 @@ impl Window<'_> {
     /// it was (if anything): what an app keeps on closing and opens with next time.
     pub fn with_placement(self, place: Option<WindowPlacement>) -> Self {
         let Some(WindowPlacement { position: at, width, height, maximized }) = place else { return self };
-        Window { position: Some(at), width, height, maximized, ..self }
+        let sane_size = width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0;
+        // Ignore stale Win32 minimized sentinel placements (`-32000, -32000`, `160x28`).
+        let minimized_sentinel = at.0 <= -31_000 && at.1 <= -31_000;
+        let width = if sane_size && !minimized_sentinel { width.max(self.min_width) } else { self.width };
+        let height = if sane_size && !minimized_sentinel { height.max(self.min_height) } else { self.height };
+        let position = if minimized_sentinel { self.position } else { Some(at) };
+        Window { position, width, height, maximized, ..self }
     }
 }
 
@@ -495,3 +501,29 @@ pub use crate::windows::{SystemText, Waker, run};
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
 #[cfg_attr(docsrs, doc(auto_cfg = false))]
 pub use crate::x11::{SystemText, Waker};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_placement_guards_minimized_sentinel_and_clamps_to_min_size() {
+        let base = || Window { title: "App", width: 1360.0, height: 860.0, min_width: 720.0, min_height: 480.0, ..Default::default() };
+
+        // Corrupted Win32 minimized sentinel (`-32000, -32000`, `160x28`) falls back to defaults.
+        let from_min = base().with_placement(Some(WindowPlacement { position: (-32_000, -32_000), width: 160.0, height: 28.0, maximized: false }));
+        assert_eq!((from_min.position, from_min.width, from_min.height, from_min.maximized), (None, 1360.0, 860.0, false));
+
+        // Too-small saved dimensions clamp cleanly to `min_width` / `min_height`.
+        let tiny = base().with_placement(Some(WindowPlacement { position: (200, 120), width: 160.0, height: 28.0, maximized: false }));
+        assert_eq!((tiny.position, tiny.width, tiny.height, tiny.maximized), (Some((200, 120)), 720.0, 480.0, false));
+
+        // Non-finite or non-positive sizes fall back to defaults.
+        let invalid = base().with_placement(Some(WindowPlacement { position: (100, 80), width: f32::NAN, height: -10.0, maximized: true }));
+        assert_eq!((invalid.position, invalid.width, invalid.height, invalid.maximized), (Some((100, 80)), 1360.0, 860.0, true));
+
+        // Normal valid placement passes through untouched.
+        let valid = base().with_placement(Some(WindowPlacement { position: (240, 160), width: 1200.0, height: 800.0, maximized: true }));
+        assert_eq!((valid.position, valid.width, valid.height, valid.maximized), (Some((240, 160)), 1200.0, 800.0, true));
+    }
+}

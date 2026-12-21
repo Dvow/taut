@@ -1,6 +1,6 @@
 [package]
 name = "taut"
-version = "0.9.5"
+version = "0.9.6"
 edition = "2024"
 rust-version = "1.88"
 description = "Zero-dependency Rust GUI library for Windows, Linux, macOS, iOS, Android, and the web. Fast CPU rendering with optional native GPU (D3D11/12, Vulkan, OpenGL, Metal, WebGL2) and HDR, native accessibility, and link-stripped binaries."
