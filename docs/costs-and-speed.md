@@ -18,7 +18,7 @@ panic = "abort"
 strip = true
 ```
 
-The demo (`examples/gallery.rs`; [Windows](windows.png), [Linux](linux.png)):
+The demo (`examples/gallery.rs`):
 
 | | Windows 11 | Linux (Ubuntu 26.04, X11) |
 | --- | --- | --- |

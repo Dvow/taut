@@ -7,9 +7,13 @@ third-party crates and no web view. Runs fast on the CPU with optional native GP
 (Direct3D 11/12, Vulkan, OpenGL, Metal, WebGL2) and HDR. One function describes the window from
 the app's state; the library draws only what changed, and nothing while nothing happens.
 
-| Windows 11 | Linux (X11) |
+| Live 3D, frosted glass & springs (`examples/showcase`) | Streaming charts & 10,000-row virtualized table (`examples/showcase`) |
 | --- | --- |
-| ![The demo window on Windows: a table of five thousand files, sorted by size](docs/windows.png) | ![The demo window on Linux, with its colour picker open](docs/linux.png) |
+| ![taut Studio showcase on Windows 11: live 3D Phong scene, frosted-glass backdrop blur, spring physics, and harmonic visualizer at 60 fps](docs/windows.png) | ![taut Studio streaming area, bar, and ring charts beside a 10,000-row virtualized editable table over frosted glass](docs/linux.png) |
+
+| Code editor, live struct inspector & Markdown (`examples/showcase`) | Node graph in default studio graphite theme (`examples/node_editor`) |
+| --- | --- |
+| ![taut Studio Rust code editor, live struct inspector, and Markdown viewer over frosted glass](docs/showcase-code.png) | ![taut interactive node graph editor with Bezier wires and minimap in the default neutral studio graphite theme](docs/showcase-nodes.png) |
 
 ## A first program
 
